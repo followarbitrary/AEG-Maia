@@ -207,6 +207,64 @@ fn expect_status(mut client: TlsClient, status: u16) {
 }
 
 #[test]
+fn proxy_protocol_precedes_both_client_hellos_and_preserves_http2_alpn() {
+    let mut runtime = Runtime::start();
+    let origin = Origin::signed(&runtime.directory.0, None);
+    let endpoint = origin.listener.local_addr().unwrap();
+    let address = runtime.address;
+    let config = configuration(&runtime.directory.0, address, "ok")
+        .replace(
+            &format!("listen = [\"{address}\"]"),
+            &format!("listen = [{{ address = '{address}', versions = ['v1', 'v2'], tls = true, proxy_protocol = true }}]"),
+        )
+        .replace("handshake_timeout_ms = 500", "handshake_timeout_ms = 5000")
+        + &format!(
+            r#"
+[[modules.http.routes]]
+path = "/forward"
+proxy_pass = "https://{endpoint}"
+proxy_tls = {{ ca_file = "ca.pem", server_name = "origin.test" }}
+send_proxy_protocol = "v1"
+"#
+        );
+    runtime.reload(&config);
+    runtime.wait_log("|master: active generation=2|");
+    runtime.wait_log("master: reaped generation=1 ");
+
+    // Feed the entire v2 prefix and real TLS ClientHello in the same write.
+    let mut tls = tls_client_with_alpn(&runtime, &[b"http/1.1", b"h2"]);
+    let mut wire =
+        b"\r\n\r\n\0\r\nQUIT\n\x21\x11\0\x0c\xc0\0\x02\x07\xc6\x33\x64\x09\x30\x39\x01\xbb"
+            .to_vec();
+    assert!(tls.conn.write_tls(&mut wire).unwrap() > 0);
+    tls.sock.write_all(&wire).unwrap();
+    let mut h2 = h2_client::H2Client::new(&mut tls, true);
+    h2.request(1, "GET", "localhost", "/forward");
+
+    // The origin must consume the converted prefix before it starts TLS.
+    let mut socket = accept_origin(&origin.listener);
+    const EXPECTED: &[u8] = b"PROXY TCP4 192.0.2.7 198.51.100.9 12345 443\r\n";
+    let mut prefix = [0; EXPECTED.len()];
+    socket.read_exact(&mut prefix).unwrap();
+    assert_eq!(prefix, EXPECTED);
+    let server = ServerConnection::new(origin.tls.clone()).unwrap();
+    let mut peer = BufReader::new(StreamOwned::new(server, socket));
+    origin.serve(&mut peer, "/forward", "127.0.0.1", Some("origin.test"));
+    assert_eq!(h2.body(1), b"origin");
+    h2.request(3, "GET", "localhost", "/health");
+    assert_eq!(h2.body(3), b"ok");
+    assert_eq!(tls.conn.alpn_protocol(), Some(b"h2".as_slice()));
+    let logs = runtime.wait_log("|uri=/forward|status=200|TLS|sni=localhost|alpn=h2|");
+    assert!(
+        logs.lines()
+            .any(|line| line.contains("|uri=/forward|") && line.contains("|peer=192.0.2.7:12345|")),
+        "{logs}"
+    );
+    drop((tls, peer));
+    stop(&mut runtime);
+}
+
+#[test]
 fn reverse_proxy_tls_reuses_only_matching_identity_and_ca() {
     let mut runtime = Runtime::start();
     let origin = Origin::new(&mut runtime);

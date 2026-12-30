@@ -16,6 +16,8 @@ struct InlineListener {
     sites: Option<Vec<SiteConfig>>,
     #[serde(default)]
     tls: bool,
+    #[serde(default)]
+    proxy_protocol: bool,
 }
 
 /// Keep all-string lists on the shared legacy context. When tables are
@@ -54,6 +56,7 @@ pub(super) fn take_inline_listen(
                 version: None,
                 versions: Some(listener.versions.unwrap_or_else(|| vec!["v1".into()])),
                 tls: Some(ListenerTls::Enabled(listener.tls)),
+                proxy_protocol: listener.proxy_protocol,
             })
         })
         .collect()
@@ -71,6 +74,9 @@ pub struct HttpListenerConfig {
     pub version: Option<String>,
     pub versions: Option<Vec<String>>,
     pub tls: Option<ListenerTls>,
+    /// Require one PROXY v1 or v2 header before TLS or plaintext HTTP.
+    #[serde(default)]
+    pub proxy_protocol: bool,
 }
 
 impl HttpListenerConfig {
@@ -162,6 +168,7 @@ pub(crate) struct ListenerGroup<'a> {
     pub addresses: &'a [String],
     versions: &'a [String],
     pub tls: Option<&'a HttpTlsConfig>,
+    proxy_protocol: bool,
 }
 
 impl ListenerGroup<'_> {
@@ -174,6 +181,12 @@ impl ListenerGroup<'_> {
 
     pub fn name(&self, offset: usize) -> String {
         format!("http-{}", self.index.unwrap_or(0) + offset)
+    }
+
+    /// SNI and Host are unavailable until the entire TCP preamble has been read.
+    pub fn proxy_protocol(&self) -> bool {
+        self.tcp_mode().is_some()
+            && (self.proxy_protocol || self.routing.sites.iter().any(|site| site.proxy_protocol))
     }
 
     pub fn tcp_mode(&self) -> Option<TcpMode> {
@@ -276,6 +289,7 @@ impl HttpConfig {
                 addresses: &self.listen,
                 versions: defaults,
                 tls: self.tls.as_ref(),
+                proxy_protocol: false,
             });
         legacy
             .into_iter()
@@ -288,6 +302,7 @@ impl HttpConfig {
                     addresses: std::slice::from_ref(&listener.address),
                     versions: listener.protocols().unwrap_or(defaults),
                     tls: listener.effective_tls(self),
+                    proxy_protocol: listener.proxy_protocol,
                 }
             }))
     }
@@ -324,6 +339,11 @@ impl HttpConfig {
         let mut tcp = BTreeSet::new();
         let mut udp = BTreeSet::new();
         let mut v3 = false;
+        // Inherited sites may be shared by TCP and QUIC listeners. A site's
+        // PROXY setting needs at least one TCP binding in its routing scope.
+        let shared_tcp = self
+            .listener_groups()
+            .any(|g| g.routing.listener.is_none() && g.tcp_mode().is_some());
         for group in self.listener_groups() {
             for address in group.addresses {
                 let parsed = address.parse::<SocketAddr>().map_err(|error| {
@@ -341,6 +361,25 @@ impl HttpConfig {
                         "HTTP listen contains duplicate address {address:?}"
                     ));
                 }
+            }
+            if group.tcp_mode().is_none()
+                && (group.proxy_protocol
+                    || ((group.routing.listener.is_some() || !shared_tcp)
+                        && group.routing.sites.iter().any(|site| site.proxy_protocol)))
+            {
+                return Err(format!(
+                    "HTTP proxy_protocol requires TCP on {:?}",
+                    group.addresses
+                ));
+            }
+            let minimum = aeg_maia::net::proxy_protocol::MAX_V2_BYTES;
+            if self.max_buffer_bytes < minimum
+                && !group.addresses.is_empty()
+                && group.proxy_protocol()
+            {
+                return Err(format!(
+                    "HTTP proxy_protocol requires max_buffer_bytes of at least {minimum} for one pending header"
+                ));
             }
             if group.supports("v3") {
                 v3 = true;
@@ -376,5 +415,163 @@ impl HttpConfig {
             return Err("HTTP v3 does not support chunked_response".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod proxy_protocol_tests {
+    use super::*;
+
+    fn parse(text: &str) -> Result<HttpConfig, String> {
+        HttpConfig::parse(Some(&text.parse().unwrap()))
+    }
+
+    #[test]
+    fn proxy_protocol_is_opt_in_for_each_tcp_listener_and_its_sites() {
+        let text = r#"
+listen = [{address="127.0.0.1:8001", proxy_protocol=true}, "127.0.0.1:8002"]
+[[listeners]]
+address = "127.0.0.1:8003"
+proxy_protocol = false
+[[listeners.sites]]
+server_names = ["a.example"]
+[[listeners.sites]]
+server_names = ["b.example"]
+proxy_protocol = true
+"#;
+        for config in [
+            parse(text).unwrap(),
+            toml::from_str::<HttpConfig>(text).unwrap(),
+        ] {
+            let policies: Vec<_> = config
+                .listener_groups()
+                .map(|g| g.proxy_protocol())
+                .collect();
+            assert_eq!(policies, [true, false, true]);
+            assert!(config.trusted_proxies.is_empty());
+        }
+        let cfg = parse(
+            r#"listen=["127.0.0.1:9001"]
+[[sites]]
+server_names=["*"]
+proxy_protocol=true
+[[listeners]]
+address="127.0.0.1:9002"
+sites=[]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.listener_groups()
+                .map(|g| g.proxy_protocol())
+                .collect::<Vec<_>>(),
+            [true, false]
+        );
+        assert!(
+            parse("listen = [{address='127.0.0.1:8000', versions=['v3'], proxy_protocol=true}]")
+                .unwrap_err()
+                .contains("proxy_protocol")
+        );
+        assert!(parse("listen = [{address='127.0.0.1:8000', proxy_protocol='true'}]").is_err());
+    }
+
+    #[test]
+    fn required_proxy_header_must_fit_the_shared_buffer_budget() {
+        let site = "listen=['127.0.0.1:9080']\n[[sites]]\nserver_names=['*']\nproxy_protocol=true";
+        let err = parse(&format!("max_buffer_bytes=4095\n{site}")).unwrap_err();
+        assert!(err.contains("max_buffer_bytes") && err.contains("4096"));
+        parse(&format!("max_buffer_bytes=4096\n{site}")).unwrap();
+        parse("max_buffer_bytes=4095\nlisten=['127.0.0.1:9080']").unwrap();
+    }
+
+    #[test]
+    fn proxy_protocol_on_shared_sites_leaves_quic_on_the_same_port_alone() {
+        let cfg = parse(
+            r#"
+listen = [
+    {address="127.0.0.1:8443",versions=["v1","v2"]},
+    {address="127.0.0.1:8443",versions=["v3"],tls=true},
+]
+tls = {certificate="c",private_key="k"}
+[[sites]]
+server_names=["localhost"]
+proxy_protocol=true
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.listener_groups()
+                .map(|g| g.proxy_protocol())
+                .collect::<Vec<_>>(),
+            [true, false]
+        );
+    }
+
+    #[test]
+    fn named_upstream_routes_cannot_override_send_proxy_protocol_even_with_off() {
+        let group =
+            "[upstreams.pool]\nbackends=[{address='localhost:9000'}]\nsend_proxy_protocol='v2'";
+        for mode in ["off", "auto", "v1", "v2"] {
+            let route = format!("proxy_upstream='pool'\nsend_proxy_protocol='{mode}'");
+            let raw: toml::Value = route.parse().unwrap();
+            for decoded in [
+                toml::from_str::<RouteConfig>(&route).unwrap(),
+                raw.try_into::<RouteConfig>().unwrap(),
+            ] {
+                assert!(decoded.send_proxy_protocol.is_some());
+                let error = decoded.validate().unwrap_err();
+                assert!(error.contains("send_proxy_protocol"), "{error}");
+            }
+            for config in [
+                format!("{group}\n[[routes]]\n{route}"),
+                format!("{group}\n[[sites]]\nserver_names=['*']\n[[sites.routes]]\n{route}"),
+                format!(
+                    "{group}\n[[listeners]]\naddress='127.0.0.1:8080'\n[[listeners.routes]]\n{route}"
+                ),
+                format!(
+                    "listen=[{{address='127.0.0.1:8080',sites=[{{server_names=['*'],routes=[{{send_proxy_protocol='{mode}',proxy_upstream='pool'}}]}}]}}]\n{group}"
+                ),
+            ] {
+                let raw: toml::Value = config.parse().unwrap();
+                for error in [
+                    toml::from_str::<HttpConfig>(&config)
+                        .unwrap()
+                        .validate()
+                        .unwrap_err(),
+                    HttpConfig::parse(Some(&raw)).unwrap_err(),
+                    HttpConfig::parse_for_runtime(Some(&raw)).unwrap_err(),
+                ] {
+                    assert!(error.contains("on the named upstream group"), "{error}");
+                }
+            }
+        }
+        let valid = parse(&format!("{group}\n[[routes]]\nproxy_upstream='pool'")).unwrap();
+        assert_eq!(valid.routes[0].send_proxy_protocol, None);
+        assert_eq!(
+            valid.upstreams["pool"].send_proxy_protocol,
+            crate::SendProxyProtocol::V2
+        );
+    }
+
+    #[test]
+    fn send_proxy_protocol_requires_an_eligible_tcp_origin() {
+        for mode in ["off", "auto", "v1", "v2"] {
+            parse(&format!(
+                "[[routes]]\nproxy_pass='localhost:9000'\nsend_proxy_protocol='{mode}'"
+            ))
+            .unwrap();
+        }
+        parse("[upstreams.pool]\nbackends=[{address='localhost:9000'}]\nsend_proxy_protocol='auto'\n[[routes]]\nproxy_upstream='pool'").unwrap();
+        for text in [
+            "[[routes]]\nsend_proxy_protocol='auto'",
+            "[[routes]]\nsend_proxy_protocol='v1'\nfastcgi_pass='localhost:9000'",
+            "[[routes]]\nsend_proxy_protocol='v2'\nproxy_pass='unix:/tmp/app.sock'",
+            "[[routes]]\nsend_proxy_protocol='v3'\nproxy_pass='localhost:9000'",
+            "[[routes]]\nsend_proxy_protocol='v2'\nproxy_pass='https://localhost'\nproxy_http_version='v3'",
+            "[upstreams.pool]\nbackends=[{address='https://example.org'}]\nsend_proxy_protocol='v2'\n[[routes]]\nproxy_upstream='pool'\nwebsocket=true\nwebsocket_upstream_version='v3'",
+            "[upstreams.pool]\nbackends=[{address='localhost:9000'}]\n[[routes]]\nproxy_upstream='pool'\nsend_proxy_protocol='auto'",
+        ] {
+            assert!(parse(text).is_err(), "{text}");
+        }
     }
 }

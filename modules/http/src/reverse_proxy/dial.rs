@@ -1,6 +1,7 @@
 //! Resolve a selected origin and acquire a pooled or newly connected socket.
 use super::capacity::Permit;
 use super::{ExchangeContext, Origin, Socket, Target, gateway_error, local_pressure};
+use aeg_maia::net::proxy_protocol::{Progress, Sender};
 use aeg_maia::net::{
     ConnectOptions, ConnectRequest, Connecting, RemoteEndpoint, ResolveWatch, UnixEndpoint,
 };
@@ -54,6 +55,11 @@ impl Candidates<'_> {
     }
 }
 
+// Give pending reads and responses a chance to drain during a burst of
+// private reconnects. This is a turn limit, independent of pool returns.
+#[cfg(target_os = "linux")]
+const PRIVATE_RECONNECT_TURNS: u8 = 4;
+
 // Resolution and all connection attempts share a single deadline. Try other
 // addresses only before any request byte has been handed to a TCP socket.
 pub(super) struct Dial {
@@ -64,9 +70,13 @@ pub(super) struct Dial {
     resolving: Option<ResolveWatch>,
     index: usize,
     attempt: Option<Connecting>,
+    // Only allocated if a freshly connected socket cannot immediately
+    // accept the complete PROXY header. This also owns the socket permit.
+    sending: Option<Box<(Socket, Sender)>>,
     descriptor: Option<Permit>,
     pub(super) reused: bool,
     pool_checked: bool,
+    // Shared pool rechecks count up; private reconnects count down.
     pub(super) pool_yields: u8,
     #[cfg(target_os = "linux")]
     last_pool_return: u64,
@@ -97,6 +107,7 @@ impl Dial {
             resolving: None,
             index: 0,
             attempt: None,
+            sending: None,
             descriptor: None,
             reused: false,
             pool_checked: false,
@@ -111,7 +122,13 @@ impl Dial {
     pub(super) fn cancel(&mut self) {
         self.resolving = None;
         self.attempt = None;
+        self.sending = None;
         self.descriptor = None;
+    }
+
+    pub(super) fn buffered_bytes(&self) -> usize {
+        // Sender owns its encoded header inline, inside the same box.
+        self.sending.as_deref().map_or(0, size_of_val)
     }
 
     pub(super) fn resolve(
@@ -203,6 +220,10 @@ impl Dial {
         worker: &ExchangeContext,
         waker: &Waker,
     ) -> Result<Option<Socket>, u16> {
+        if let Some(sending) = self.sending.take() {
+            let (socket, sender) = *sending;
+            return self.finish_connect(socket, Some(sender), origin, h2, waker);
+        }
         if !self.resolve(origin, worker, waker)? {
             return Ok(None);
         }
@@ -210,6 +231,17 @@ impl Dial {
             Target::Unix(path) => Candidates::Unix(path),
             _ => Candidates::Ip(self.peers.as_deref().expect("resolved candidates")),
         };
+        // A burst of private evictions can otherwise turn into a burst
+        // of simultaneous reconnects, displacing more idle sockets. Spread
+        // only those dials over a bounded number of ready turns. Do not
+        // repeat the lookup, wait on other owners or extend the deadline.
+        #[cfg(target_os = "linux")]
+        if self.pool_yields != 0 && origin.key.proxy.is_some() {
+            self.pool_yields -= 1;
+            if self.pool_yields != 0 {
+                return Ok(None);
+            }
+        }
         // Only an explicit pool yield can repeat the lookup. A stale checkout
         // must reconnect even for Unix origins, which never populate peers.
         if let Some(selected) = pooled.filter(|_| !self.pool_checked || self.pool_yields != 0) {
@@ -221,13 +253,27 @@ impl Dial {
                 self.reused = true;
                 return Ok(Some(socket));
             }
+            #[cfg(target_os = "linux")]
+            if _complete_http1
+                && origin
+                    .key
+                    .downstream()
+                    .is_some_and(|owner| owner.take_eviction())
+                && !selected.managed()
+                && !worker.upstreams.keep_downstream_watch()
+            {
+                self.pool_yields = PRIVATE_RECONNECT_TURNS;
+                return Ok(None);
+            }
             // A busy peer may return a socket later in this readiness batch.
             // Recheck on the ready queue before opening a connection that
             // would soon displace another idle one. Keep the original deadline.
             // On Linux, avoid delaying uploads, multiplexed streams or health
             // decisions on managed backends. Preserve Winsock's existing policy.
             let limit = worker.upstreams.limit;
-            let saturated = limit > 0 && selected.in_flight() > limit;
+            // Global returns say nothing about a private pool. A busy
+            // downstream cannot lend its socket to this connection.
+            let saturated = origin.key.proxy.is_none() && limit > 0 && selected.in_flight() > limit;
             #[cfg(target_os = "linux")]
             let recheck = saturated
                 && _complete_http1
@@ -254,7 +300,11 @@ impl Dial {
         // The resolver bounds the candidate list. Each pending connection attempt
         // is polled just once per callback; immediate refusals can fall through.
         let count = peers.iter().len();
-        for endpoint in peers.iter().skip(self.index) {
+        while self.index < count {
+            let endpoint = match peers {
+                Candidates::Ip(ips) => Endpoint::Ip(ips[self.index]),
+                Candidates::Unix(_) => Endpoint::Unix,
+            };
             let result = if let Some(attempt) = &mut self.attempt {
                 attempt.poll()
             } else {
@@ -294,31 +344,23 @@ impl Dial {
                         .min(self.deadline);
                     return Ok(None);
                 }
-                Ok(Some(mut connection)) => {
+                Ok(Some(connection)) => {
                     self.attempt = None;
-                    if let Some(tls) = &origin.tls {
-                        let timeout = tls.timeout.min(
-                            self.setup_deadline
-                                .saturating_duration_since(Instant::now()),
-                        );
-                        if timeout.is_zero() {
-                            return Err(504);
-                        }
-                        connection
-                            .start_tls_client_context(
-                                if h2 { &tls.http2 } else { &tls.http1 },
-                                timeout,
-                            )
-                            .map_err(gateway_error)?;
-                    }
-                    connection.watch_io(waker.clone());
-                    return Ok(Some(Socket::new(
+                    let sender = origin
+                        .key
+                        .proxy
+                        .as_ref()
+                        .map(|header| header.sender(&connection))
+                        .transpose()
+                        .map_err(gateway_error)?;
+                    let socket = Socket::new(
                         connection,
                         endpoint,
                         self.descriptor
                             .take()
                             .expect("connect reserved a descriptor"),
-                    )));
+                    );
+                    return self.finish_connect(socket, sender, origin, h2, waker);
                 }
                 Err(error) => {
                     self.attempt = None;
@@ -334,11 +376,88 @@ impl Dial {
         }
         Err(502)
     }
+
+    fn finish_connect(
+        &mut self,
+        mut socket: Socket,
+        sender: Option<Sender>,
+        origin: &Origin,
+        h2: bool,
+        waker: &Waker,
+    ) -> Result<Option<Socket>, u16> {
+        // A pool hit skips this stage. No TLS, HTTP/2 preface or request
+        // bytes may leave before the header finishes on this exact socket.
+        if let Some(mut sender) = sender {
+            if crate::clock::deadline_reached(self.deadline) {
+                return Err(504);
+            }
+            socket.connection.watch_io(waker.clone());
+            let result = sender.poll(&mut socket.connection).map_err(gateway_error)?;
+            if result != Progress::Ready(()) {
+                if result == Progress::Yield {
+                    waker.wake_by_ref();
+                }
+                self.wake_at = self.deadline;
+                self.sending = Some(Box::new((socket, sender)));
+                return Ok(None);
+            }
+        }
+        if let Some(tls) = &origin.tls {
+            let timeout = tls.timeout.min(
+                self.setup_deadline
+                    .saturating_duration_since(Instant::now()),
+            );
+            if timeout.is_zero() {
+                return Err(504);
+            }
+            socket
+                .connection
+                .start_tls_client_context(if h2 { &tls.http2 } else { &tls.http1 }, timeout)
+                .map_err(gateway_error)?;
+        }
+        // An in-place TLS upgrade preserves the watch installed by the sender.
+        if origin.key.proxy.is_none() {
+            socket.connection.watch_io(waker.clone());
+        }
+        Ok(Some(socket))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::{Limit, ProxyBackend, ReverseProxyHandler, tests::test_request};
+
+    #[test]
+    fn pending_proxy_sender_charges_the_inline_buffer_once() {
+        use super::*;
+        use aeg_maia::net::{Connector, proxy_protocol::Version};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = RemoteEndpoint::new(listener.local_addr().unwrap()).unwrap();
+        let connector = Connector::new();
+        let mut attempt = connector
+            .connect(ConnectRequest::new(endpoint, ConnectOptions::default()))
+            .unwrap();
+        let _peer = listener.accept().unwrap();
+        let end = Instant::now() + Duration::from_secs(3);
+        let connection = loop {
+            if let Some(socket) = attempt.poll().unwrap() {
+                break socket;
+            }
+            assert!(Instant::now() < end);
+            std::thread::yield_now();
+        };
+        let mut dial = Dial::new(Instant::now(), end, 1);
+        let socket = Socket::new(
+            connection,
+            Endpoint::Ip(endpoint),
+            Limit::new(1).acquire().unwrap(),
+        );
+        dial.sending = Some(Box::new((socket, Sender::new(Version::V1, None).unwrap())));
+        assert_eq!(dial.buffered_bytes(), size_of::<(Socket, Sender)>());
+        dial.cancel();
+        assert_eq!(dial.buffered_bytes(), 0);
+    }
 
     #[test]
     fn proxy_concurrency_retry_does_not_pin_a_failed_connect_permit() {

@@ -63,12 +63,13 @@ pub(in crate::reverse_proxy) fn named(
         hash_key,
         sticky_cookie,
         max_in_flight,
+        send_proxy_protocol,
         tls,
         health,
     } = group;
     let policy = policy_identity(*balance, hash_key.as_deref(), sticky_cookie.as_deref());
     key(format!(
-        "upstream {name:?} {backends:?} {policy:?} {max_in_flight} {tls:?} {health:?} {version:?}"
+        "upstream {name:?} {backends:?} {policy:?} {max_in_flight} {tls:?} {health:?} {version:?} {send_proxy_protocol:?}"
     ))
 }
 
@@ -77,7 +78,7 @@ pub(in crate::reverse_proxy) fn inline(
     scope: Option<&crate::config::ProxyScope>,
 ) -> Key {
     key(format!(
-        "route {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+        "route {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
         scope,
         route.match_type,
         route.method,
@@ -91,6 +92,7 @@ pub(in crate::reverse_proxy) fn inline(
         ),
         route.proxy_tls,
         route.proxy_health,
+        route.send_proxy_protocol.unwrap_or_default(),
         route.proxy_http_version.unwrap_or_default(),
         route
             .proxy_max_in_flight
@@ -710,6 +712,9 @@ mod tests {
             ..Default::default()
         };
         let original = inline(&route, None);
+        route.send_proxy_protocol = Some(crate::SendProxyProtocol::Auto);
+        assert_ne!(inline(&route, None), original);
+        route.send_proxy_protocol = Some(crate::SendProxyProtocol::Off);
         route.proxy_http_version = Some(V1);
         route.websocket_upstream_version = Some(V3);
         assert_eq!(inline(&route, None), original);
@@ -856,6 +861,7 @@ mod tests {
     #[test]
     fn identity_includes_backend_order_and_health_and_tls_configuration() {
         let mut group = crate::UpstreamConfig {
+            send_proxy_protocol: Default::default(),
             balance: Default::default(),
             hash_key: None,
             sticky_cookie: None,
@@ -868,6 +874,9 @@ mod tests {
             tls: None,
         };
         let key = named("api", &group, crate::ProxyHttpVersion::V1);
+        group.send_proxy_protocol = crate::SendProxyProtocol::V1;
+        assert_ne!(named("api", &group, crate::ProxyHttpVersion::V1), key);
+        group.send_proxy_protocol = crate::SendProxyProtocol::Off;
         assert_ne!(named("other", &group, crate::ProxyHttpVersion::V1), key);
         group.backends.reverse();
         assert_ne!(named("api", &group, crate::ProxyHttpVersion::V1), key);

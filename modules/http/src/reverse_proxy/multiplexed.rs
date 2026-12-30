@@ -516,7 +516,7 @@ impl Opening {
                 relay.started = true;
                 self.fields = Vec::new();
                 if relay.poolable && !relay.dial.reused && head.is_ok() {
-                    io.publish(worker);
+                    io.publish(worker, self.flight.as_ref());
                 }
                 self.flight = None;
             }

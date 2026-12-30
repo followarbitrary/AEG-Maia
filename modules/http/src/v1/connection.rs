@@ -2038,8 +2038,9 @@ impl State {
                 // Timeout or buffer refusal before finish_admission ran.
                 if self.admission_deferrals != 0 {
                     self.admission_deferrals = 0;
-                    ctx.request.peer_addr = self.lease.as_ref().map(|lease| lease.peer_addr);
-                    ctx.request.client_ip = self.lease.as_ref().map(Lease::client_ip);
+                    if let Some(lease) = &self.lease {
+                        lease.attach(&mut ctx.request);
+                    }
                     ctx.request.tls = self.tls.clone();
                     if let Some(worker) = &self.exchanges {
                         worker.phases.observe(&mut ctx);

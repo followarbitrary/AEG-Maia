@@ -4,7 +4,7 @@
 //! Incremental cases include appending into a preallocated receive buffer.
 
 use maia_module_http::{
-    ExchangeContext, HttpConfig, ResponseTrailers, VARIABLES, router, websocket,
+    ExchangeContext, HttpConfig, ProxyTransport, ResponseTrailers, VARIABLES, router, websocket,
 };
 
 // The standalone parser compiles types.rs but never constructs a transport.

@@ -45,7 +45,9 @@ struct Probe {
 
 impl Probe {
     fn new(job: Job, lease: ProbeLease, version: ProxyHttpVersion, now: Instant) -> Self {
-        let origin = job.group.nodes[job.index].clone();
+        let origin = job.group.nodes[job.index]
+            .clone()
+            .with_proxy(super::ProtocolHeader::probe(job.group.send_proxy_protocol));
         let policy = &job.group.policy;
         let path = policy.path.as_deref().expect("active health policy");
         let deadline = now + Duration::from_millis(policy.timeout_ms);

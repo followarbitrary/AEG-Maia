@@ -7,22 +7,60 @@ use crate::reverse_proxy::{Permit, Pool, PoolKey};
 #[cfg(test)]
 use aeg_maia::net::RemoteEndpoint;
 use aeg_maia::timer::{TimerId, TimerService};
+use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Wake, Waker};
 use std::time::Instant;
 
 const MAX_PROBES: usize = 4;
 
-#[derive(Default)]
-pub(in crate::reverse_proxy) struct Registry(Mutex<Index>);
+#[cfg(test)]
+thread_local! {
+    static ROUTE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Default)]
-struct Index {
+pub(in crate::reverse_proxy) struct Registry {
+    shared: Mutex<Entries>,
+    downstreams: OnceLock<Arc<Mutex<Downstreams>>>,
+    buffers: Mutex<Weak<UpstreamBuffers>>,
+    closed: AtomicBool,
+}
+
+#[derive(Default)]
+struct Entries {
     connections: Vec<Weak<Shared>>,
     dialing: Vec<Weak<Flight>>,
-    buffers: Weak<UpstreamBuffers>,
-    closed: bool,
+}
+
+// PoolKey includes the downstream identity and the PROXY version. Keep DNS
+// candidates out of the key: a new answer can overlap multiple old answers.
+type Downstreams = HashMap<Arc<PoolKey>, Weak<Bucket>>;
+
+// Only live flights and published connections keep their bucket registered.
+// The map lock is never held while probing sockets or evicting idle entries.
+struct Bucket {
+    key: Arc<PoolKey>,
+    registry: Weak<Mutex<Downstreams>>,
+    entries: Mutex<Entries>,
+}
+
+impl Drop for Bucket {
+    fn drop(&mut self) {
+        let Some(registry) = self.registry.upgrade() else {
+            return;
+        };
+        let mut map = registry.lock().unwrap_or_else(|p| p.into_inner());
+        // A concurrent checkout can replace a dead Weak before we get here.
+        if map
+            .get(&self.key)
+            .is_some_and(|old| std::ptr::eq(old.as_ptr(), self))
+        {
+            map.remove(&self.key);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -34,6 +72,8 @@ pub(super) struct Route {
 
 impl Route {
     fn matches(&self, route: &Self, peers: Candidates<'_>) -> bool {
+        #[cfg(test)]
+        ROUTE_CHECKS.set(ROUTE_CHECKS.get() + 1);
         self.version == route.version && self.key == route.key && peers.contains(self.endpoint)
     }
 }
@@ -44,6 +84,17 @@ impl Route {
 pub(super) struct Flight {
     route: Route,
     waiters: Mutex<Vec<Weak<Waker>>>,
+    _bucket: Option<Arc<Bucket>>,
+}
+
+impl Flight {
+    fn new(route: Route, bucket: Option<&Arc<Bucket>>) -> Arc<Self> {
+        Arc::new(Self {
+            route,
+            waiters: Mutex::default(),
+            _bucket: bucket.cloned(),
+        })
+    }
 }
 
 impl Drop for Flight {
@@ -74,11 +125,49 @@ pub(super) enum Checkout {
 }
 
 impl Registry {
+    #[cfg(test)]
+    fn bucket_count(&self) -> usize {
+        self.downstreams
+            .get()
+            .map_or(0, |registry| registry.lock().unwrap().len())
+    }
+
     pub(in crate::reverse_proxy) fn close(&self) {
-        let mut index = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        index.closed = true;
-        index.connections.clear();
-        index.dialing.clear();
+        self.closed.store(true, Ordering::Release);
+        *self.shared.lock().unwrap_or_else(|p| p.into_inner()) = Entries::default();
+        if let Some(registry) = self.downstreams.get() {
+            *registry.lock().unwrap_or_else(|p| p.into_inner()) = HashMap::new();
+        }
+    }
+
+    fn with_entries<T>(
+        &self,
+        key: &Arc<PoolKey>,
+        op: impl FnOnce(&mut Entries, Option<&Arc<Bucket>>) -> T,
+    ) -> Option<T> {
+        if key.downstream().is_none() {
+            // The common, unbound path needs neither a map nor a key hash.
+            let mut shared = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+            return (!self.closed.load(Ordering::Acquire)).then(|| op(&mut shared, None));
+        }
+        let registry = self.downstreams.get_or_init(Default::default);
+        let bucket = {
+            let mut map = registry.lock().unwrap_or_else(|p| p.into_inner());
+            if self.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            map.get(key).and_then(Weak::upgrade).unwrap_or_else(|| {
+                let bucket = Arc::new(Bucket {
+                    key: key.clone(),
+                    registry: Arc::downgrade(registry),
+                    entries: Mutex::default(),
+                });
+                map.insert(key.clone(), Arc::downgrade(&bucket));
+                bucket
+            })
+        };
+        let mut entries = bucket.entries.lock().unwrap_or_else(|p| p.into_inner());
+        Some(op(&mut entries, Some(&bucket)))
     }
 
     pub(super) fn checkout(
@@ -88,22 +177,47 @@ impl Registry {
         fields: RequestFields<'_>,
         waker: &Waker,
     ) -> io::Result<Checkout> {
-        let mut index = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        index.connections.retain(|owner| owner.strong_count() > 0);
-        index.dialing.retain(|flight| flight.strong_count() > 0);
+        self.with_entries(&route.key, |entries, bucket| {
+            entries.checkout(&route, peers, fields, waker, bucket)
+        })
+        .unwrap_or_else(|| Ok(Checkout::Dial(Flight::new(route, None))))
+    }
+
+    fn account(&self, hint: &BufferHint) -> Option<Arc<UpstreamBuffers>> {
+        let mut current = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(buffers) = current.upgrade() {
+            return Some(buffers);
+        }
+        let buffers = hint.upstream_buffers()?;
+        *current = Arc::downgrade(&buffers);
+        Some(buffers)
+    }
+}
+
+impl Entries {
+    fn checkout(
+        &mut self,
+        route: &Route,
+        peers: Candidates<'_>,
+        fields: RequestFields<'_>,
+        waker: &Waker,
+        bucket: Option<&Arc<Bucket>>,
+    ) -> io::Result<Checkout> {
+        self.connections.retain(|owner| owner.strong_count() > 0);
+        self.dialing.retain(|flight| flight.strong_count() > 0);
         let mut probes = MAX_PROBES;
-        for owner in index.connections.iter().rev().filter_map(Weak::upgrade) {
+        for owner in self.connections.iter().rev().filter_map(Weak::upgrade) {
             if probes == 0 {
                 break;
             }
-            if owner.route.matches(&route, peers) {
+            if owner.route.matches(route, peers) {
                 if let Some(stream) = owner.try_open(fields, waker, &mut probes)? {
                     return Ok(Checkout::Open(stream));
                 }
             }
         }
-        for flight in index.dialing.iter().filter_map(Weak::upgrade) {
-            if flight.route.matches(&route, peers) {
+        for flight in self.dialing.iter().filter_map(Weak::upgrade) {
+            if flight.route.matches(route, peers) {
                 let waker = Arc::new(waker.clone());
                 let mut waiters = flight.waiters.lock().unwrap_or_else(|p| p.into_inner());
                 if waiters.len() == waiters.capacity() {
@@ -116,24 +230,9 @@ impl Registry {
                 }));
             }
         }
-        let flight = Arc::new(Flight {
-            route,
-            waiters: Mutex::default(),
-        });
-        if !index.closed {
-            index.dialing.push(Arc::downgrade(&flight));
-        }
+        let flight = Flight::new(route.clone(), bucket);
+        self.dialing.push(Arc::downgrade(&flight));
         Ok(Checkout::Dial(flight))
-    }
-
-    fn account(&self, hint: &BufferHint) -> Option<Arc<UpstreamBuffers>> {
-        let mut index = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(buffers) = index.buffers.upgrade() {
-            return Some(buffers);
-        }
-        let buffers = hint.upstream_buffers()?;
-        index.buffers = Arc::downgrade(&buffers);
-        Some(buffers)
     }
 }
 
@@ -268,6 +367,7 @@ struct State {
     users: usize,
     failure: Option<io::ErrorKind>,
     published: bool,
+    _bucket: Option<Arc<Bucket>>,
     account: Option<Arc<UpstreamBuffers>>,
     charged: usize,
     private_limit: Option<usize>,
@@ -473,6 +573,7 @@ impl Stream {
             users: 0,
             failure: None,
             published: false,
+            _bucket: None,
             account,
             charged: 0,
             private_limit,
@@ -492,25 +593,38 @@ impl Stream {
 
     // Publish after SETTINGS and the first request bytes. A slow application
     // response must not hold up unrelated streams to the same origin.
-    pub(super) fn publish(&self, worker: &crate::ExchangeContext) {
-        let mut index = worker
+    pub(super) fn publish(&self, worker: &crate::ExchangeContext, flight: Option<&Arc<Flight>>) {
+        worker
             .upstreams
             .extended
-            .0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let mut state = self.owner.lock();
-        // If admission had no spare record, keep this one connection private
-        // and charge it to its only downstream lease as before.
-        if !index.closed
-            && state.failure.is_none()
-            && !state.published
-            && state.io.reusable()
-            && (state.account.is_some() || worker.upstream_buffers.is_none())
-        {
-            state.published = true;
-            index.connections.push(Arc::downgrade(&self.owner));
-        }
+            .with_entries(&self.owner.route.key, |entries, bucket| {
+                // A private bucket can stay idle for the lifetime of a
+                // downstream. Unlink the completed flight now so its Weak
+                // does not retain the allocation until the next request.
+                if let (Some(_), Some(flight)) = (bucket, flight) {
+                    entries
+                        .dialing
+                        .retain(|f| !std::ptr::eq(f.as_ptr(), Arc::as_ptr(flight)));
+                    if entries.dialing.is_empty() {
+                        entries.dialing = Vec::new();
+                    }
+                }
+                let mut state = self.owner.lock();
+                // If admission had no spare record, keep this one connection private
+                // and charge it to its only downstream lease as before.
+                if state.failure.is_none()
+                    && !state.published
+                    && state.io.reusable()
+                    && (state.account.is_some() || worker.upstream_buffers.is_none())
+                {
+                    state.published = true;
+                    state._bucket = bucket.cloned();
+                    if bucket.is_some() && entries.connections.capacity() == 0 {
+                        entries.connections.reserve_exact(1);
+                    }
+                    entries.connections.push(Arc::downgrade(&self.owner));
+                }
+            });
     }
 
     fn with_io<T>(
@@ -666,11 +780,14 @@ impl Drop for Stream {
 mod tests {
     use super::*;
     use crate::admission::Admission;
+    use crate::reverse_proxy::proxy_protocol_tests::downstream;
+    use crate::{ReverseProxyHandler, RouteConfig, SendProxyProtocol};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     pub(super) fn route(port: u16) -> Route {
         Route {
             key: Arc::new(PoolKey {
+                proxy: None,
                 proxy_host: None,
                 site: None,
                 authority: "example.test".into(),
@@ -679,6 +796,77 @@ mod tests {
             version: ProxyHttpVersion::V2,
             endpoint: Endpoint::Ip(RemoteEndpoint::new(([127, 0, 0, 1], port).into()).unwrap()),
         }
+    }
+
+    pub(super) fn proxy_handler(port: u16) -> ReverseProxyHandler {
+        let config = RouteConfig {
+            proxy_pass: Some(format!("127.0.0.1:{port}")),
+            proxy_http_version: Some(ProxyHttpVersion::V2),
+            send_proxy_protocol: Some(SendProxyProtocol::V2),
+            ..Default::default()
+        };
+        ReverseProxyHandler::from_route(&config, None, &Default::default()).unwrap()
+    }
+
+    #[test]
+    fn downstream_dials_skip_other_owners_and_retire_on_cancel() {
+        let registry = Registry::default();
+        let handler = proxy_handler(80);
+        let requests: Vec<_> = (0..128).map(|_| downstream(None)).collect();
+        let checkout = |request, port| {
+            let mut target = route(port);
+            target.key = handler.start(request, false).unwrap().origin.key.clone();
+            let peers = [target.endpoint.ip()];
+            registry
+                .checkout(target, Candidates::Ip(&peers), &[], Waker::noop())
+                .unwrap()
+        };
+        ROUTE_CHECKS.set(0);
+        let mut leaders = Vec::new();
+        for req in &requests {
+            let Checkout::Dial(flight) = checkout(req, 80) else {
+                panic!("different downstream joined the dial")
+            };
+            leaders.push(flight);
+        }
+        assert_eq!(ROUTE_CHECKS.get(), 0);
+        assert_eq!(registry.bucket_count(), requests.len());
+        let mut changed = leaders[0].route.clone();
+        let old = changed.endpoint.ip();
+        changed.endpoint = route(81).endpoint;
+        let new = changed.endpoint.ip();
+        let Checkout::Wait(overlap) = registry
+            .checkout(changed, Candidates::Ip(&[new, old]), &[], Waker::noop())
+            .unwrap()
+        else {
+            panic!("an overlapping DNS answer missed the existing flight")
+        };
+        assert_eq!(ROUTE_CHECKS.get(), 1);
+        // Same key, but DNS now points elsewhere. Both flights must survive
+        // until their own cancellation, without waking the other's waiters.
+        let Checkout::Dial(second) = checkout(&requests[0], 81) else {
+            panic!("a stale DNS answer joined the dial")
+        };
+        let Checkout::Wait(waiter) = checkout(&requests[0], 81) else {
+            panic!("same downstream missed its flight")
+        };
+        assert!(ROUTE_CHECKS.get() <= 4);
+        drop(leaders);
+        assert!(!overlap.pending());
+        assert!(waiter.pending());
+        assert_eq!(registry.bucket_count(), 1);
+        drop(second);
+        assert!(!waiter.pending());
+        assert_eq!(registry.bucket_count(), 0);
+        let Checkout::Dial(_draining) = checkout(&requests[0], 80) else {
+            panic!("cancelled dial retained")
+        };
+        registry.close();
+        let Checkout::Dial(_late) = checkout(&requests[0], 80) else {
+            panic!("closed registry retained a dial")
+        };
+        assert!(matches!(checkout(&requests[0], 80), Checkout::Dial(_)));
+        assert_eq!(registry.bucket_count(), 0);
     }
 
     #[derive(Default)]
@@ -717,6 +905,7 @@ mod tests {
         assert!(matches!(checkout(other), Checkout::Dial(_)));
         let mut other = primary.clone();
         other.key = Arc::new(PoolKey {
+            proxy: None,
             proxy_host: None,
             site: None,
             authority: "other.test".into(),
@@ -741,6 +930,7 @@ mod tests {
         assert!(!waiter.pending());
         assert_eq!(count.0.load(Ordering::Relaxed), 1);
         assert!(matches!(checkout(primary), Checkout::Dial(_)));
+        assert!(registry.downstreams.get().is_none());
     }
 
     #[test]
@@ -799,7 +989,22 @@ mod driver_tests {
                 .unwrap()
                 .with_http_version(ProxyHttpVersion::V2)
                 .unwrap();
-        let mut relay = handler.start(&crate::reverse_proxy::tests::test_request(), false)?;
+        connect_http2(
+            worker,
+            &handler,
+            &crate::reverse_proxy::tests::test_request(),
+            probe,
+        )
+        .map(|(stream, _)| stream)
+    }
+
+    fn connect_http2(
+        worker: &ExchangeContext,
+        handler: &ReverseProxyHandler,
+        request: &crate::Request,
+        probe: bool,
+    ) -> Result<(Stream, Option<Arc<Flight>>), u16> {
+        let mut relay = handler.start(request, false)?;
         if probe {
             // A health probe has no downstream selection or buffer lease.
             relay.selected = None;
@@ -815,7 +1020,69 @@ mod driver_tests {
             worker.connector.dispatch_network_events().unwrap();
             std::thread::yield_now();
         }
-        Ok(opening.stream.take().unwrap())
+        Ok((opening.stream.take().unwrap(), opening.flight.take()))
+    }
+
+    #[test]
+    fn downstream_connections_skip_unrelated_active_and_idle_sockets() {
+        use crate::reverse_proxy::proxy_protocol_tests::downstream;
+
+        let worker = ExchangeContext::new(
+            Connector::new(),
+            TimerService::new(),
+            &HttpConfig::default(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let handler = super::tests::proxy_handler(listener.local_addr().unwrap().port());
+        let requests: Vec<_> = (0..8).map(|_| downstream(None)).collect();
+        let open = |req| connect_http2(&worker, &handler, req, false).unwrap().0;
+        let mut peers = Vec::new();
+        let mut streams = Vec::new();
+        ROUTE_CHECKS.set(0);
+        for req in &requests {
+            let (stream, flight) = connect_http2(&worker, &handler, req, false).unwrap();
+            let flight = flight.expect("first dial");
+            let mut peer = listener.accept().unwrap().0;
+            peer.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap();
+            let end = Instant::now() + Duration::from_secs(3);
+            while !stream.started() {
+                assert!(stream.poll_head(false).unwrap().is_none());
+                assert!(Instant::now() < end);
+            }
+            stream.publish(&worker, Some(&flight));
+            // A published connection must not pin its completed flight,
+            // even if there is no second request to trim dead references.
+            assert_eq!(Arc::weak_count(&flight), 0);
+            streams.push(stream);
+            peers.push(peer);
+        }
+        assert_eq!(ROUTE_CHECKS.get(), 0);
+        let registry = &worker.upstreams.extended;
+        assert_eq!(registry.bucket_count(), requests.len());
+        let first = Arc::downgrade(&streams[0].owner);
+        let sibling = open(&requests[0]);
+        assert!(Arc::ptr_eq(&sibling.owner, &streams[0].owner));
+        assert_eq!(ROUTE_CHECKS.get(), 1);
+        drop((sibling, streams));
+        let reused = open(&requests[0]);
+        assert!(first.ptr_eq(&Arc::downgrade(&reused.owner)));
+        assert_eq!(ROUTE_CHECKS.get(), 2);
+        drop(reused);
+        worker.close_downstream(requests[0].proxy_transport().unwrap());
+        assert_eq!(first.strong_count(), 0);
+        assert_eq!(registry.bucket_count(), requests.len() - 1);
+        // A failed active connection is never parked. A live one can finish
+        // during worker drain but must not re-publish or return to idle.
+        let failed = open(&requests[1]);
+        failed.owner.lock().failure = Some(io::ErrorKind::ConnectionAborted);
+        drop(failed);
+        assert_eq!(registry.bucket_count(), requests.len() - 2);
+        let draining = open(&requests[2]);
+        let weak = Arc::downgrade(&draining.owner);
+        worker.upstreams.close();
+        assert_eq!(registry.bucket_count(), 0);
+        drop(draining);
+        assert_eq!(weak.strong_count(), 0);
     }
 
     #[test]
@@ -857,7 +1124,7 @@ mod driver_tests {
                 assert!(first.poll_head(false).unwrap().is_none());
                 assert!(Instant::now() < end);
             }
-            first.publish(&worker);
+            first.publish(&worker, None);
             let sibling = open_http2(&worker, &listener, false).unwrap();
             assert!(Arc::ptr_eq(&first.owner, &sibling.owner));
             sibling.drive().unwrap();
@@ -938,7 +1205,7 @@ mod driver_tests {
         }
         assert_eq!(read_frame(&mut peer), 4);
         assert_eq!(read_frame(&mut peer), 1);
-        first.publish(&worker);
+        first.publish(&worker, None);
         let mut streams = vec![first];
         for count in &counters[1..] {
             let Checkout::Open(stream) = worker

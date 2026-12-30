@@ -342,3 +342,48 @@ mod unix {
         }
     }
 }
+
+#[test]
+fn proxy_protocol_maps_fastcgi_endpoints_without_changing_host_or_tls() {
+    use aeg_maia::net::proxy_protocol::{ProxyEndpoints, Version as ProxyVersion};
+    let mut ctx = context();
+    let pair = ProxyEndpoints {
+        source: "203.0.113.7:41321".parse().unwrap(),
+        destination: "198.51.100.4:9443".parse().unwrap(),
+    };
+    ctx.request.tcp = Some(Arc::new(crate::TcpMetadata {
+        proxy_transport: Some(Arc::new(crate::ProxyTransport::new(
+            Some(ProxyVersion::V2),
+            Some(pair),
+        ))),
+        local_addr: Some(pair.destination),
+    }));
+    ctx.request.peer_addr = Some(pair.source);
+    ctx.request.client_ip = Some(pair.source.ip());
+    ctx.request
+        .headers
+        .retain(|h| !h.name.eq_ignore_ascii_case("host"));
+    ctx.request.headers.push(Header {
+        name: "Host".into(),
+        value: "example.org:9000".into(),
+    });
+    let prepared = super::prepare(&ctx, false).unwrap();
+    let bytes = super::request::encode(
+        &ctx,
+        &prepared,
+        &super::request::Template::new(None).unwrap(),
+        0,
+    )
+    .unwrap();
+    let wire = String::from_utf8_lossy(&bytes);
+    for field in [
+        "REMOTE_ADDR203.0.113.7",
+        "REMOTE_PORT41321",
+        "SERVER_ADDR198.51.100.4",
+        "SERVER_PORT9443",
+        "HTTP_HOSTexample.org:9000",
+        "REQUEST_SCHEMEhttp",
+    ] {
+        assert!(wire.contains(field), "{field}: {wire}");
+    }
+}

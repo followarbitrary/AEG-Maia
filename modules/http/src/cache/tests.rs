@@ -321,6 +321,19 @@ fn purge_only_accepts_loopback_and_invalidates_all_variants_of_one_target() {
         assert_eq!(read("/", "Host: a"), 0);
     }
     ctx.request.client_ip = Some("127.0.0.1".parse().unwrap());
+    // A PROXY source cannot grant local-only access to a nonlocal socket.
+    use aeg_maia::net::proxy_protocol::{ProxyEndpoints, Version};
+    let mut transport = crate::ProxyTransport::new(Some(Version::V1), None);
+    transport.socket_endpoints = Some(ProxyEndpoints {
+        source: "192.0.2.5:4000".parse().unwrap(),
+        destination: "127.0.0.1:80".parse().unwrap(),
+    });
+    ctx.request.tcp = Some(Arc::new(crate::TcpMetadata {
+        proxy_transport: Some(Arc::new(transport)),
+        ..Default::default()
+    }));
+    assert_eq!(router.handle(&ctx).status, 403);
+    ctx.request.tcp = None;
     assert_eq!(router.handle(&ctx).status, 204);
     assert_eq!(read("/", "Host: a"), 3);
     assert_eq!(read("/", "Host: a\r\nAccept: text/plain"), 4);

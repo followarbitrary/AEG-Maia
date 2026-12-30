@@ -5,12 +5,13 @@ use super::PoolKey;
 use super::capacity::{self, Limit, Permit};
 use super::dial::{Candidates, Endpoint};
 use super::multiplexed::{Registry, Shared};
+use super::proxy_protocol::Owner;
 use crate::HttpConfig;
 use aeg_maia::net::ConnectedConnection;
 #[cfg(test)]
 use aeg_maia::net::RemoteEndpoint;
 use aeg_maia::timer::{TimerId, TimerService};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 #[cfg(test)]
 use std::io::{ErrorKind, Read};
 use std::sync::{Arc, Mutex, Weak};
@@ -83,6 +84,16 @@ struct Entries {
     // Increasing idle IDs also give global expiry and eviction order.
     older: BTreeMap<u64, Indexed>,
     latest: HashMap<IdleTarget, u64>,
+    // Only populated for PROXY-enabled connections. Closing a downstream
+    // removes its idle HTTP/1 and HTTP/2 transports without scanning the pool.
+    downstreams: HashMap<Owner, DownstreamIdle>,
+}
+
+// Usually a downstream has only one idle socket. Keep that ID inline so a
+// checkout/return pair does not free and allocate a tree on every request.
+struct DownstreamIdle {
+    first: u64,
+    more: BTreeSet<u64>,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -133,12 +144,23 @@ impl Entries {
         if let Some((&id, _)) = self.older.first_key_value() {
             return self.remove(id);
         }
-        self.recent.pop_front()
+        self.remove_recent(0)
     }
 
     fn push_back(&mut self, idle: Idle) {
         if self.recent.len() == SMALL_POOL || !self.older.is_empty() {
             self.index_recent();
+        }
+        if let Some(owner) = idle.key.downstream() {
+            self.downstreams
+                .entry(owner.clone())
+                .and_modify(|ids| {
+                    ids.more.insert(idle.id);
+                })
+                .or_insert_with(|| DownstreamIdle {
+                    first: idle.id,
+                    more: BTreeSet::new(),
+                });
         }
         self.recent.push_back(idle);
     }
@@ -167,9 +189,30 @@ impl Entries {
             .or_else(|| self.older.get_mut(&id).map(|node| &mut node.idle))
     }
 
+    fn detach(&mut self, idle: &Idle) {
+        let Some(owner) = idle.key.downstream() else {
+            return;
+        };
+        if let Some(ids) = self.downstreams.get_mut(owner) {
+            if ids.first != idle.id {
+                ids.more.remove(&idle.id);
+            } else if let Some(next) = ids.more.pop_first() {
+                ids.first = next;
+            } else {
+                self.downstreams.remove(owner);
+            }
+        }
+    }
+
+    fn remove_recent(&mut self, index: usize) -> Option<Idle> {
+        let idle = self.recent.remove(index)?;
+        self.detach(&idle);
+        Some(idle)
+    }
+
     fn remove(&mut self, id: u64) -> Option<Idle> {
         if let Some(i) = self.recent.iter().position(|entry| entry.id == id) {
-            return self.recent.remove(i);
+            return self.remove_recent(i);
         }
         let node = self.older.remove(&id)?;
         if let Some(previous) = node.previous {
@@ -185,16 +228,35 @@ impl Entries {
         if self.older.is_empty() {
             self.latest = HashMap::new();
         }
+        self.detach(&node.idle);
         Some(node.idle)
     }
 
     fn take_http(&mut self, key: &Arc<PoolKey>, peers: Candidates<'_>) -> Option<Idle> {
+        if let Some(owner) = key.downstream() {
+            let ids = self.downstreams.get(owner)?;
+            if ids.more.is_empty() {
+                // A private socket may belong to a different route or a
+                // previous DNS answer. The owner alone never grants a hit.
+                let id = ids.first;
+                if let Some(i) = self.recent.iter().rposition(|entry| entry.id == id) {
+                    if self.recent[i].matches_http(key, peers) {
+                        return self.remove_recent(i);
+                    }
+                    return None;
+                }
+                if self.older.get(&id)?.idle.matches_http(key, peers) {
+                    return self.remove(id);
+                }
+                return None;
+            }
+        }
         if let Some(i) = self
             .recent
             .iter()
             .rposition(|entry| entry.matches_http(key, peers))
         {
-            return self.recent.remove(i);
+            return self.remove_recent(i);
         }
         if self.older.is_empty() {
             return None;
@@ -211,7 +273,7 @@ impl Entries {
     fn take_extended(&mut self, owner: &Arc<Shared>) -> Option<Idle> {
         if let Some(i) = self.recent.iter().rposition(|entry|
             matches!(&entry.socket, Resource::Extended(shared) if Arc::ptr_eq(shared, owner))) {
-            return self.recent.remove(i);
+            return self.remove_recent(i);
         }
         let id = *self
             .latest
@@ -243,6 +305,25 @@ pub(crate) struct Pool {
     descriptors: Arc<Limit>,
     // Newest last. None permanently disables returns when the worker drains.
     idle: Mutex<Option<IdleQueue>>,
+}
+
+impl crate::ExchangeContext {
+    pub(crate) fn close_downstream(&self, transport: &Arc<crate::ProxyTransport>) {
+        // Mark before obtaining the idle lock, so late response drops and
+        // background cache refreshes cannot put an orphan back in the pool.
+        transport.close();
+        let mut guard = self
+            .upstreams
+            .idle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(idle) = guard.as_mut() else { return };
+        if let Some(ids) = idle.entries.downstreams.remove(&Owner::new(transport)) {
+            for id in std::iter::once(ids.first).chain(ids.more) {
+                idle.entries.remove(id);
+            }
+        }
+    }
 }
 
 impl Pool {
@@ -372,6 +453,9 @@ impl Pool {
     fn retain(self: &Arc<Self>, key: Arc<PoolKey>, mut socket: Resource) {
         let mut guard = self.idle.lock().unwrap_or_else(|p| p.into_inner());
         let Some(idle) = guard.as_mut() else { return };
+        if !key.can_pool() {
+            return;
+        }
         let Some(expires) = Instant::now().checked_add(self.timeout) else {
             return;
         };
@@ -402,7 +486,14 @@ impl Pool {
             http.watch_idle(self, id);
         }
         if idle.entries.len() >= self.limit {
-            idle.entries.pop_front();
+            let victim = idle.entries.pop_front().expect("nonempty idle pool");
+            #[cfg(target_os = "linux")]
+            if matches!(victim.socket, Resource::Http(_)) {
+                if let Some(owner) = victim.key.downstream() {
+                    owner.note_eviction();
+                }
+            }
+            drop(victim);
         }
         idle.entries.push_back(Idle {
             key,
@@ -547,6 +638,7 @@ mod idle_tests {
 
     fn key() -> Arc<PoolKey> {
         Arc::new(PoolKey {
+            proxy: None,
             proxy_host: None,
             site: None,
             authority: "pool.test".into(),
@@ -598,6 +690,138 @@ mod idle_tests {
     }
 
     #[test]
+    fn downstream_close_removes_indexed_and_recent_sockets_and_refuses_late_returns() {
+        let worker = ExchangeContext::new(
+            Connector::new(),
+            TimerService::new(),
+            &HttpConfig::default(),
+        );
+        let pool = &worker.upstreams;
+        let owner = Arc::new(crate::ProxyTransport::new(None, None));
+        let mut bound = key();
+        Arc::get_mut(&mut bound).unwrap().proxy =
+            Some(crate::reverse_proxy::ProtocolHeader::forward(
+                aeg_maia::net::proxy_protocol::Version::V2,
+                &owner,
+            ));
+        let (indexed, _indexed_peer) = socket(pool);
+        let (recent, _recent_peer) = socket(pool);
+        let (other, _other_peer) = socket(pool);
+        let (late, _late_peer) = socket(pool);
+        pool.put(bound.clone(), indexed);
+        pool.put(key(), other);
+        pool.idle
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .entries
+            .index_recent();
+        pool.put(bound.clone(), recent);
+        worker.close_downstream(&owner);
+        pool.put(bound, late);
+        let idle = pool.idle.lock().unwrap();
+        let entries = &idle.as_ref().unwrap().entries;
+        assert!(entries.downstreams.is_empty());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries.front().unwrap().key, key());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_eviction_only_paces_the_evicted_downstream_and_never_rechecks() {
+        use super::super::{ReverseProxyHandler, proxy_protocol_tests::downstream};
+        use crate::{Exchange, ExchangePoll, RouteConfig, SendProxyProtocol};
+        let worker = ExchangeContext::new(
+            Connector::new(),
+            TimerService::new(),
+            &HttpConfig {
+                proxy_pool_max_idle: 1,
+                ..Default::default()
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let handler = ReverseProxyHandler::from_route(
+            &RouteConfig {
+                proxy_pass: Some(listener.local_addr().unwrap().to_string()),
+                send_proxy_protocol: Some(SendProxyProtocol::V2),
+                ..Default::default()
+            },
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        let a = downstream(None);
+        let b = downstream(None);
+        let c = downstream(None);
+        let mut first = handler.start(&a, false).unwrap();
+        let second = handler.start(&b, false).unwrap();
+        let mut unrelated = handler.start(&c, false).unwrap();
+        let pool = &worker.upstreams;
+        let (old, _peer1) = pair(pool, &worker.connector, &listener);
+        let (new, _peer2) = pair(pool, &worker.connector, &listener);
+        pool.put(first.origin.key.clone(), old);
+        pool.put(second.origin.key.clone(), new);
+        let _busy = pool.reserve_socket().unwrap();
+        let poll = |r: &mut super::super::Relay| {
+            r.poll_http1(&worker, Waker::noop(), true, &mut None)
+                .unwrap()
+        };
+        assert!(!matches!(poll(&mut unrelated), ExchangePoll::Yield));
+        assert!(matches!(poll(&mut first), ExchangePoll::Yield));
+        // A subsequent check-in is not a reason to repeat the failed
+        // lookup or to extend the bound on the original dial.
+        let (late, _peer3) = pair(pool, &worker.connector, &listener);
+        pool.put(first.origin.key.clone(), late);
+        for _ in 0..3 {
+            assert!(matches!(poll(&mut first), ExchangePoll::Yield));
+        }
+        assert!(!matches!(poll(&mut first), ExchangePoll::Yield));
+        assert!(!first.dial.reused);
+        let mut next = handler.start(&a, false).unwrap();
+        assert!(!matches!(poll(&mut next), ExchangePoll::Yield));
+        assert!(next.dial.reused);
+    }
+
+    #[test]
+    fn private_checkout_only_checks_the_owners_socket_and_still_checks_host_and_dns() {
+        let pool = Pool::new(TimerService::new(), &HttpConfig::default());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let connector = Connector::new();
+        let mut clients = Vec::new();
+        for _ in 0..8 {
+            let owner = Arc::new(crate::ProxyTransport::new(None, None));
+            let mut bound = key();
+            Arc::get_mut(&mut bound).unwrap().proxy =
+                Some(crate::reverse_proxy::ProtocolHeader::forward(
+                    aeg_maia::net::proxy_protocol::Version::V2,
+                    &owner,
+                ));
+            let (socket, peer) = pair(&pool, &connector, &listener);
+            pool.put(bound.clone(), socket);
+            clients.push((owner, bound, peer));
+        }
+        let (_, first, peer) = &clients[0];
+        let endpoints = [RemoteEndpoint::new(listener.local_addr().unwrap()).unwrap()];
+        let checkout = |key: &Arc<PoolKey>, peers: &[RemoteEndpoint]| {
+            pool.checkout(key, Candidates::Ip(peers), Waker::noop())
+        };
+        let mut other = first.clone();
+        Arc::make_mut(&mut other).proxy_host = Some("other.test".into());
+        assert!(checkout(&other, &endpoints).is_none());
+        assert!(checkout(first, &[]).is_none());
+        KEY_CHECKS.set(0);
+        let hit = checkout(first, &endpoints).unwrap();
+        assert_eq!(KEY_CHECKS.get(), 1);
+        assert_eq!(
+            hit.connection.local_addr().unwrap(),
+            peer.peer_addr().unwrap()
+        );
+        assert!(checkout(first, &endpoints).is_none());
+        assert_eq!(KEY_CHECKS.get(), 1);
+    }
+
+    #[test]
     fn indexed_checkout_skips_unrelated_authorities_and_preserves_eviction_order() {
         let pool = Pool::new(
             TimerService::new(),
@@ -610,9 +834,10 @@ mod idle_tests {
         let connector = Connector::new();
         let name = |i| {
             Arc::new(PoolKey {
+                proxy: None,
                 proxy_host: None,
                 site: None,
-                authority: format!("site-{i}.test"),
+                authority: format!("site-{i}.test").into(),
                 tls: None,
             })
         };
@@ -738,12 +963,14 @@ mod idle_tests {
         let worker = ExchangeContext::new(Connector::new(), timers.clone(), &HttpConfig::default());
         let pool = &worker.upstreams;
         let key = Arc::new(PoolKey {
+            proxy: None,
             proxy_host: None,
             site: None,
             authority: "a.example".into(),
             tls: None,
         });
         let other = Arc::new(PoolKey {
+            proxy: None,
             proxy_host: None,
             site: None,
             authority: "b.example".into(),

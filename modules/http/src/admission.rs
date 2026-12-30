@@ -5,6 +5,7 @@ mod table;
 use crate::{Handler, Header, HttpConfig, HttpContext};
 use aeg_maia::memory::SharedMemory;
 use aeg_maia::net::TlsHandshakeInfo;
+use aeg_maia::net::proxy_protocol::{ProxyEndpoints, Version as ProxyVersion};
 use shared::Shared;
 pub(crate) use shared::{capacity, region};
 use std::collections::BTreeMap;
@@ -152,6 +153,9 @@ pub(crate) struct Lease {
     // One-based shared record index.
     id: usize,
     pub(crate) peer_addr: SocketAddr,
+    pub(crate) tcp: Option<Arc<crate::TcpMetadata>>,
+    // Only the parent TCP lease retires the private upstream pool.
+    pool_owner: Option<std::sync::Weak<crate::ExchangeContext>>,
     trusted_proxy: bool,
     // A trusted proxy returns its IP reservation after a single HTTP exchange.
     admitted_head: bool,
@@ -204,8 +208,7 @@ impl HttpContext {
             }
         });
         if let Some(lease) = lease {
-            self.request.peer_addr = Some(lease.peer_addr);
-            self.request.client_ip = Some(lease.client_ip());
+            lease.attach(&mut self.request);
         }
         self.request.tls = self.pending_tls.take();
         if let Some(engine) = phases {
@@ -314,9 +317,20 @@ impl Admission {
         config: &HttpConfig,
         transport: Transport,
     ) -> Option<Lease> {
+        self.reserve_transport(peer_addr, config, transport, false)
+    }
+
+    /// An incomplete PROXY header occupies a connection and bounded buffer
+    /// capacity, but has no client identity to trust or charge yet.
+    pub(crate) fn reserve_transport(
+        &self,
+        peer_addr: SocketAddr,
+        config: &HttpConfig,
+        transport: Transport,
+        pending_proxy: bool,
+    ) -> Option<Lease> {
         let ip = peer_addr.ip().to_canonical();
-        // Pooled proxies reserve TCP capacity here and IP capacity at each head.
-        let trusted_proxy = config.is_trusted_proxy(ip);
+        let trusted_proxy = !pending_proxy && config.is_trusted_proxy(ip);
         let http1 = matches!(
             transport,
             Transport::Tcp {
@@ -329,8 +343,12 @@ impl Admission {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .acquire(
-                (!trusted_proxy).then_some(ip),
-                config.connection_limit_for(ip),
+                (!pending_proxy && !trusted_proxy).then_some(ip),
+                if pending_proxy {
+                    0
+                } else {
+                    config.connection_limit_for(ip)
+                },
                 config.max_connections,
                 transport,
                 http1 && trusted_proxy && can_reuse_http1(config),
@@ -338,6 +356,8 @@ impl Admission {
         let mut lease = Lease {
             usage: self.usage.clone(),
             peer_addr,
+            tcp: None,
+            pool_owner: None,
             id,
             trusted_proxy,
             admitted_head: false,
@@ -351,6 +371,9 @@ impl Admission {
         };
         if http1 {
             lease.selected_http1(config);
+        }
+        if pending_proxy && !lease.retain(aeg_maia::net::proxy_protocol::MAX_V2_BYTES) {
+            return None;
         }
         Some(lease)
     }
@@ -377,6 +400,51 @@ impl Admission {
 }
 
 impl Lease {
+    pub(crate) fn attach(&self, request: &mut crate::Request) {
+        request.peer_addr = Some(self.peer_addr);
+        request.tcp = self.tcp.clone();
+        request.client_ip = Some(self.client_ip());
+    }
+
+    /// Keep the wire identity separate from per-request XFF resolution.
+    pub(crate) fn set_transport(
+        &mut self,
+        version: Option<ProxyVersion>,
+        endpoints: Option<ProxyEndpoints>,
+        pool: Option<&Arc<crate::ExchangeContext>>,
+    ) {
+        let mut transport = crate::ProxyTransport::new(version, endpoints);
+        let tcp = Arc::make_mut(self.tcp.get_or_insert_with(Default::default));
+        transport.socket_endpoints = tcp.local_addr.map(|destination| ProxyEndpoints {
+            source: self.peer_addr,
+            destination,
+        });
+        if let Some(pair) = endpoints {
+            self.peer_addr = pair.source;
+            tcp.local_addr = Some(pair.destination);
+        }
+        tcp.proxy_transport = Some(Arc::new(transport));
+        self.pool_owner = pool.map(Arc::downgrade);
+    }
+
+    /// Called once after the header has been consumed and addresses replaced.
+    pub(crate) fn admit_proxy_peer(&mut self, config: &HttpConfig) -> bool {
+        if !self.retain(0) {
+            return false;
+        }
+        let ip = self.peer_addr.ip().to_canonical();
+        self.trusted_proxy = config.is_trusted_proxy(ip);
+        // A direct client keeps its IP slot on the parent for the entire
+        // connection. A trusted hop is charged at each validated request head.
+        self.trusted_proxy
+            || self
+                .usage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .admit_head(self.id, ip, config.connection_limit_for(ip), false)
+                .unwrap_or(false)
+    }
+
     // Mixed TCP listeners defer this optimization until the codec is known.
     // HTTP/2 and multiplexed stream leases never use this HTTP/1 policy.
     pub(crate) fn selected_http1(&mut self, config: &HttpConfig) {
@@ -434,6 +502,8 @@ impl Lease {
         Ok(id.map(|(id, charged)| Self {
             usage: self.usage.clone(),
             peer_addr: self.peer_addr,
+            tcp: self.tcp.clone(),
+            pool_owner: None,
             id,
             trusted_proxy: self.trusted_proxy,
             admitted_head: false,
@@ -596,6 +666,11 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        if let Some(worker) = self.pool_owner.as_ref().and_then(std::sync::Weak::upgrade) {
+            if let Some(transport) = self.tcp.as_ref().and_then(|t| t.proxy_transport.as_ref()) {
+                worker.close_downstream(transport);
+            }
+        }
         let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
         if !self.clean_h3 || !usage.recycle_h3(self.id) {
             usage.release(self.id, true);
@@ -838,5 +913,107 @@ mod tests {
             admission.rejection_warning(now + Duration::from_secs(1)),
             Some(1000)
         );
+    }
+}
+
+#[cfg(test)]
+mod proxy_protocol_tests {
+    use super::*;
+    const TCP: Transport = Transport::Tcp {
+        http1_only: false,
+        tls: false,
+    };
+
+    #[test]
+    fn proxy_protocol_charges_header_then_advertised_peer_and_inherits_across_streams() {
+        let admission = Admission::new(8192);
+        let config = HttpConfig {
+            max_connections_per_ip: 1,
+            ..Default::default()
+        };
+        let physical = "10.0.0.1:1234".parse().unwrap();
+        let local = "192.0.2.100:8080".parse().unwrap();
+        let endpoints = ProxyEndpoints {
+            source: "203.0.113.42:4567".parse().unwrap(),
+            destination: "203.0.113.99:80".parse().unwrap(),
+        };
+        let mut first = admission
+            .reserve_transport(physical, &config, TCP, true)
+            .unwrap();
+        let mut second = admission
+            .reserve_transport(physical, &config, TCP, true)
+            .unwrap();
+        assert!(
+            admission
+                .reserve_transport(physical, &config, TCP, true)
+                .is_none()
+        );
+        first.tcp = Some(Arc::new(crate::TcpMetadata {
+            local_addr: Some(local),
+            ..Default::default()
+        }));
+        first.set_transport(Some(ProxyVersion::V1), Some(endpoints), None);
+        assert!(first.admit_proxy_peer(&config));
+        let mut stream = first.for_stream().unwrap();
+        stream.admit_head(&config, &[]).unwrap();
+        let mut request = crate::v1::parser::parse_request(
+            b"GET / HTTP/1.1\r\nHost: edge.test\r\n\r\n",
+            crate::v1::parser::ParseLimits {
+                max_header_bytes: 1024,
+                max_body_bytes: 0,
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .request;
+        stream.attach(&mut request);
+        assert_eq!(request.peer_addr, Some(endpoints.source));
+        assert_eq!(request.local_addr(), Some(endpoints.destination));
+        assert_eq!(request.transport_peer_addr(), Some(physical));
+        assert_eq!(request.transport_local_addr(), Some(local));
+        assert_eq!(request.client_ip, Some(endpoints.source.ip()));
+        second.set_transport(Some(ProxyVersion::V2), Some(endpoints), None);
+        assert!(!second.admit_proxy_peer(&config));
+        drop(second);
+        drop(stream);
+        assert!(admission.acquire(endpoints.source, &config).is_none());
+        drop(first);
+        assert!(admission.acquire(endpoints.source, &config).is_some());
+    }
+
+    #[test]
+    fn proxy_protocol_only_uses_the_replaced_source_for_xff() {
+        let config = HttpConfig {
+            trusted_proxies: vec!["10.1.1.1".parse().unwrap()],
+            ..Default::default()
+        };
+        let admission = Admission::new(16384);
+        for (peer, source, expected) in [
+            ("10.1.1.1:1234", "203.0.113.9:123", "203.0.113.9"),
+            ("203.0.113.9:1234", "10.1.1.1:123", "192.0.2.5"),
+        ] {
+            let mut lease = admission
+                .reserve_transport(peer.parse().unwrap(), &config, TCP, true)
+                .unwrap();
+            lease.set_transport(
+                Some(ProxyVersion::V2),
+                Some(ProxyEndpoints {
+                    source: source.parse().unwrap(),
+                    destination: "10.0.0.2:443".parse().unwrap(),
+                }),
+                None,
+            );
+            assert!(lease.admit_proxy_peer(&config));
+            lease
+                .admit_head(
+                    &config,
+                    &[Header {
+                        name: "X-Forwarded-For".into(),
+                        value: "192.0.2.5".into(),
+                    }],
+                )
+                .unwrap();
+            assert_eq!(lease.client_ip(), expected.parse::<IpAddr>().unwrap());
+        }
     }
 }

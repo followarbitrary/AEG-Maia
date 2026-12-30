@@ -35,6 +35,7 @@ impl AccessFields {
             Err(_) if !config.access_log => return,
             Err((request_id, started)) => AccessLog {
                 peer_addr: lease.map(|lease| lease.peer_addr),
+                local_addr: lease.and_then(|lease| lease.tcp.as_ref()?.local_addr),
                 client_ip: lease.map(Lease::client_ip),
                 tls: tls.cloned(),
                 http_host: None,

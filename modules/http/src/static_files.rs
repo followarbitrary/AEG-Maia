@@ -1095,6 +1095,7 @@ pub(crate) mod tests {
     fn request(method: &str, uri: &str) -> HttpContext {
         let request = Request {
             peer_addr: None,
+            tcp: None,
             client_ip: None,
             tls: None,
             method: method.into(),

@@ -219,6 +219,7 @@ body = "ok\n"
 | `versions` | `["v1"]` | 可多选，数组不能为空或包含重复项。`v1` 接受 HTTP/1.0 和 HTTP/1.1，`v2` 启用 HTTP/2，`v3` 启用 HTTP/3。 |
 | `routes` | 省略 | [监听的默认路由](#按监听配置独立路由)，每个元素为一个路由表。 |
 | `sites` | 省略 | 该监听的虚拟主机列表，每个元素包含 `server_names` 和自己的 `routes`。 |
+| `proxy_protocol` | `false` | 本监听或任一站点开启时，整个 TCP 监听在 TLS 或 HTTP 前接收 [PROXY v1 或 v2](#proxy-protocol)。 |
 | `tls` | `false` | 设为 `true` 时使用 `[modules.http.tls]` 的证书和策略。启用 `v3` 必须设为 `true`。 |
 
 **内联表省略 `tls` 时始终使用明文。** 端口号和模块证书都不会自动开启 HTTPS，也不会触发重定向。同一地址的 TCP 和 UDP 监听各只能声明一次。只需要 HTTP/1.1 和 HTTP/2 的 HTTPS 时，将 443 的 `versions` 改为 `["v1", "v2"]`，此时只绑定 TCP。
@@ -664,6 +665,22 @@ HTTP/3 新流同样只在共享登记尚未执行时延后，最多重试 4 轮�
 
 出现登记失败时，worker 每秒最多汇总一次 `HTTP reservations refused`。其中 `admission_busy` 统计繁忙导致的申请失败，`buffer_limit` 统计共享表拒绝的缓冲增额。两者均按申请次数计数。HTTP/1、HTTP/2、HTTP/3 的准入延后分别按秒汇总到 INFO 日志的 `h1_deferred`、`h2_deferred`、`h3_deferred`。同一请求可计多次，最终成功或未能保留输入的请求均可能触发此计数。连接和 IP 容量限制仍独立生效。多 worker 反代回归场景及测试结果见[反代与短响应复测](../../docs/http-proxy-baselines.md#http-proxy-retest)。
 
+### PROXY protocol
+
+在 TCP 监听或其中任一站点设置 `proxy_protocol = true`，该 IP 和端口上的所有 TCP 站点都会在 TLS 或 HTTP 前要求一个 v1 或 v2 头。版本自动识别。该入口接受所有能够连接的发送方声明的地址，部署时应限制网络来源。UDP 上的 HTTP/3 独立运行。
+
+```toml
+[modules.http]
+listen = [{ address = "127.0.0.1:9080", proxy_protocol = true }]
+
+[[modules.http.routes]]
+path = "/"
+proxy_pass = "127.0.0.1:9000"
+send_proxy_protocol = "v2"
+```
+
+出站独立设置 `send_proxy_protocol`，支持 `"off"`（默认）、`"auto"`、`"v1"`、`"v2"`。`"auto"` 沿用入站版本，无入站头时发 v2。使用 `proxy_upstream` 时在命名组上设置，引用路由必须省略此字段，包括 `"off"`。上游每条 TCP 连接只在开头发送一次，连接复用限定在同一下游 TCP 连接内。见[地址语义、协议限制和双端示例](../../docs/proxy-protocol.md)。
+
 ### 可信入口代理与共享 NAT 出口
 
 当其他代理位于 Maia 前方时，可在 `[modules.http]` 中指定可信来源并调整客户端限额。这些设置影响入站请求的地址识别。路由的 `proxy_pass`、`proxy_backends` 或 `proxy_upstream` 决定出站连接的目标。示例地址需替换为实际地址。
@@ -675,7 +692,7 @@ trusted_proxies = ["192.0.2.10", "2001:db8:100::/64"]
 max_connections_per_ip_overrides = { "203.0.113.8" = 256 }
 ```
 
-默认 `trusted_proxies = []`，所有连接都按 TCP 或 QUIC 对端 IP 限额，忽略 `X-Forwarded-For`。使用**反向代理**时，仅将受控代理的 IPv4、IPv6 地址或专用 CIDR 加入列表，最多 256 项。CIDR 必须使用网络地址且前缀长度大于 0。入口代理应使用实际看到的来源 IP 覆盖客户端传来的同名头，或将该 IP 追加到最右侧。不要把普通客户端所在的网段列为可信代理。
+PROXY 头处理完成后，HTTP 用替换后的来源 IP 判断是否信任 `X-Forwarded-For`。默认 `trusted_proxies = []`，忽略该 HTTP 头，按连接的有效来源 IP 限额。此列表不限制 PROXY 头的接收。使用**反向代理**时，仅将受控代理的 IPv4、IPv6 地址或专用 CIDR 加入列表，最多 256 项。CIDR 必须使用网络地址且前缀长度大于 0。入口代理应使用实际看到的来源 IP 覆盖客户端传来的同名头，或将该 IP 追加到最右侧。不要把普通客户端所在的网段列为可信代理。
 
 来自可信代理的 HTTP 和 HTTPS 请求会按出现顺序合并多行 `X-Forwarded-For`，从右向左跳过可信代理，使用遇到的第一个非可信 IP。如果所有地址均可信，取最左侧地址。缺少该头时按对端 IP 计数。只接受不带端口的纯 IP，IPv4 映射地址与对应 IPv4 共用名额。需要检查的部分有非法地址或超过 32 跳时返回 400，随后关闭 HTTP/1 连接或结束相应的 HTTP/2 或 HTTP/3 流。
 
@@ -683,7 +700,9 @@ max_connections_per_ip_overrides = { "203.0.113.8" = 256 }
 
 在**纯 NAT** 环境中，服务端只能看到共享出口 IP。可用 `max_connections_per_ip_overrides` 为已知出口单独调整限额。上例允许 `203.0.113.8` 在所有代的 worker 上合计保持 256 条连接。此表按最终客户端 IP 精确匹配，最多 256 项，取值范围为 0 到 65536。设为 0 只关闭该 IP 的单独限额。配置例外不会赋予代理信任，也不会提高实例总连接上限。
 
-在 Windows 上，为减少先于客户端首包关闭导致的 TCP 重置，明文 HTTP/1 对暂未收到数据的拒绝连接延迟发送固定 503。每个 worker 最多临时保留 16 个这样的套接字，收到首包或到达 25 毫秒期限后在事件循环中尝试发送并关闭。它们不进入业务处理，也不占用已准入名额。队列已满时立即尝试发送，无法保证对端一定收到。
+启用 PROXY 的监听在读取协议头前即达到总连接或缓冲上限，或解析后达到直连来源 IP 上限时，直接关闭连接。进入 HTTP 请求处理后仍按上述规则返回 503。
+
+在 Windows 上，为减少先于客户端首包关闭导致的 TCP 重置，未启用 PROXY 的明文 HTTP/1 对暂未收到数据的拒绝连接延迟发送固定 503。每个 worker 最多临时保留 16 个这样的套接字，收到首包或到达 25 毫秒期限后在事件循环中尝试发送并关闭。它们不进入业务处理，也不占用已准入名额。队列已满时立即尝试发送，无法保证对端一定收到。
 
 ### 访问日志与请求 ID
 
@@ -705,7 +724,7 @@ format = "{timestamp} {http_status} id={request_id} rt={request_time} urt={upstr
 
 - `access_log` 默认 `true`。日志变量 `{path}` 只保留当前目标的编码路径，不含查询串。若阶段回调改写了路径，日志使用改写后的值。`{uri}` 和 `{request_url}` 默认也省略查询串，后者包含协议和请求 Host。仅当 `[modules.http]` 显式设置 `access_log_include_query = true` 时，这两个字段才包含查询串，可能将令牌等敏感信息写入所有 info 输出。三个字段各自最多 1024 字节，按 UTF-8 边界截断，URL 的协议和 Host 也计入上限。`{http_host}` 和 `{http_method}` 分别限为 512 和 32 字节，过长时末尾保留 `...` 标志。建议把状态码、请求 ID 和客户端来源放在可变长度字段之前。
 - worker 启动时根据日志模板选择要保留的字段。模板引用其他模块定义的变量时，HTTP 会保留全部访问字段供自定义 getter 读取，仍按相同规则移除查询串和限制长度。独立调用 `AccessLog::from_request` 始终使用默认策略。业务处理器可以读取含查询串的 `Request.uri`。
-- `Request.client_ip` 和 `AccessLog.client_ip` 为本次请求用于限额的 IP，对应日志变量 `client_ip` 和 `remote_addr`。`Request.peer_addr`、`AccessLog.peer_addr` 和日志变量 `peer_addr` 始终保留原始 TCP 或 QUIC 对端地址。`remote_port` 始终是对端端口，经过代理时无法从转发头推断客户端端口。请求头无法解析或未收齐时，客户端 IP 回退为对端 IP。`http_host` 是请求 Host。无 HTTP 上下文的生命周期日志为 `-`。日志在 HTTP 状态锁外渲染入队，不记录请求体。handled 表示已处理请求或已排队响应，不承诺客户端已收到完整响应。
+- `Request.client_ip` 和 `AccessLog.client_ip` 为本次请求用于限额的 IP，对应日志变量 `client_ip` 和 `remote_addr`。`Request.peer_addr`、`AccessLog.peer_addr` 和日志变量 `peer_addr` 使用解析 PROXY 后的连接对端，`remote_port` 使用其端口。`Request::local_addr()` 和 `AccessLog.local_addr` 对应 TCP 目的地址，日志用 `server_addr` 和 `server_port` 分别输出 IP 和端口。HTTP 转发头不改变这些值。处理器可以用 `transport_peer_addr()` 和 `transport_local_addr()` 查询实际套接字地址。请求头无法解析或未收齐时，客户端 IP 回退为对端 IP。`http_host` 是请求 Host。无 HTTP 上下文的生命周期日志为 `-`。日志在 HTTP 状态锁外渲染入队，不记录请求体。handled 表示已处理请求或已排队响应，不承诺客户端已收到完整响应。
 - 请求头解析成功后，即使准入、上传校验或正文读取失败，访问日志仍按模板采集请求方法、Host 和 URI，查询串遵循同一脱敏规则。请求头尚未解析成功或缓冲预算不足以保留请求头时，仍可记录请求 ID、状态码、请求耗时和已知的连接信息。
 - `request_id` 由系统时间戳、32 字节系统安全随机数和有界样本做 SHA-256，截取 128 位编码为 32 位小写十六进制。每次从前 1 KiB 随机选取最多 256 字节，HTTP/1 采样请求行和头部，HTTP/2 采样不含查询串的路径，HTTP/3 采样解析出的 URI，解析失败时样本可为空。请求体不参与。响应头和访问日志使用同一个 ID。随机源失败时，HTTP/1 关闭连接，HTTP/2 重置当前流，HTTP/3 拒绝请求，均不分派业务。请求 ID 用于关联日志，不能用作鉴权凭据。
 
@@ -888,7 +907,7 @@ disk_max_bytes = 268435456
 - 带 Cookie、授权、范围、条件、缓存指令或未识别请求头的请求直接访问原处理器，不读取或更新缓存。含 `private`、`no-store`、`no-cache`、`Set-Cookie` 等的响应不入缓存。`Vary` 只接受 `Accept`、`Accept-Encoding`、`Accept-Language`。响应的 `s-maxage`、`max-age`、`Expires` 依次优先，扣除已消耗的时间后还受本地 TTL 限制。缺少这些指令时使用配置 TTL。默认过期后重新取完整响应。
 - 内置路由器上的 POST、PUT、DELETE 等写请求得到 2xx 或 3xx 后，**同一 master 下所有 worker** 的目标版本同时失效，包括各请求头变体、过期副本、在途填充和磁盘副本。其他 worker 在查找、接收响应头、发布正文和过期回退时核对[共享计数器](src/cache/shared.rs)。同槽的其他目标可能多一次未命中。已开始发给客户端的响应可以继续完成。上游提前发出 2xx 且继续双向传输时，响应结束或取消会再次失效。旧 worker 即使未配置该目标的缓存，也会发布写入失效。独立 master 和其他机器之间不共享计数。
 - reload 期间，旧 worker 在排空时完成的写请求仍会使同一监听端点上的新缓存失效，包括默认路由与独立路由互换、同地址的 TCP 与 UDP 监听拆分或合并。继承默认路由的监听继续共用缓存。只有一个计数器的路由直接读取该计数器。需要核对多个计数器的路由在发布时记录目标的变更通知。未过期的内存副本只要通知值未变即可复用，通知变化后重新核对本路由的计数器。详见[共享内存](../../docs/shared-memory.md)。
-- 静态文件命中时不重新检查源文件。替换文件后，可从本机发送 `curl -i -X PURGE -H 'Host: edge.test' http://127.0.0.1:8080/catalog`。协议、Host（含端口）、编码路径和查询串须与目标一致。独立配置路由时，须向缓存该响应的监听发送请求。成功返回 204，即使条目已不存在。直连对端和有效客户端地址都必须是回环地址，否则返回 403。配置了 `cache.purge` 的路由组不能再声明同名方法。前置代理应拒绝外部 PURGE，尤其是通过本机代理转发时。
+- 静态文件命中时不重新检查源文件。替换文件后，可从本机发送 `curl -i -X PURGE -H 'Host: edge.test' http://127.0.0.1:8080/catalog`。协议、Host（含端口）、编码路径和查询串须与目标一致。独立配置路由时，须向缓存该响应的监听发送请求。成功返回 204，即使条目已不存在。实际套接字对端、应用 PROXY 头后的来源地址和最终客户端地址都必须是回环地址，否则返回 403。配置了 `cache.purge` 的路由组不能再声明同名方法。前置代理应拒绝外部 PURGE，尤其是通过本机代理转发时。
 
 #### 回源与过期策略
 
@@ -983,7 +1002,7 @@ fastcgi_script = "/srv/app/public/index.php"
 
 - `fastcgi_pass` 要与应用的监听地址一致。Unix 系统可使用文件系统套接字，worker 需要连接权限。TCP 可写成 `127.0.0.1:9000`、`[::1]:9000` 或 `php-fpm:9000`。每个请求独占一条明文连接，完成或取消后关闭。FastCGI 路由不使用 HTTP 上游组、连接池、TLS 或 WebSocket 选项。
 - `fastcgi_script` 是应用进程可见的绝对文件名。使用 PHP-FPM 时请指定该字段，其他不依赖文件名的应用可省略。Maia 将它原样写入 `SCRIPT_FILENAME`，从文件名和父目录生成 `SCRIPT_NAME` 和 `DOCUMENT_ROOT`。请求路径、正则捕获和查询参数都不会改变执行文件。配置检查不连接上游，也不读取脚本。
-- 例如请求 `/app/orders?id=42` 时，应用收到 `REQUEST_URI=/app/orders?id=42`、`QUERY_STRING=id=42`、`SCRIPT_NAME=/index.php`。其他 [CGI 参数](https://www.rfc-editor.org/rfc/rfc3875.html#section-4.1)包括请求方法、HTTP 版本、Host、有效客户端地址、HTTPS 标志和正文类型。`SERVER_PORT` 取 Host 中的端口，缺省时按 HTTP 或 HTTPS 使用 80 或 443。普通请求头转换为 `HTTP_*`，过滤逐跳头、含下划线的别名、客户端转发头和 `Proxy`，并使用 Maia 生成的请求 ID。
+- 例如请求 `/app/orders?id=42` 时，应用收到 `REQUEST_URI=/app/orders?id=42`、`QUERY_STRING=id=42`、`SCRIPT_NAME=/index.php`。其他 [CGI 参数](https://www.rfc-editor.org/rfc/rfc3875.html#section-4.1)包括请求方法、HTTP 版本、Host、有效客户端地址、HTTPS 标志和正文类型。`REMOTE_ADDR` 取有效客户端 IP，`REMOTE_PORT` 取连接来源端口。`SERVER_ADDR` 取可用的 TCP 目的 IP。PROXY 头提供目的地址时，`SERVER_PORT` 取其端口，否则取 Host 中的端口，缺省时按 HTTP 或 HTTPS 使用 80 或 443。普通请求头转换为 `HTTP_*`，过滤逐跳头、含下划线的别名、客户端转发头和 `Proxy`，并使用 Maia 生成的请求 ID。
 - 定长上传按批发送 `STDIN`。分块请求和未声明长度的 HTTP/2、HTTP/3 上传先缓冲，再设置 `CONTENT_LENGTH`，受 `max_body_bytes` 和 1 MiB 两个上限约束。客户端 trailers 经校验后丢弃。应用可以在定长上传结束前开始返回响应正文，包括错误响应。只要响应尚未结束且应用仍在接收数据，Maia 就会继续转发上传内容。
 - 响应按流转发。支持 `Status`、`Content-Length` 和多条 `Set-Cookie`。省略 `Status` 时默认 200，带 `Location` 时默认 302。`STDERR` 不写入客户端响应。应用日志应在应用侧收集。
 - 共用 worker 的 `proxy_max_in_flight`、描述符和 HTTP 缓冲预算。等待上游响应沿用 [proxy_response_timeout_ms](#上游响应超时)。发送响应头前，上游连接失败或协议错误返回 502，资源不足返回 503，超时返回 504。发送响应头后遇到错误会中止当前响应。

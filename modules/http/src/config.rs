@@ -131,7 +131,8 @@ pub struct HttpConfig {
     /// Per-client exceptions, for example a shared NAT address. Never grants proxy trust.
     #[serde(deserialize_with = "deserialize_ip_limits")]
     pub max_connections_per_ip_overrides: BTreeMap<IpAddr, usize>,
-    /// Only these transport peers and proxy hops may supply X-Forwarded-For addresses.
+    /// Peers and hops trusted for X-Forwarded-For after PROXY decoding.
+    /// This setting never gates reception of the PROXY header itself.
     pub trusted_proxies: Vec<TrustedProxy>,
     /// Aggregate capacity of retained HTTP buffers across all workers.
     pub max_buffer_bytes: usize,
@@ -226,6 +227,9 @@ impl Default for HttpConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SiteConfig {
+    /// A single opt-in requires PROXY on the site's entire TCP listener.
+    #[serde(default)]
+    pub proxy_protocol: bool,
     pub server_names: Vec<String>,
     #[serde(default)]
     pub routes: Vec<RouteConfig>,
@@ -346,6 +350,9 @@ impl ProxyBalance {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpstreamConfig {
+    /// Connection policy shared by all routes and probes using this group.
+    #[serde(default)]
+    pub send_proxy_protocol: SendProxyProtocol,
     pub backends: Vec<crate::ProxyBackend>,
     #[serde(default)]
     pub balance: ProxyBalance,
@@ -499,6 +506,18 @@ impl CacheConfig {
     }
 }
 
+/// A PROXY header is sent exactly once on a fresh upstream TCP connection.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SendProxyProtocol {
+    #[default]
+    Off,
+    /// Match the incoming PROXY version, defaulting to v2 for direct clients.
+    Auto,
+    V1,
+    V2,
+}
+
 /// Upstream HTTP protocol, independent of the listener.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -547,6 +566,8 @@ pub struct RouteConfig {
     pub proxy_upstream: Option<String>,
     /// Ordinary requests use HTTP/1.1 unless v2 or v3 is selected.
     pub proxy_http_version: Option<ProxyHttpVersion>,
+    /// Inline proxy groups only. A named group owns this setting even when off.
+    pub send_proxy_protocol: Option<SendProxyProtocol>,
     /// Total setup budget for resolution, connection, handshakes and retries.
     pub proxy_connect_timeout_ms: Option<u64>,
     /// Override the module's response head and body read timeouts.
@@ -596,6 +617,7 @@ impl Default for RouteConfig {
             proxy_sticky_cookie: None,
             proxy_upstream: None,
             proxy_http_version: None,
+            send_proxy_protocol: None,
             proxy_connect_timeout_ms: None,
             proxy_response_timeout_ms: None,
             proxy_host: None,
@@ -983,6 +1005,16 @@ impl HttpConfig {
 
     fn validate_upstreams(upstreams: &BTreeMap<String, UpstreamConfig>) -> Result<(), String> {
         for (name, group) in upstreams {
+            if group.send_proxy_protocol != SendProxyProtocol::Off
+                && group
+                    .backends
+                    .iter()
+                    .any(|node| node.address.starts_with("unix:/"))
+            {
+                return Err(format!(
+                    "HTTP upstreams[{name:?}]: send_proxy_protocol requires TCP backends"
+                ));
+            }
             validate_upstream_name(name)
                 .and_then(|()| {
                     group
@@ -1034,6 +1066,11 @@ impl HttpConfig {
                         .map_err(|error| format!("HTTP routes[{index}]: {error}"))?;
                 }
                 if route.requires_quic() {
+                    if group.send_proxy_protocol != SendProxyProtocol::Off {
+                        return Err(format!(
+                            "HTTP routes[{index}]: send_proxy_protocol requires TCP upstreams"
+                        ));
+                    }
                     crate::ReverseProxyHandler::validate_quic_group(group)
                         .map_err(|error| format!("HTTP routes[{index}]: {error}"))?;
                 }
@@ -1137,6 +1174,27 @@ impl RouteConfig {
             }
         }
         let inline_proxy = self.proxy_pass.is_some() || self.proxy_backends.is_some();
+        if self.proxy_upstream.is_some() && self.send_proxy_protocol.is_some() {
+            return Err("configure send_proxy_protocol on the named upstream group".into());
+        }
+        if self.send_proxy_protocol.unwrap_or_default() != SendProxyProtocol::Off {
+            if !inline_proxy {
+                return Err("send_proxy_protocol requires proxy_pass or proxy_backends".into());
+            }
+            if self.requires_quic()
+                || self
+                    .proxy_pass
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("unix:/"))
+                || self
+                    .proxy_backends
+                    .iter()
+                    .flatten()
+                    .any(|node| node.address.starts_with("unix:/"))
+            {
+                return Err("send_proxy_protocol requires TCP upstreams".into());
+            }
+        }
         if self.has_proxy_overrides() {
             if !inline_proxy && self.proxy_upstream.is_none() {
                 return Err("proxy timeouts, proxy_host and request header rules require proxy_pass, proxy_backends or proxy_upstream".into());

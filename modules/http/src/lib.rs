@@ -25,6 +25,8 @@ mod negotiation;
 mod parity;
 pub mod phase;
 mod proxy;
+mod proxy_protocol;
+pub use proxy_protocol::ProxyTransport;
 mod rate;
 mod request_id;
 mod response;
@@ -44,8 +46,8 @@ mod wire;
 
 pub use config::{
     CacheConfig, CompressionConfig, HttpConfig, HttpListenerConfig, ListenerTls, MatchType,
-    ProxyBalance, ProxyHttpVersion, RouteConfig, SiteConfig, SiteTlsConfig, TrustedProxy,
-    UpstreamConfig, WebSocketUpstream,
+    ProxyBalance, ProxyHttpVersion, RouteConfig, SendProxyProtocol, SiteConfig, SiteTlsConfig,
+    TrustedProxy, UpstreamConfig, WebSocketUpstream,
 };
 #[doc(hidden)]
 pub use exchange::ResponseTrailers;
@@ -62,7 +64,7 @@ pub use static_files::StaticFileHandler;
 pub use tls::HttpTlsConfig;
 pub use types::{
     AccessLog, BodyMode, BodySink, Exchange, ExchangePoll, Handler, Header, Http1BodyHint,
-    HttpContext, Reply, Request, Response, StreamResponse, Version,
+    HttpContext, Reply, Request, Response, StreamResponse, TcpMetadata, Version,
 };
 
 use admission::Admission;
@@ -87,10 +89,12 @@ use std::time::Instant;
 const CONNECTIONS_PER_TICK: usize = 64;
 const UNAVAILABLE: &[u8] =
     b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-pub const VARIABLES: [&str; 19] = [
+pub const VARIABLES: [&str; 21] = [
     "remote_addr",
     "client_ip",
     "remote_port",
+    "server_addr",
+    "server_port",
     "peer_addr",
     "http_host",
     "request_id",
@@ -192,6 +196,10 @@ impl ExchangeContext {
 }
 
 struct TcpListenerPolicy {
+    proxy_protocol: bool,
+    send_proxy: bool,
+    // A wildcard requires getsockname on each accepted socket.
+    tcp: Option<Arc<TcpMetadata>>,
     mode: TcpMode,
     tls: Option<TcpTlsContext>,
     matcher: Arc<router::VirtualHostMatcher>,
@@ -450,6 +458,12 @@ impl Module for HttpModule {
                     "remote_port" => access
                         .peer_addr
                         .map(|addr| Cow::Owned(addr.port().to_string())),
+                    "server_addr" => access
+                        .local_addr
+                        .map(|addr| Cow::Owned(addr.ip().to_string())),
+                    "server_port" => access
+                        .local_addr
+                        .map(|addr| Cow::Owned(addr.port().to_string())),
                     "peer_addr" => access.peer_addr.map(|addr| Cow::Owned(addr.to_string())),
                     "http_host" => access.http_host.as_deref().map(Cow::Borrowed),
                     "request_id" => Some(Cow::Borrowed(access.request_id.as_str())),
@@ -568,6 +582,24 @@ impl Module for HttpModule {
         let (handler, forwarded_hosts) = router::worker_handler(&config, custom, &ctx.tls)?;
         // Resolve every handle before starting hooks. Each QUIC endpoint owns
         // all receive queues for its listeners and no queues from other policies.
+        // Only routes that emit a preamble need a downstream-specific pool.
+        // Resolve named groups in their own routing scope, once at startup.
+        let send_proxy_scopes: std::collections::HashSet<_> = config
+            .proxy_tables()
+            .filter(|table| {
+                table.routes.iter().any(|route| {
+                    route.send_proxy_protocol.unwrap_or_default() != SendProxyProtocol::Off
+                        || route
+                            .proxy_upstream
+                            .as_deref()
+                            .and_then(|name| config.resolve_upstream(table, name))
+                            .is_some_and(|resolved| {
+                                resolved.group.send_proxy_protocol != SendProxyProtocol::Off
+                            })
+                })
+            })
+            .map(|table| table.routing.key())
+            .collect();
         let mut tcp = HashMap::new();
         let mut quic = Vec::new();
         let mut shared_limits = None;
@@ -576,16 +608,37 @@ impl Module for HttpModule {
                 continue;
             }
             let context = group.context_name();
-            let matcher = Arc::new(handler.for_listener(group.routing.key().as_deref())?);
+            let routing_key = group.routing.key();
+            let matcher = Arc::new(handler.for_listener(routing_key.as_deref())?);
             if let Some(mode) = group.tcp_mode() {
                 let tls = group
                     .tls
                     .map(|_| ctx.tls.tcp(self.name(), &context).cloned())
                     .transpose()?;
-                for offset in 0..group.addresses.len() {
+                let proxy_protocol = group.proxy_protocol();
+                // Custom handlers may construct proxy routes independently of
+                // the static tables. Give those connections the same identity
+                // and pool retirement as a configured sending route.
+                let send_proxy = self.handler_factory.is_some()
+                    || phases.custom_content
+                    || send_proxy_scopes.contains(&routing_key);
+                for (offset, address) in group.addresses.iter().enumerate() {
+                    let fixed = address
+                        .parse::<std::net::SocketAddr>()
+                        .ok()
+                        .filter(|address| !address.ip().is_unspecified() && address.port() != 0)
+                        .map(|local| {
+                            Arc::new(TcpMetadata {
+                                local_addr: Some(local),
+                                proxy_transport: None,
+                            })
+                        });
                     tcp.insert(
                         group.name(offset),
                         TcpListenerPolicy {
+                            proxy_protocol,
+                            send_proxy,
+                            tcp: fixed,
                             mode,
                             tls: tls.clone(),
                             matcher: matcher.clone(),
@@ -733,14 +786,17 @@ impl Module for HttpModule {
             None
         } else {
             connection.peer_addr().ok().and_then(|peer| {
-                state
-                    .admission
-                    .acquire_transport(peer, &state.config, transport)
+                state.admission.reserve_transport(
+                    peer,
+                    &state.config,
+                    transport,
+                    policy.proxy_protocol,
+                )
             })
         };
-        let Some(lease) = lease else {
+        let Some(mut lease) = lease else {
             let warning = state.admission.rejection_warning(now);
-            if transport.plain_http1() {
+            if !policy.proxy_protocol && transport.plain_http1() {
                 #[cfg(windows)]
                 state.reject_http1(connection, now);
                 #[cfg(not(windows))]
@@ -763,27 +819,45 @@ impl Module for HttpModule {
         connection
             .set_tcp_nodelay(state.config.tcp_nodelay)
             .map_err(|error| format!("set TCP_NODELAY: {error}"))?;
-        if let Some(tls) = &policy.tls {
-            if connection.start_tls_context(tls).is_err() {
-                // TLS setup failure affects only this connection.
+        let local = if let Some(tcp) = &policy.tcp {
+            lease.tcp = Some(tcp.clone());
+            tcp.local_addr.expect("fixed listener address")
+        } else {
+            let Ok(local) = connection.local_addr() else {
                 return Ok(());
+            };
+            lease.tcp = Some(Arc::new(TcpMetadata {
+                local_addr: Some(local),
+                proxy_transport: None,
+            }));
+            local
+        };
+        let exchanges = state.exchanges.clone();
+        let fields = state.access_fields;
+        if !policy.proxy_protocol {
+            if policy.send_proxy {
+                let pair = aeg_maia::net::proxy_protocol::ProxyEndpoints {
+                    source: lease.peer_addr,
+                    destination: local,
+                };
+                lease.set_transport(None, Some(pair), Some(&exchanges));
+            }
+            if let Some(tls) = &policy.tls {
+                if connection.start_tls_context(tls).is_err() {
+                    // TLS setup failure affects only this connection.
+                    return Ok(());
+                }
             }
         }
         ctx.connector
             .register_connection(&connection)
             .map_err(|error| error.to_string())?;
-        let exchanges = state.exchanges.clone();
-        let fields = state.access_fields;
-        let connection = match mode {
-            TcpMode::Negotiate => {
-                scheduler::Connection::negotiate(connection, now, lease, exchanges, fields)
-            }
-            TcpMode::Http2 => v2::Connection::new(connection, now, lease, exchanges, fields).into(),
-            TcpMode::Http1 => v1::Connection::new(connection, now)
-                .with_exchanges(exchanges)
-                .with_limits(lease)
-                .with_access_fields(fields)
-                .into(),
+        let connection = if policy.proxy_protocol {
+            scheduler::Connection::Proxy(Some(proxy_protocol::Handshake::new(
+                connection, policy, now, lease, exchanges, fields,
+            )))
+        } else {
+            scheduler::Connection::start_tcp(connection, mode, now, lease, exchanges, fields)
         };
         state
             .connections
@@ -963,6 +1037,7 @@ impl Module for HttpModule {
 
 #[cfg(test)]
 mod tests {
+    mod custom_proxy_protocol;
     use super::*;
     use aeg_maia::module::Registry;
     use aeg_maia::variables::Scope;
@@ -1474,6 +1549,7 @@ mod tests {
         let variables = builder.build();
         let request = Request {
             peer_addr: Some("[2001:db8::1]:1234".parse().unwrap()),
+            tcp: None,
             client_ip: Some("192.0.2.4".parse().unwrap()),
             tls: None,
             method: "GET".into(),
@@ -1522,6 +1598,7 @@ mod tests {
         let variables = builder.build();
         let mut access = AccessLog {
             peer_addr: None,
+            local_addr: None,
             client_ip: None,
             tls: Some(Arc::new(TlsHandshakeInfo {
                 client_cert_sha256: Some([0x0a; 32]),

@@ -212,6 +212,7 @@ impl Signal {
 pub(super) enum Connection {
     // While polling, the socket and lease move together into the selected
     // codec. An empty slot means the negotiation closed this connection.
+    Proxy(Option<crate::proxy_protocol::Handshake>),
     Negotiating(Option<crate::negotiation::Negotiation>),
     Http1(v1::Connection),
     Http2(v2::Connection),
@@ -232,6 +233,7 @@ impl From<v2::Connection> for Connection {
 impl Connection {
     fn deadline(&self, config: &HttpConfig) -> Option<Instant> {
         match self {
+            Self::Proxy(slot) => slot.as_ref().map(|c| c.deadline),
             Self::Negotiating(slot) => slot.as_ref().and_then(|c| c.deadline(config)),
             Self::Http1(c) => c.deadline(config),
             Self::Http2(c) => c.deadline(config),
@@ -414,6 +416,8 @@ impl Scheduler {
         });
         let mut connection = connection.into();
         match &mut connection {
+            Connection::Proxy(Some(c)) => c.socket.watch_io(signal.clone().into()),
+            Connection::Proxy(None) => return Err("PROXY handshake already closed".into()),
             Connection::Negotiating(Some(c)) => c.socket.watch_io(signal.clone().into()),
             Connection::Negotiating(None) => return Err("HTTP negotiation already closed".into()),
             Connection::Http1(c) => c.watch_io(signal.clone().into()),
@@ -577,6 +581,14 @@ impl Entry {
     ) -> Result<TickResult, String> {
         // Network callbacks and queued continuations drive the same socket.
         // Run the selected codec immediately so prefetched bytes need no new edge.
+        if let Connection::Proxy(slot) = &mut self.connection {
+            let pending = slot.take().filter(|_| !draining);
+            if let Some(next) =
+                pending.and_then(|c| c.poll(config, now, self.signal.clone().into()))
+            {
+                self.connection = next;
+            }
+        }
         if let Connection::Negotiating(slot) = &mut self.connection {
             let pending = slot.take().filter(|_| !draining);
             if let Some(next) =
@@ -587,6 +599,10 @@ impl Entry {
         }
         let handler = self.handler.as_ref();
         let result = match &mut self.connection {
+            Connection::Proxy(slot) => TickResult {
+                alive: slot.is_some(),
+                logs: Vec::new(),
+            },
             Connection::Negotiating(slot) => TickResult {
                 alive: slot.is_some(),
                 logs: Vec::new(),

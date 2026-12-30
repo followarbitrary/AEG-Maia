@@ -112,6 +112,7 @@ pub struct PhaseRegistry {
     entries: Vec<Entry>,
     first: usize,
     priority: Option<i16>,
+    custom_content: bool,
 }
 
 impl PhaseRegistry {
@@ -157,6 +158,7 @@ impl PhaseRegistry {
         let observers = self.entries.drain(log..).map(|e| e.handler).collect();
         PhaseEngine {
             last_filter: self.entries.iter().rposition(|e| e.path.is_some()),
+            custom_content: self.custom_content,
             entries: self.entries.into_boxed_slice(),
             routing,
             observers,
@@ -171,6 +173,8 @@ impl PhaseRegistry {
 #[derive(Default)]
 pub(crate) struct PhaseEngine {
     entries: Box<[Entry]>,
+    /// A registered external content hook can return its own proxy exchange.
+    pub(super) custom_content: bool,
     last_filter: Option<usize>,
     routing: usize,
     observers: Arc<[Arc<dyn PhaseHandler>]>,
@@ -220,7 +224,8 @@ impl PhaseEngine {
             let kind = module.kind.as_deref().unwrap_or(&module.name);
             registry.first = registry.entries.len();
             registry.priority = module.priority;
-            match catalog.iter().find(|m| m.name() == kind) {
+            let external = catalog.iter().find(|m| m.name() == kind);
+            match external {
                 Some(m) => m.register(&module.options, &mut registry),
                 None => builtins::register(kind, &module.options, &mut registry),
             }
@@ -230,6 +235,11 @@ impl PhaseEngine {
                     "phase module {:?} registered no handlers",
                     module.name
                 ));
+            }
+            if external.is_some() {
+                registry.custom_content |= registry.entries[registry.first..]
+                    .iter()
+                    .any(|entry| matches!(entry.phase, Phase::PreContent | Phase::Content));
             }
         }
         Ok(registry.freeze(config.max_header_bytes))
@@ -352,11 +362,13 @@ impl PhaseEngine {
             // Preserve the legacy validation contract: transport metadata becomes
             // visible to the selected content handler only after prepare_upload.
             let peer = ctx.request.peer_addr.take();
+            let tcp = ctx.request.tcp.take();
             let client = ctx.request.client_ip.take();
             let tls = ctx.request.tls.take();
             let selected = ctx.upload_handler.take();
             let result = selected.as_deref().unwrap_or(handler).prepare_upload(ctx);
             ctx.request.peer_addr = peer;
+            ctx.request.tcp = tcp;
             ctx.request.client_ip = client;
             ctx.request.tls = tls;
             ctx.upload_handler = result?.or(selected);

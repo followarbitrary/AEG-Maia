@@ -24,6 +24,8 @@ mod h2_client;
 mod phases;
 #[path = "http_runtime/proxy_contention.rs"]
 mod proxy_contention;
+#[path = "http_runtime/proxy_protocol.rs"]
+mod proxy_protocol;
 #[path = "http_runtime/shared_limits.rs"]
 mod shared_limits;
 #[path = "http_runtime/shared_upstreams.rs"]

@@ -38,10 +38,20 @@ pub struct Header {
     pub value: String,
 }
 
+/// A plain fixed-address listener shares one snapshot across connections.
+/// Only PROXY-aware TCP connections have a connection-specific identity.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TcpMetadata {
+    pub local_addr: Option<SocketAddr>,
+    pub proxy_transport: Option<Arc<crate::ProxyTransport>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
-    /// Transport peer, absent for standalone parsed messages.
+    /// Effective connection peer after the optional PROXY header, before XFF.
     pub peer_addr: Option<SocketAddr>,
+    /// Shared TCP metadata. Absent on standalone requests and QUIC.
+    pub tcp: Option<Arc<TcpMetadata>>,
     /// Effective client used for admission, including trusted proxy resolution.
     pub client_ip: Option<IpAddr>,
     /// Immutable, connection-scoped handshake snapshot; absent on plaintext HTTP.
@@ -71,6 +81,32 @@ pub(crate) fn grpc_type(value: &str) -> bool {
 }
 
 impl Request {
+    /// The TCP destination after applying the optional PROXY header.
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.tcp.as_ref()?.local_addr
+    }
+
+    /// Connection identity, independent of any per-request XFF decision.
+    pub fn proxy_transport(&self) -> Option<&Arc<crate::ProxyTransport>> {
+        self.tcp.as_ref()?.proxy_transport.as_ref()
+    }
+
+    /// The actual socket peer, even when a PROXY sender supplied other endpoints.
+    pub fn transport_peer_addr(&self) -> Option<SocketAddr> {
+        self.proxy_transport()
+            .and_then(|p| p.socket_endpoints)
+            .map(|p| p.source)
+            .or(self.peer_addr)
+    }
+
+    /// The actual TCP destination before a PROXY header was applied.
+    pub fn transport_local_addr(&self) -> Option<SocketAddr> {
+        self.proxy_transport()
+            .and_then(|p| p.socket_endpoints)
+            .map(|p| p.destination)
+            .or_else(|| self.local_addr())
+    }
+
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -158,6 +194,7 @@ impl HttpContext {
                 .cloned()
                 .collect(),
             peer_addr: None,
+            tcp: None,
             client_ip: None,
             tls: None,
             method: String::new(),
@@ -962,8 +999,10 @@ fn parse_general_authority(value: &str) -> Result<AuthorityRef<'_>, String> {
 /// Request facts captured by the transport, not inferred or fabricated by logging.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessLog {
-    /// Original socket address, including for failures before HTTP headers validate.
+    /// Effective peer, including for failures before HTTP headers validate.
     pub peer_addr: Option<SocketAddr>,
+    /// Effective TCP destination. Absent on standalone requests and QUIC.
+    pub local_addr: Option<SocketAddr>,
     /// Effective IP for this request, falling back to the peer before a valid head.
     pub client_ip: Option<IpAddr>,
     pub tls: Option<Arc<TlsHandshakeInfo>>,
@@ -1004,6 +1043,7 @@ impl AccessLog {
             .map(|host| request_url(request.tls.is_some(), host, uri));
         Self {
             peer_addr: request.peer_addr,
+            local_addr: request.tcp.as_ref().and_then(|t| t.local_addr),
             client_ip: request.client_ip,
             tls: request.tls.clone(),
             http_host,
@@ -1225,6 +1265,7 @@ impl AccessFields {
             .map(|host| request_url(request.tls.is_some(), host, &uri));
         AccessLog {
             peer_addr: request.peer_addr,
+            local_addr: request.tcp.as_ref().and_then(|t| t.local_addr),
             client_ip: request.client_ip,
             tls: request.tls,
             http_host: host.filter(|_| self.host),
@@ -1261,6 +1302,7 @@ mod tests {
     fn request(host: Option<&str>) -> Request {
         Request {
             peer_addr: None,
+            tcp: None,
             client_ip: None,
             tls: None,
             method: "GET".into(),

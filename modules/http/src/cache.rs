@@ -208,7 +208,10 @@ struct Purge(Arc<Cache>);
 
 impl Handler for Purge {
     fn handle(&self, ctx: &HttpContext) -> Response {
-        if !ctx.peer_addr.is_some_and(|addr| addr.ip().is_loopback())
+        if !ctx
+            .transport_peer_addr()
+            .is_some_and(|addr| addr.ip().is_loopback())
+            || !ctx.peer_addr.is_some_and(|addr| addr.ip().is_loopback())
             || !ctx.client_ip.is_some_and(|ip| ip.is_loopback())
         {
             return Response::empty(403);

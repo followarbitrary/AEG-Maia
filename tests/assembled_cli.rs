@@ -155,6 +155,25 @@ fn enable_optional(text: &str, name: &str) -> String {
 }
 
 #[test]
+fn unified_example_proxy_protocol_connects_two_tcp_listeners() {
+    let scratch = Scratch::new();
+    let config = scratch.unified_example(&["PROXY PROTOCOL"]);
+    let listeners = config.modules["http"]["listeners"].as_array().unwrap();
+    assert_eq!(listeners.len(), 3);
+    assert_eq!(listeners[0]["proxy_protocol"].as_bool(), Some(false));
+    assert_eq!(listeners[1]["proxy_protocol"].as_bool(), Some(true));
+    let route = &listeners[1]["routes"][0];
+    assert_eq!(route["send_proxy_protocol"].as_str(), Some("auto"));
+    assert_eq!(route["proxy_pass"], listeners[2]["address"]);
+    let site = &listeners[2]["sites"][0];
+    assert_eq!(site["proxy_protocol"].as_bool(), Some(true));
+    assert_eq!(route["proxy_host"], site["server_names"][0]);
+    assert_eq!(route["path"], site["routes"][0]["path"]);
+    let result = scratch.check(&config);
+    assert!(result.status.success(), "{result:?}");
+}
+
+#[test]
 fn unified_example_optional_echo_tables_validate() {
     let scratch = Scratch::new();
     let config = scratch.unified_example(&["ECHO"]);

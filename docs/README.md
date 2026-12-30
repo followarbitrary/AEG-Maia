@@ -12,6 +12,7 @@
 | [模块开发与编译装配](module-assembly.md) | [选择模块](module-assembly.md#2-显式选择业务与顺序) · [离线构建](module-assembly.md#锁文件和离线构建) · [生命周期](module-assembly.md#必须遵守的-fork--生命周期契约) · [验证与交付](module-assembly.md#验证与交付) |
 | [HTTP 模块](../modules/http/README.md) | [协议入口](../modules/http/README.md#模块架构) · [请求流程](../modules/http/README.md#请求处理流程) · [换代与排空](../modules/http/README.md#换代与排空) · [缓存和上游](../modules/http/README.md#缓存和上游请求时序) |
 | [HTTP 配置](../modules/http/README.md#最小配置) | [多协议共存与 ALPN](../modules/http/README.md#多协议共存与-alpn) · [虚拟主机与独立站点](../modules/http/README.md#虚拟主机与独立站点) · [分监听配置示例](config-examples.md) · [配置与换代](../README.md#配置与换代) |
+| [PROXY protocol](proxy-protocol.md) | TCP 入站自动识别 v1 和 v2 · 地址替换与 HTTP 授信 · 上游版本与连接复用 |
 | [HTTP 九阶段执行引擎](http-phase-engine.md) | [启用和换代](http-phase-engine.md#启用和换代) · [模块初始化](http-phase-engine.md#初始化和资源所有权) · [阶段与结果](http-phase-engine.md#阶段与结果) · [HTTP/3 原流排空](http-phase-engine.md#http3-旧流如何完成) |
 | [Worker 进程配置](worker-process.md) | CPU 亲和性、Linux 降权和资源硬限制 · [HTTP/3 多 Worker 分流](quic-workers.md) |
 | [TLS 与协议适配](tls.md) | [生成测试证书](tls.md#装配与运行) · [出站 TLS](tls.md#出站-tls) · [入站 mTLS 与 SNI](inbound-tls.md) · [HTTP/3 入站](tls.md#http3-入站-tls) |
@@ -26,6 +27,7 @@
 | 共享内存、分片和 HTTP 锁等待 | [Linux ARM64 微基准和真实请求](benchmarks/shared-memory/README.md) | [六轮进程对照](benchmarks/shared-memory/runs.csv) · [十二轮上游调度](benchmarks/shared-memory/upstream.csv) |
 | bj-02 上的小文件、503 和截止波动 | [静态文件](http-static.md) · [选择速率](http-static.md#http-static-bj-parameters) · [准入与 EOF](http-static.md#http-static-bj-optimized) · [sendfile](http-static.md#http-static-bj-sendfile) | [静态文件各批次](benchmarks/static/) |
 | 20 万 RPS 持续 15 秒时请求在哪里等待 | [Linux 分机反代](http-proxy-linux.md) · [逐请求链路](http-proxy-linux.md#http-proxy-chain-linux) · [worker 限批](http-proxy-linux.md#http-proxy-recovery-linux) · [Nginx](http-proxy-linux.md#http-proxy-nginx-linux) | [分段记录](benchmarks/proxy/chain/) · [配对复测](benchmarks/proxy/recovery/) |
+| PROXY v1/v2 收发与专属连接池 | [空闲容量、吞吐和内存](proxy-protocol-performance.md) | [逐轮测量](benchmarks/proxy/proxy-protocol/) |
 | 低并发长尾、连接复用与容量边界 | [反代基线](http-proxy-baselines.md) · [4 vCPU](http-proxy-baselines.md#http-proxy-four-cpu) · [连接池](http-proxy-baselines.md#http-proxy-clock-sched-linux) · [分机容量](http-proxy-baselines.md#http-proxy-capacity-linux) | [回环与分机实验](benchmarks/proxy/) |
 | 解析、复制、流控与发压端成本 | [HTTP/1 与 HTTP/2](http-measurements.md) · [头部扫描](http-measurements.md#http-parser-performance) · [大文件传输](http-measurements.md#http-copy-sendfile) · [客户端](http-measurements.md#http-h1-client) | [HTTP 数据](benchmarks/http/) |
 | HTTP 阶段重构、上传与 CPU 竞争 | [初次重构](http-phase-engine.md#初次重构性能对比) · [跨协议复测](http-phase-tail.md) · [HTTP/3 短响应](http3-phase-tail.md) · [同核竞争](http3-competition.md) | [阶段实验数据](benchmarks/phases/) |

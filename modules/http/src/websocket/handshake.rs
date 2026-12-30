@@ -369,6 +369,7 @@ pub(crate) mod tests {
         HttpContext::new(
             Request {
                 peer_addr: None,
+                tcp: None,
                 client_ip: None,
                 tls: None,
                 method: "GET".into(),

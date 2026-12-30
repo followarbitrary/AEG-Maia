@@ -295,6 +295,7 @@ pub(crate) fn request(
     Ok((
         Request {
             peer_addr: None,
+            tcp: None,
             client_ip: None,
             tls: None,
             method,

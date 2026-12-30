@@ -895,6 +895,7 @@ fn parse_head(
             ctx: HttpContext::new(
                 Request {
                     peer_addr: None,
+                    tcp: None,
                     client_ip: None,
                     tls: None,
                     method: fill_text(SPARE_METHOD.with(SpareStrings::take), method),

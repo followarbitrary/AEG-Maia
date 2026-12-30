@@ -1197,6 +1197,7 @@ fn grpc_proxy_regenerates_te_without_forwarding_other_transfer_codings() {
         uri: "/test.Chat/Talk".into(),
         version: Version::Http2,
         peer_addr: None,
+        tcp: None,
         client_ip: None,
         tls: None,
         body: Vec::new(),

@@ -14,6 +14,8 @@
 
 第 6 节的静态文件、反向代理等可选路由会追加到 8080 监听。要把它们放进 `listeners/http.toml`，将 `[[modules.http.listeners.routes]]` 简写为 `[[routes]]`，子表也去掉 `modules.http.listeners.` 前缀。命名上游组保留在主文件的 `[modules.http.upstreams.*]` 下。
 
+第 6 节的 `OPTIONAL PROXY PROTOCOL` 是一组独立的[双向 PROXY protocol 示例](proxy-protocol.md)，使用 9080 和 9081 两个本地 TCP 端口。启用后仍可直接访问 8080。
+
 ## 启动和修改
 
 从仓库根目录使用[装配好的 Maia](../README.md#构建与运行)。默认只开启明文 HTTP，访问 `http://localhost:8080/health` 返回 `ok`。

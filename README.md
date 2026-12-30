@@ -664,11 +664,11 @@ format = "{timestamp} [{level:<5}] [{target}] {message} id={request_id} host={ht
 | --- | --- |
 | HTTP 请求 | `http_method`、`http_host`、`http_status`、`request_id`、`path`、`uri`、`request_url` |
 | HTTP 耗时（秒，三位小数） | `request_time`、`upstream_response_time` |
-| 客户端和直连对端 | `client_ip`、`remote_addr`、`peer_addr`、`remote_port` |
+| 客户端与连接地址 | `client_ip`、`remote_addr`、`peer_addr`、`remote_port`、`server_addr`、`server_port` |
 | HTTP 的 TLS 握手 | `tls_server_name`、`tls_alpn`、`tls_version`、`tls_cipher_suite`、`tls_resumed`、`tls_client_cert_sha256` |
 | Echo 监听 | `listener` |
 
-例如，`{client_ip}` 是本次请求用于限额的 IP，`{peer_addr}` 保留直接对端的地址和端口。代理转发头的生效条件、路径改写和查询串策略见 [HTTP 访问日志](modules/http/README.md#访问日志与请求-id)。
+`{client_ip}` 是本次请求用于限额的 IP。`{peer_addr}` 记录连接来源地址和端口，`{server_addr}`、`{server_port}` 记录 TCP 目的 IP 和端口。启用 [PROXY protocol](docs/proxy-protocol.md) 后先按协议头替换连接地址，再处理 HTTP 转发头。代理转发头的生效条件、路径改写和查询串策略见 [HTTP 访问日志](modules/http/README.md#访问日志与请求-id)。
 
 
 ### 普通日志调用

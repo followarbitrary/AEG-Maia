@@ -100,6 +100,7 @@ impl ProxyHealthConfig {
 
 #[derive(Default)]
 pub(super) struct Policy<'a> {
+    pub(super) send_proxy_protocol: crate::SendProxyProtocol,
     pub(super) balance: ProxyBalance,
     pub(super) hash_key: Option<&'a str>,
     pub(super) sticky_cookie: Option<&'a str>,
@@ -130,6 +131,7 @@ struct LocalState {
 
 #[derive(Debug)]
 pub(super) struct Group {
+    pub(super) send_proxy_protocol: crate::SendProxyProtocol,
     pub(super) nodes: Vec<Arc<Origin>>,
     pub(super) backend_limits: Vec<Arc<Limit>>,
     pub(super) handshake_budget: Duration,
@@ -234,8 +236,15 @@ impl Group {
                     .collect(),
             )
         };
-        let nodes: Vec<_> = nodes.into_iter().map(Arc::new).collect();
+        // The configured origin doubles as the unpoolable fallback for
+        // requests without TCP metadata (e.g. HTTP/3). Build it only once.
+        let fallback = super::ProtocolHeader::unbound(policy.send_proxy_protocol);
+        let nodes: Vec<_> = nodes
+            .into_iter()
+            .map(|node| Arc::new(node).with_proxy(fallback.clone()))
+            .collect();
         Arc::new(Self {
+            send_proxy_protocol: policy.send_proxy_protocol,
             affinity: Affinity::new(
                 policy.balance,
                 policy.hash_key,

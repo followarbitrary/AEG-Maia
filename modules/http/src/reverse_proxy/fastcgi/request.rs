@@ -214,9 +214,19 @@ pub(super) fn encode(
         "SERVER_NAME",
         host.map_or("localhost", |(_, h)| h.host.as_ref()),
     )?;
-    let port = host
-        .and_then(|(_, h)| h.port)
+    // Host identifies the virtual server. A PROXY destination independently
+    // identifies its original transport port, including after TLS offload.
+    let original = ctx
+        .proxy_transport()
+        .filter(|p| p.version.is_some())
+        .and_then(|p| p.endpoints);
+    let port = original
+        .map(|p| p.destination.port())
+        .or_else(|| host.and_then(|(_, h)| h.port))
         .unwrap_or(if secure { 443 } else { 80 });
+    if let Some(local) = ctx.local_addr() {
+        params.number_or_ip("SERVER_ADDR", local.ip())?;
+    }
     params.number_or_ip("SERVER_PORT", port)?;
     if let Some(ip) = ctx
         .client_ip

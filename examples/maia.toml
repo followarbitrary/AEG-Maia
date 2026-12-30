@@ -167,8 +167,9 @@ directory = "logs/maia"
 # Built-ins: timestamp (UTC/ms), unix_ms, level, pid, role, generation, slot, target, message.
 # HTTP registers: http_host, request_id, path, uri, request_url, http_method, http_status,
 # request_time and upstream_response_time (seconds to final response headers, 3 decimals),
-# client_ip / remote_addr (effective client IP), remote_port (TCP or QUIC peer port),
-# peer_addr (original TCP or QUIC peer IP and port, even behind a proxy),
+# client_ip / remote_addr (effective client IP after X-Forwarded-For processing),
+# peer_addr / remote_port (peer IP:port / source port after PROXY decoding),
+# server_addr / server_port (destination IP / port when available),
 # tls_server_name, tls_alpn, tls_version, tls_cipher_suite, tls_resumed, tls_client_cert_sha256.
 # Echo registers listener only when its registration group is compiled in.
 # Registered variables with no current context render '-'; unknown names are errors.
@@ -234,6 +235,7 @@ compress = true  # Compress rotated logs with gzip.
 # Section 6 binds the HTTP listener. Section 8 adds a separate TLS listener.
 # For shared routing, replace those listener tables with the legacy form below.
 # listen = [{ address = "127.0.0.1:8080" }]  # Bind an address using module routes.
+# listen = [{ address = "127.0.0.1:9080", proxy_protocol = true }]  # Require v1 or v2.
 # routes = [{ path = "/health", body = "ok" }]  # Default routes for inherited listeners.
 # sites = [{ server_names = ["api.example.test"], routes = [{ path = "/", body = "api" }] }]
 # A site maps HTTP host names to its own routes. Add its names to allowed_hosts.
@@ -331,6 +333,8 @@ max_connections = 1024
 max_connections_per_ip = 64
 # Only list controlled inbound proxies that overwrite X-Forwarded-For or append
 # the observed client IP address. The default empty list ignores this header.
+# PROXY decoding runs first, regardless of this list. HTTP then checks the
+# resulting peer IP against trusted_proxies before using X-Forwarded-For.
 # Supply up to 256 IP addresses or aligned CIDR networks with nonzero prefixes.
 # Maia walks the chain from right to left, skipping trusted hops. A missing
 # header falls back to the peer IP. A malformed hop or more than 32 inspected
@@ -349,7 +353,9 @@ proxy_max_in_flight = 1024
 # Idle limit across all upstreams is 0..1024 (default 128). Oldest idle sockets
 # are evicted first. Use 0 to disable idle retention. Active HTTP/2 and
 # HTTP/3 origins can still carry multiple concurrent streams.
-# Check worker count and the upstream FD budget. Set 32 for the previous limit.
+# With send_proxy_protocol, distinct downstream TCP connections cannot share
+# an upstream socket. Size the idle pool for the working set per worker and
+# check the upstream connection and file descriptor budgets before raising it.
 proxy_pool_max_idle = 128
 # Pooled, unused upstream sockets expire after 1..86400000 ms (default 30000).
 # Client keep-alive settings are independent of the upstream pool.
@@ -381,6 +387,8 @@ proxy_pool_idle_timeout_ms = 30000
 # v3 includes QUIC reassembly, unacknowledged frames, handshake data,
 # the retained ClientHello, QPACK tables, pending references, blocked
 # field sections and custom buffered replies.
+# A TCP listener with proxy_protocol enabled reserves 4096 bytes per
+# incomplete header until it is parsed or the 3-second deadline expires.
 max_buffer_bytes = 67108864
 # Up to 65536 bytes (default 16384) and 64 regular header fields. In v2 and
 # v3, a Host field synthesized from :authority uses one of those 64 slots.
@@ -470,6 +478,7 @@ access_log_include_query = false
 address = "127.0.0.1:8080"       # Bind only the local IPv4 loopback address.
 versions = ["v1"]                # Serve HTTP/1.0 and HTTP/1.1 over TCP.
 tls = false                      # Accept cleartext HTTP on this socket.
+proxy_protocol = false           # Require a PROXY header before TLS or HTTP if true.
 include = "listeners/http.toml"  # Import this listener's default routes.
 
 # The optional route tables below append to the 8080 listener. To move one
@@ -648,7 +657,13 @@ include = "listeners/http.toml"  # Import this listener's default routes.
 # for 5s. Resolution and sequential connection attempts to up to 8 unique IPs
 # share a 5s deadline by default. Requests are never replayed after writing starts.
 # For proxy_pass, proxy_backends and proxy_upstream routes, an explicit
-# proxy_connect_timeout_ms covers DNS, retries and TLS/QUIC handshakes together.
+# proxy_connect_timeout_ms covers DNS, retries, PROXY writes and TLS/QUIC handshakes.
+# send_proxy_protocol = "off"  # off (default), auto, v1 or v2. TCP origins only.
+# Set it on a proxy_pass or proxy_backends route, or on the named upstream
+# itself for proxy_upstream. Omit this field entirely on a proxy_upstream
+# route, including "off". Auto follows the incoming version or uses v2.
+# Each new connection sends one header before TLS or HTTP. Such connections
+# can only be reused by requests on the same downstream TCP connection.
 # Both route timeouts accept 1..86400000 ms. The response timer starts when
 # the upload finishes and includes any remaining connection setup.
 # proxy_host changes only Host or :authority. Set TLS server_name separately.
@@ -719,7 +734,7 @@ include = "listeners/http.toml"  # Import this listener's default routes.
 # each node per interval, using the highest proxy_http_version of the routes
 # referencing this group. Replacement workers and new generations reuse state
 # when this version, group name, ordered backends, weights, in-flight limits,
-# balancing mode and parameters, TLS and health policies match.
+# balancing mode and parameters, send_proxy_protocol, TLS and health policies match.
 # Allow room for both versions of a changed group while old workers drain.
 # DNS, TLS sessions and idle sockets stay local to the worker.
 # A backend address selects the origin. weight sets its traffic share.
@@ -728,6 +743,7 @@ include = "listeners/http.toml"  # Import this listener's default routes.
 # timeout_ms bounds each probe, fall counts failures and rise counts recoveries.
 # BEGIN OPTIONAL UPSTREAM
 # [modules.http.upstreams.api]
+# send_proxy_protocol = "off"  # Set to "v2" only if all backends expect it.
 # max_in_flight = 512
 # backends = [
 #     { address = "127.0.0.1:9001", weight = 2, max_in_flight = 256 },
@@ -826,6 +842,36 @@ include = "listeners/http.toml"  # Import this listener's default routes.
 # client_cert = "certs/client-chain.pem"   # Present this client chain to the origin.
 # client_key = "certs/client-key.pem"      # Load the matching client private key.
 # END OPTIONAL PROXY TLS
+
+# Two-hop loopback demo. Enable the whole block and run:
+#   curl --noproxy '*' --haproxy-protocol http://127.0.0.1:9080/forward/
+# The front listener accepts v1 or v2 and forwards the same version to 9081.
+# Change "auto" to "v2" to convert curl's v1 header to v2.
+# Enabling PROXY on any site requires it for the entire TCP listener, including
+# the default route. Only expose such listeners to controlled senders.
+# BEGIN OPTIONAL PROXY PROTOCOL
+# [[modules.http.listeners]]
+# address = "127.0.0.1:9080"
+# versions = ["v1", "v2"]
+# tls = false
+# proxy_protocol = true
+# [[modules.http.listeners.routes]]
+# path = "/forward/"
+# proxy_pass = "127.0.0.1:9081"
+# send_proxy_protocol = "auto"
+# proxy_host = "localhost"
+#
+# [[modules.http.listeners]]
+# address = "127.0.0.1:9081"
+# versions = ["v1"]
+# tls = false
+# [[modules.http.listeners.sites]]
+# server_names = ["localhost"]
+# proxy_protocol = true
+# [[modules.http.listeners.sites.routes]]
+# path = "/forward/"
+# body = "ok\n"
+# END OPTIONAL PROXY PROTOCOL
 
 # ============================================================================
 # 7. Optional Echo demo: enable ONLY in a binary assembled with modules/echo

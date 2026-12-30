@@ -11,6 +11,9 @@ pub use fastcgi::FastCgiHandler;
 mod health;
 pub(crate) mod multiplexed;
 mod pool;
+mod proxy_protocol;
+#[cfg(test)]
+mod proxy_protocol_tests;
 mod request;
 mod response;
 mod tls;
@@ -42,6 +45,8 @@ use aeg_maia::net::tls::{ClientTlsKey, TlsContextManager};
 use aeg_maia::net::{ConnectOptions, RemoteEndpoint, UnixEndpoint};
 pub(crate) use pool::Pool;
 use pool::Socket;
+pub(crate) use proxy_protocol::OriginBindings;
+use proxy_protocol::ProtocolHeader;
 use response::Decoder;
 pub(crate) use response::recycle_fields;
 use std::io::{self, Read, Write};
@@ -65,11 +70,14 @@ struct PoolKey {
     // Local proxies share sockets only within their listener and site.
     // Explicit global groups use the worker's original, unscoped pool.
     site: Option<Arc<ProxyScope>>,
-    authority: String,
+    authority: Arc<str>,
     // Keep both the transport destination (including Unix paths) and the
     // HTTP virtual host in the identity used by all three connection pools.
     proxy_host: Option<Arc<str>>,
-    tls: Option<ClientTlsKey>,
+    tls: Option<Arc<ClientTlsKey>>,
+    // Both HTTP/1 checkout and HTTP/2 streams (including a pending
+    // single-flight dial) must agree on the connection's entire PROXY header.
+    proxy: Option<Arc<ProtocolHeader>>,
 }
 
 struct Upstream {
@@ -162,9 +170,12 @@ impl Upstream {
         Ok(Origin {
             key: Arc::new(PoolKey {
                 site,
-                authority,
+                authority: authority.into(),
+                proxy: None,
                 proxy_host: None,
-                tls: tls.as_ref().map(|client| client.http1.key().clone()),
+                tls: tls
+                    .as_ref()
+                    .map(|client| Arc::new(client.http1.key().clone())),
             }),
             target: self.target,
             tls: tls.map(Arc::new),
@@ -366,7 +377,8 @@ impl ReverseProxyHandler {
         let origin = Origin {
             key: Arc::new(PoolKey {
                 site: None,
-                authority: upstream.address().to_string(),
+                authority: upstream.address().to_string().into(),
+                proxy: None,
                 proxy_host: None,
                 tls: None,
             }),
@@ -452,6 +464,7 @@ impl ReverseProxyHandler {
             config.health.as_ref(),
             config.max_in_flight,
             Policy {
+                send_proxy_protocol: config.send_proxy_protocol,
                 balance: config.balance,
                 hash_key: config.hash_key.as_deref(),
                 sticky_cookie: config.sticky_cookie.as_deref(),
@@ -477,6 +490,7 @@ impl ReverseProxyHandler {
                 .proxy_max_in_flight
                 .unwrap_or_else(default_group_limit),
             Policy {
+                send_proxy_protocol: route.send_proxy_protocol.unwrap_or_default(),
                 balance: route.proxy_balance.unwrap_or_default(),
                 hash_key: route.proxy_hash_key.as_deref(),
                 sticky_cookie: route.proxy_sticky_cookie.as_deref(),
@@ -603,9 +617,10 @@ impl ReverseProxyHandler {
             Err(Access::Busy) => (None, Some((self.group.clone(), 503))),
         };
         let index = selected.as_ref().map_or(0, |s| s.index);
-        let origin = RouteOverrides::origin(route, &self.group, index);
+        let origin = RouteOverrides::origin(route, &self.group, index)
+            .for_request(self.group.send_proxy_protocol, request);
         let forward_trailers = prepared.accepts_trailers();
-        let poolable = !prepared.private && (!upgrade || multiplexed);
+        let poolable = !prepared.private && (!upgrade || multiplexed) && origin.key.can_pool();
         let (upload, host_offset, opening) = if multiplexed {
             let remaining = prepared.remaining();
             let fields = prepared.fields(origin.tls.is_some(), self.forwarded_hosts.get())?;
@@ -873,6 +888,7 @@ impl Exchange for Relay {
 
     fn buffered_bytes(&self) -> usize {
         (self.upload.buffered_bytes() + self.decoder.buffered_bytes())
+            .saturating_add(self.dial.buffered_bytes())
             .saturating_add(self.preference.buffered_bytes())
             .saturating_add(self.opening.as_ref().map_or(0, |o| o.buffered_bytes()))
     }
@@ -1037,7 +1053,8 @@ impl Relay {
             }
         };
         let route = self.overrides.as_deref();
-        let origin = RouteOverrides::origin(route, &group, next.index);
+        let origin = RouteOverrides::origin(route, &group, next.index)
+            .with_proxy(self.origin.key.proxy.clone());
         // The encoder recorded the exact span of the synthetic Host. Retain
         // all other header and body bytes, including buffered chunk framing.
         if self.opening.is_none() && self.origin.authority() != origin.authority() {
@@ -1485,7 +1502,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(relay.origin.key.authority, "127.0.0.1:8081");
+        assert_eq!(relay.origin.key.authority.as_ref(), "127.0.0.1:8081");
         assert_eq!(relay.origin.authority(), "app.example:9443");
         assert_eq!(relay.upload.output, head);
         assert_eq!(relay.dial.deadline, end);
@@ -2528,7 +2545,10 @@ mod tests {
         };
         let https =
             ReverseProxyHandler::from_upstream("HTTPS://Origin.Test", Some(&policy)).unwrap();
-        assert_eq!(https.group.nodes[0].key.authority, "origin.test:443");
+        assert_eq!(
+            https.group.nodes[0].key.authority.as_ref(),
+            "origin.test:443"
+        );
         assert!(https.group.nodes[0].key.tls.is_some());
         let explicit =
             ReverseProxyHandler::from_upstream("origin.test:443", Some(&policy)).unwrap();
@@ -2537,11 +2557,14 @@ mod tests {
         assert_ne!(plain.group.nodes[0].key, https.group.nodes[0].key);
         assert!(plain.group.nodes[0].tls.is_none());
         let http = ReverseProxyHandler::from_authority("http://[::1]").unwrap();
-        assert_eq!(http.group.nodes[0].key.authority, "[::1]:80");
+        assert_eq!(http.group.nodes[0].key.authority.as_ref(), "[::1]:80");
         assert!(http.group.nodes[0].key.tls.is_none());
         let absolute =
             ReverseProxyHandler::from_upstream("https://origin.test.", Some(&policy)).unwrap();
-        assert_eq!(absolute.group.nodes[0].key.authority, "origin.test.:443");
+        assert_eq!(
+            absolute.group.nodes[0].key.authority.as_ref(),
+            "origin.test.:443"
+        );
         assert_eq!(
             absolute.group.nodes[0].key.tls,
             https.group.nodes[0].key.tls

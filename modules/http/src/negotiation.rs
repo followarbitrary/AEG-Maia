@@ -1,6 +1,7 @@
 //! Select a TCP codec once, before it can read a request or write SETTINGS.
 //! Keep the same reactor registration, scheduler ID and admission lease.
 use crate::admission::Lease;
+use crate::config::TcpMode;
 use crate::scheduler::Connection;
 use crate::types::AccessFields;
 use crate::{ExchangeContext, HttpConfig, v1, v2};
@@ -32,6 +33,26 @@ pub(crate) struct Initial {
 }
 
 impl Connection {
+    /// Enter the same codec path whether or not the TCP listener requires a header.
+    pub(crate) fn start_tcp(
+        socket: AcceptedConnection,
+        mode: TcpMode,
+        now: Instant,
+        lease: Lease,
+        exchanges: Arc<ExchangeContext>,
+        fields: AccessFields,
+    ) -> Connection {
+        match mode {
+            TcpMode::Negotiate => Connection::negotiate(socket, now, lease, exchanges, fields),
+            TcpMode::Http2 => v2::Connection::new(socket, now, lease, exchanges, fields).into(),
+            TcpMode::Http1 => v1::Connection::new(socket, now)
+                .with_exchanges(exchanges)
+                .with_limits(lease)
+                .with_access_fields(fields)
+                .into(),
+        }
+    }
+
     pub(crate) fn negotiate(
         socket: AcceptedConnection,
         now: Instant,

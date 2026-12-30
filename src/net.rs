@@ -21,6 +21,7 @@ mod packet_info;
 pub(crate) use packet_info::bind_quic_group;
 #[cfg(any(all(test, target_os = "linux"), windows))]
 pub(crate) use packet_info::bind_udp_listener;
+pub mod proxy_protocol;
 pub mod quic;
 mod reactor;
 mod resolver;

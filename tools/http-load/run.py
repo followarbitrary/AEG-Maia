@@ -34,7 +34,6 @@ def shape(rtt, loss):
 def config(mode, default_rate, body_bytes, workers=1, pool=1024, *, streams=32, static_root=None, upload_bytes=0):
     base = f"""[process]
 workers = {workers}
-listen = []
 pid_file = "maia.pid"
 drain_timeout_ms = 500
 [modules.http]

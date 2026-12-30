@@ -114,7 +114,7 @@ Wheel 部分桶保留可取消 / 重置的链接，处理游标不越过未完�
 
 同 backend 的配置更新沿用正常建代、Ready / Activate、promotion / 回滚流程。新旧 Worker 各自保留配置快照和定时器队列，同时访问同一块[跨代共享区](<../README.md#跨代共享区>)。**不同 `timer.backend` 的 reload 在生效前明确拒绝，保留当前服务与活跃代，需要启动新 Master**。符合条件的服务可用 [二进制热升级](../README.md#二进制热升级) 接管 TCP、UDP 和 QUIC 监听。不迁移 live timers，不在旧 Worker 中改树，也不允许 Master 监督队列悄悄使用另一后端。省略 backend 等于 Wheel，故当前运行 RbTree 时删除该配置也属于后端变更。
 
-[控制帧](<../src/ipc.rs>)和[进程协议](<../src/process/protocol.rs>)使用 **v6**，拒绝 v1 到 v5 控制帧及旧 JSON 帧。配置快照在 `workers` 后编码 `network_event_batch`、绑核策略、可选的 worker 身份和资源限额。内存参数依次为 `shared_bytes`、`region_bytes`，定时器后端仍使用 v3 引入的标记。后端标记按枚举校验，定时器对象和回调保留在各进程中。原有帧头、长度、FD、保留位及配置边界检查继续生效。[peer 业务数据帧](<../src/peer.rs>)使用独立协议，格式保持不变。
+[控制帧](<../src/ipc.rs>)和[进程协议](<../src/process/protocol.rs>)使用 **v11**，拒绝旧版控制帧及旧 JSON 帧。配置快照在 `workers` 后编码 `network_event_batch`、绑核策略、可选的 worker 身份和资源限额。内存参数依次为 `shared_bytes`、`region_bytes`，定时器后端仍使用 v3 引入的标记。后端标记按枚举校验，定时器对象和回调保留在各进程中。原有帧头、长度、FD、保留位及配置边界检查继续生效。[peer 业务数据帧](<../src/peer.rs>)使用独立协议，格式保持不变。
 
 ## 7. 验证方法与结果边界
 

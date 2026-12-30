@@ -10,6 +10,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from maia_config import write_http_config
+
 ROOT = Path(__file__).resolve().parents[2]
 BINARY = ROOT / "target/assembled/default/target/release/aeg-maia.exe"
 BENCH = ROOT / "target/windows-bench"
@@ -92,7 +94,6 @@ def server(folder, workers, scenario, upstream=None, *, binary=BINARY, size=2, t
     addr = address()
     config = f"""[process]
 workers = {workers}
-listen = []
 startup_timeout_ms = 10000
 drain_timeout_ms = 5000
 
@@ -143,7 +144,7 @@ body = "ok"
         config += f'\n[[modules.http.routes]]\npath="/proxy"\nbody="{"x" * size}"\n'
     if scenario == "origin_upload":
         config += '\n[[modules.http.routes]]\npath="/proxy"\nmethod="POST"\nbody="ok"\n'
-    (folder / "maia.toml").write_text(config, encoding="utf8")
+    write_http_config(folder, binary, config)
     log = folder / "server.log"
     with log.open("wb") as out:
         proc = sp.Popen([binary, "run"], cwd=folder, stderr=out, creationflags=HIDDEN)

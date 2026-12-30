@@ -13,6 +13,7 @@
 #   aeg-maia -s restart -p aeg-maia.pid -c examples/maia.toml
 #
 # Active profile: plain HTTP on loopback:8080, no Echo listeners, no certificates needed.
+# Declare listeners in the module that serves each address. Core manages the sockets.
 # Start here and keep listeners/ next to this file. Section 6 loads HTTP routes
 # from listeners/http.toml. Section 8 adds HTTPS with listeners/https.toml.
 # Process, memory and HTTP limits are explicit so they can be tuned together.
@@ -51,10 +52,6 @@ workers = 2
 # The worker returns as soon as events are ready. Larger batches use more memory.
 # Control and network events share this limit on every wait, including after a slow batch.
 # network_event_batch = 512
-# Legacy PRIMARY Echo listener template, NOT a core or HTTP listener list.
-# Code default is ["127.0.0.1:8080"]; [] prevents Echo from taking HTTP's port.
-# Numeric IP:port only, nonzero ports, no duplicates. Modules declare actual sockets.
-listen = []
 # The PID file defaults to "aeg-maia.pid". Its parent directory must exist.
 # Use a regular file. Linux rejects final symlinks and Windows rejects final reparse points.
 # The file remains after exit. Keep it in place while the master holds the lock.
@@ -830,9 +827,9 @@ include = "listeners/http.toml"  # Import this listener's default routes.
 # ============================================================================
 # This is a newline TCP protocol, NOT HTTP. Test: printf 'ping\n' | nc 127.0.0.1 8081
 # The Echo registration group includes both echo and echo_secondary instances.
-# Omitted primary listen inherits process.listen; omitted secondary listen defaults [].
-# An explicit [] disables listeners for that instance. Avoid overlapping TCP
-# addresses, including wildcards. Echo can share an IP and port with HTTP/3 over UDP.
+# Neither instance listens by default. Use numeric IPs and nonzero ports.
+# Avoid overlapping TCP addresses, including wildcards. Echo can share an IP
+# and port with HTTP/3 over UDP.
 # max_connections applies per worker and Echo instance (1..65536, default 1024).
 # max_line_bytes excludes the final LF (1..65536, default 16384). Longer lines
 # close the connection. Each instance can delay worker startup for rollback

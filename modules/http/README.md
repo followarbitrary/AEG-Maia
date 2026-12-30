@@ -48,12 +48,9 @@ curl -i -X POST http://127.0.0.1:8080/health # 405，带 Allow
 
 ### 最小配置
 
-[模块清单](module.toml)指定的[注册入口](src/lib.rs)加入一个 `http` 实例，[默认配置](src/config.rs)没有监听。将下面的内容保存为 `target/http-min.toml`，把 `check` 和 `run` 的 `-c` 参数改成这个路径。它只提供 `/health` 和 `/json` 两条路由。`process.listen = []` 让同时编入 Echo 的应用也不会额外开启 Echo 端口。未编入 Echo 时不要添加 `[modules.echo]` 或 `[modules.echo_secondary]`。
+[模块清单](module.toml)指定的[注册入口](src/lib.rs)加入一个 `http` 实例，[默认配置](src/config.rs)没有监听。将下面的内容保存为 `target/http-min.toml`，把 `check` 和 `run` 的 `-c` 参数改成这个路径。它只提供 `/health` 和 `/json` 两条路由。只需在 HTTP 模块中声明监听。即使同时编入 Echo，两个 Echo 实例默认也不会开启端口。
 
 ```toml
-[process]
-listen = []
-
 [modules.http]
 listen = [{ address = "127.0.0.1:8080" }]
 allowed_hosts = ["localhost", "127.0.0.1", "api.example.com"]
@@ -201,9 +198,6 @@ sequenceDiagram
 [主配置](../../examples/maia.toml)为每个地址声明一个 `[[modules.http.listeners]]`，便于[按监听导入独立路由](#按监听配置独立路由)。原有的 `listen` 数组和模块顶层路由仍然可用。例如，下面的配置用 80 提供明文 HTTP/1，用 443 提供支持 HTTP/1.1、HTTP/2 和 HTTP/3 的 HTTPS。两个监听都省略了自己的 `routes` 和 `sites`，因此共用顶层的 `/health` 路由。
 
 ```toml
-[process]
-listen = []
-
 [modules.http]
 listen = [
     { address = "0.0.0.0:80" },
@@ -337,9 +331,6 @@ Linux 上，协商和选定协议后的请求处理共用同一个连接槽位�
 需要多个监听共享全部站点时，可以沿用模块顶层的 `[[modules.http.sites]]`。例如，下面两个明文地址共用两个站点，同一路径按 Host 返回不同内容。
 
 ```toml
-[process]
-listen = []
-
 [modules.http]
 listen = ["127.0.0.1:8080", "127.0.0.1:8081"]
 versions = ["v1", "v2"]
@@ -769,9 +760,6 @@ HTTP/1 调用 `Exchange::poll_http1`，默认实现转调 `poll`。只转发 `po
 ```sh
 mkdir -p target
 cat > target/streaming.toml <<'TOML'
-[process]
-listen = []
-
 [modules.http]
 listen = [{ address = "127.0.0.1:8080" }]
 max_body_bytes = 8388608

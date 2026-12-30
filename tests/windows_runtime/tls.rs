@@ -30,7 +30,6 @@ fn config(listener: SocketAddr, version: &str, body: &str) -> String {
         r#"
 [process]
 workers = 2
-listen = []
 drain_timeout_ms = 3000
 [modules.http]
 version = "{version}"
@@ -181,7 +180,6 @@ fn https_proxy_reloads_ca_and_client_identity_at_unchanged_paths() {
     let config = format!(
         r#"
 [process]
-listen = []
 workers = 1
 [modules.http]
 listen = ["{addr}"]
@@ -284,7 +282,6 @@ fn replacement_worker_rejects_changed_system_trust_until_reload() {
     runtime.write(&format!(
         r#"
 [process]
-listen = []
 workers = 1
 [process.restart]
 max_retries = 1

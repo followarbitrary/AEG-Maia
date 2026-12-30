@@ -14,6 +14,8 @@ import subprocess
 import tempfile
 import time
 
+from maia_config import write_http_config
+
 KIB = 1024
 TOTAL = 16 * KIB
 PREFIX = 6 * KIB
@@ -125,7 +127,6 @@ def launch(binary, origin, budget):
         addr = available.getsockname()
     config = f"""[process]
 workers=1
-listen=[]
 [modules.http]
 listen=["127.0.0.1:{addr[1]}"]
 max_buffer_bytes={budget}
@@ -143,7 +144,7 @@ proxy_pass="127.0.0.1:{origin.getsockname()[1]}"
 """
     with tempfile.TemporaryDirectory(prefix='maia-proxy-review-') as folder:
         root = Path(folder)
-        (root / 'maia.toml').write_text(config, encoding='utf-8')
+        write_http_config(root, binary, config)
         log = root / 'server.log'
         with log.open('wb') as output:
             proc = subprocess.Popen([binary, 'run'], cwd=root, stdin=subprocess.DEVNULL,

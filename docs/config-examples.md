@@ -34,4 +34,4 @@ curl --cacert certs/localhost.pem https://localhost:8443/health
 
 `include` 相对于声明它的文件解析，证书、日志和 PID 文件路径相对于启动目录。修改路由后始终对主文件执行 `check`。只替换证书文件时使用 `-s reload`。
 
-原有的 `listen`、模块级 `routes` 和 `sites` 仍然有效。监听省略 `routes` 和 `sites` 时继承模块级配置。详见[按监听配置独立路由](../modules/http/README.md#按监听配置独立路由)。
+`[modules.http]` 下的 `listen`、`routes` 和 `sites` 仍然有效。监听省略 `routes` 和 `sites` 时继承模块级配置。详见[按监听配置独立路由](../modules/http/README.md#按监听配置独立路由)。旧配置如在 `[process]` 下声明了 `listen`，请先按[迁移说明](../README.md#监听资源归属)调整。

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -104,6 +106,39 @@ func TestH3TraceBoundsPreserveTotals(t *testing.T) {
 	got := report["samples"].([]h3Repeat)
 	if report["clients"] != 41 || len(got) != 32 || got[0].Client != 1 || got[31].Client != 32 {
 		t.Fatalf("incorrect sample limit or client count: %v", report)
+	}
+}
+
+func TestH3ConfigMatchesAssembly(t *testing.T) {
+	r := run{options: options{Mode: "h3"}, dir: t.TempDir()}
+	const config = "[modules.http]\nlisten=['127.0.0.1:8443']\n"
+	for _, tc := range []struct {
+		env  string
+		echo bool
+	}{
+		{"AEG_MAIA_TEST_BIN", true},
+		{"AEG_MAIA_TLS_TEST_BIN", false},
+	} {
+		t.Run(tc.env, func(t *testing.T) {
+			binary := os.Getenv(tc.env)
+			if binary == "" {
+				t.Skip("requires an assembled Maia binary")
+			}
+			if err := r.writeConfig(binary, config); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(filepath.Join(r.dir, "maia.toml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := config
+			if tc.echo {
+				want += "\n[modules.echo]\nlisten=[]\n"
+			}
+			if string(data) != want {
+				t.Fatalf("incorrect listener configuration: %s", data)
+			}
+		})
 	}
 }
 

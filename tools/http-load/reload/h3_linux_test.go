@@ -200,18 +200,18 @@ write_timeout_ms = 300`, path(generation))
 		for _, a := range addresses {
 			listeners = append(listeners, fmt.Sprintf("%q", a))
 		}
-		// Exercise the v6 worker snapshot and the shared epoll loop. The new
+		// Exercise the worker snapshot and the shared epoll loop. The new
 		// UDP owner must still forward old streams with just one event per wait.
 		batch := ""
 		if parallel {
-			batch = "network_event_batch = 1\n"
+			batch = "network_event_batch = 1"
 			if generation == 2 {
-				batch = "network_event_batch = 97\n"
+				batch = "network_event_batch = 97"
 			}
 		}
 		conf := fmt.Sprintf(`[process]
 workers = %d
-%slisten = []
+%s
 pid_file = "master.pid"
 startup_timeout_ms = 3000
 drain_timeout_ms = 0

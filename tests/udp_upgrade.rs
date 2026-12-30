@@ -36,6 +36,7 @@ mod runtime {
     struct Probe {
         version: String,
         address: SocketAddr,
+        secondary: Option<SocketAddr>,
         socket: OnceLock<DatagramSocket>,
     }
 
@@ -48,15 +49,15 @@ mod runtime {
             }
         }
 
-        fn udp_listeners(&self, config: &Config) -> Result<Vec<ListenerSpec>, String> {
+        fn udp_listeners(&self, _config: &Config) -> Result<Vec<ListenerSpec>, String> {
             let mut bindings = vec![ListenerSpec {
                 name: "echo".into(),
                 address: self.address,
             }];
-            if let Some(extra) = config.process.listen.first() {
+            if let Some(address) = self.secondary {
                 bindings.push(ListenerSpec {
                     name: "secondary".into(),
-                    address: extra.parse().unwrap(),
+                    address,
                 });
             }
             Ok(bindings)
@@ -175,20 +176,25 @@ mod runtime {
     struct Master(Child);
 
     impl Master {
-        fn spawn(dir: &Path, version: &str, address: SocketAddr) -> Self {
+        fn spawn(
+            dir: &Path,
+            version: &str,
+            address: SocketAddr,
+            secondary: Option<SocketAddr>,
+        ) -> Self {
             let mut command = Command::new(std::env::current_exe().unwrap());
             if matches!(version, "broken" | "renamed") {
                 command.stderr(fs::File::create(dir.join("rejection.log")).unwrap());
             }
             #[cfg(target_os = "linux")]
             command.process_group(0);
-            Self(
-                command
-                    .current_dir(dir)
-                    .args(["--master", version, &address.to_string()])
-                    .spawn()
-                    .unwrap(),
-            )
+            command
+                .current_dir(dir)
+                .args(["--master", version, &address.to_string()]);
+            if let Some(extra) = secondary {
+                command.arg(extra.to_string());
+            }
+            Self(command.spawn().unwrap())
         }
 
         fn exited_successfully(&mut self) -> bool {
@@ -241,6 +247,7 @@ mod runtime {
                 .register(Arc::new(Probe {
                     version,
                     address: args.next().unwrap().parse().unwrap(),
+                    secondary: args.next().map(|arg| arg.parse().unwrap()),
                     socket: OnceLock::new(),
                 }))
                 .unwrap();
@@ -273,18 +280,17 @@ mod runtime {
             .unwrap();
         let reservation = UdpSocket::bind("127.0.0.1:0").unwrap();
         let address = reservation.local_addr().unwrap();
-        #[cfg(target_os = "linux")]
-        let listeners = "workers=1\nlisten=[]";
-        #[cfg(windows)]
-        let secondary = UdpSocket::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        #[cfg(windows)]
-        let listeners = format!("workers=2\nlisten=['{secondary}']");
+        let secondary = cfg!(windows).then(|| {
+            UdpSocket::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+        });
+        let workers = if secondary.is_some() { 2 } else { 1 };
+        let spawn = |version, primary| Master::spawn(&dir.0, version, primary, secondary);
         fs::write(
             dir.0.join("maia.toml"),
-            format!("[process]\n{listeners}\ndrain_timeout_ms=0\n"),
+            format!("[process]\nworkers={workers}\ndrain_timeout_ms=0\n"),
         )
         .unwrap();
         drop(reservation);
@@ -298,7 +304,7 @@ mod runtime {
             client.send_to(b"?", address).unwrap();
             receive()
         };
-        let mut old = Master::spawn(&dir.0, "old", address);
+        let mut old = spawn("old", address);
         wait("initial master", || {
             process::is_master_running(&pid).then_some(())
         });
@@ -307,8 +313,7 @@ mod runtime {
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        #[cfg(windows)]
-        {
+        if let Some(secondary) = secondary {
             // One owner acknowledges release. The other stays inside a module
             // callback, so the master must time out and restore both readers.
             fs::write(dir.0.join("hold"), "").unwrap();
@@ -316,7 +321,7 @@ mod runtime {
                 dir.0.join("held").exists().then_some(())
             });
             fs::write(dir.0.join("watch-pause"), "").unwrap();
-            let mut stalled = Master::spawn(&dir.0, "stalled", address);
+            let mut stalled = spawn("stalled", address);
             wait("primary UDP reads suspended", || {
                 assert!(stalled.0.try_wait().unwrap().is_none());
                 dir.0.join("paused").exists().then_some(())
@@ -353,13 +358,13 @@ mod runtime {
         // A mismatched UDP address or module must fail before worker startup.
         let other = SocketAddr::from(([127, 0, 0, 2], address.port()));
         for (version, addr) in [("broken", other), ("renamed", address)] {
-            assert!(!Master::spawn(&dir.0, version, addr).exited_successfully());
+            assert!(!spawn(version, addr).exited_successfully());
             let log = fs::read_to_string(dir.0.join("rejection.log")).unwrap();
             assert!(log.contains("unexpected UDP listener"), "{log}");
             assert!(!dir.0.join("failed-start").exists());
             assert_eq!(request().unwrap(), first);
         }
-        assert!(!Master::spawn(&dir.0, "broken", address).exited_successfully());
+        assert!(!spawn("broken", address).exited_successfully());
         assert!(dir.0.join("failed-start").exists());
         assert_eq!(request().unwrap(), first);
         assert_eq!(
@@ -367,7 +372,7 @@ mod runtime {
             old.0.id().to_string()
         );
 
-        let mut new = Master::spawn(&dir.0, "new", address);
+        let mut new = spawn("new", address);
         wait("old worker to release UDP reads", || {
             assert!(new.0.try_wait().unwrap().is_none());
             dir.0.join("revoked").exists().then_some(())
@@ -396,7 +401,8 @@ mod runtime {
         #[cfg(target_os = "linux")]
         drop(stalled);
         UdpSocket::bind(address).unwrap();
-        #[cfg(windows)]
-        UdpSocket::bind(secondary).unwrap();
+        if let Some(secondary) = secondary {
+            UdpSocket::bind(secondary).unwrap();
+        }
     }
 }

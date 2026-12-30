@@ -16,8 +16,9 @@
 //! Names and declarations must remain stable for a given configuration.
 //!
 //! Create business state and other worker-local resources only in `start`.
-//! Global listeners are declared for master ownership; passive business
-//! connections arrive through `on_connection`. Worker-local outbound sockets are
+//! Modules declare TCP and UDP listeners through [`Module::listeners`] and
+//! [`Module::udp_listeners`]. The master manages the sockets across generations.
+//! Accepted TCP connections arrive through `on_connection`. Worker-local outbound sockets are
 //! created through `WorkerContext::connector`, never in configuration hooks. Never reuse
 //! master-held locks or thread-owned resources in a child. Private module state
 //! and `WorkerContext` must never be placed in shared-memory mappings. Modules
@@ -205,7 +206,7 @@ pub trait Module: Send + Sync {
         Ok(())
     }
 
-    /// Declare listeners in the master without creating sockets or other resources.
+    /// Declare TCP listeners without creating sockets or other resources.
     /// Names are module-local; the registry validates names and address ownership.
     fn listeners(&self, _config: &Config) -> Result<Vec<ListenerSpec>, String> {
         Ok(vec![])

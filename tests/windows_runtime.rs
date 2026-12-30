@@ -35,6 +35,10 @@ fn address() -> SocketAddr {
         .unwrap()
 }
 
+fn echo_config(addr: SocketAddr, workers: usize, process_options: &str) -> String {
+    format!("[process]\nworkers={workers}\n{process_options}\n[modules.echo]\nlisten=['{addr}']\n")
+}
+
 struct Runtime {
     dir: PathBuf,
     child: Option<Child>,
@@ -216,7 +220,7 @@ fn windows_pins_workers_across_reload_without_changing_master_affinity() {
 
     let mut rt = Runtime::new();
     let addr = address();
-    let config = format!("[process]\nworkers=1\nlisten=['{addr}']\nworker_cpu_affinity='auto'\n");
+    let config = echo_config(addr, 1, "worker_cpu_affinity='auto'");
     rt.start(&config);
     let master = rt.child.as_ref().unwrap().id();
     let mask = affinity(master);
@@ -238,11 +242,11 @@ fn windows_reload_if_changed_tracks_nested_inputs_and_preserves_forced_reload() 
     let addr = address();
     let conf = rt.dir.join("conf");
     fs::create_dir(&conf).unwrap();
-    fs::write(conf.join("base.toml"), "workers=1\ninclude='listen.toml'\n").unwrap();
+    fs::write(conf.join("base.toml"), "include='listen.toml'\n").unwrap();
     let leaf = conf.join("listen.toml");
     let original = format!("listen=['{addr}']\n");
     fs::write(&leaf, &original).unwrap();
-    rt.start("[process]\ninclude='conf/base.toml'\n");
+    rt.start("[process]\nworkers=1\n[modules.echo]\ninclude='conf/base.toml'\n");
     let first = echo_pid(&echo(&mut connect(addr)));
     let assert_skipped = || {
         const SKIP: &str = "master: reload skipped: configuration unchanged";
@@ -279,7 +283,7 @@ fn windows_reload_if_changed_tracks_nested_inputs_and_preserves_forced_reload() 
 fn windows_rejects_conflicts_rolls_back_and_drains_across_reload() {
     let mut rt = Runtime::new();
     let addr = address();
-    let config = format!("[process]\nworkers=2\nlisten=['{addr}']\ndrain_timeout_ms=5000\n");
+    let config = echo_config(addr, 2, "drain_timeout_ms=5000");
     rt.start(&config);
     let pid = rt.dir.join("aeg-maia.pid");
     assert!(is_master_running(&pid));
@@ -296,9 +300,8 @@ fn windows_rejects_conflicts_rolls_back_and_drains_across_reload() {
     rt.reload("not = 'valid'");
     rt.wait_log("master: reload rejected");
     assert!(echo(&mut connect(addr)).contains("generation=1"));
-    rt.reload(&format!(
-        "{config}startup_timeout_ms=300\n[modules.echo]\nstartup_delay_ms=1500\n"
-    ));
+    let slow = echo_config(addr, 2, "drain_timeout_ms=5000\nstartup_timeout_ms=300");
+    rt.reload(&(slow + "startup_delay_ms=1500\n"));
     rt.wait_log("master: rollback generation=2");
     rt.wait_for("failed candidates reaped", || {
         rt.logs().matches("master: reaped generation=2").count() == 2
@@ -333,12 +336,8 @@ fn windows_rejects_conflicts_rolls_back_and_drains_across_reload() {
 fn windows_stops_launching_workers_at_the_generation_deadline() {
     let mut rt = Runtime::new();
     let addr = address();
-    let config = format!("[process]\nworkers=1\nlisten=['{addr}']\n");
-    rt.start(&config);
-    rt.reload(&format!(
-        "{}startup_timeout_ms=1\n",
-        config.replace("workers=1", "workers=12")
-    ));
+    rt.start(&echo_config(addr, 1, ""));
+    rt.reload(&echo_config(addr, 12, "startup_timeout_ms=1"));
     rt.wait_log("master: rollback generation=2: startup timeout");
     assert!(rt.logs().matches("master: spawned generation=2").count() < 12);
     assert!(echo(&mut connect(addr)).contains("generation=1"));
@@ -349,7 +348,7 @@ fn windows_stops_launching_workers_at_the_generation_deadline() {
 fn windows_restart_reenters_worker_and_job_closes_on_master_death() {
     let mut rt = Runtime::new();
     let addr = address();
-    rt.start(&format!("[process]\nworkers=1\nlisten=['{addr}']"));
+    rt.start(&echo_config(addr, 1, ""));
     assert!(echo(&mut connect(addr)).contains("shared=1 "));
     let replacement = rt
         .command()
@@ -388,7 +387,7 @@ fn windows_console_break_drains_through_the_master() {
     }
     let mut rt = Runtime::new();
     let addr = address();
-    rt.write(&format!("[process]\nworkers=1\nlisten=['{addr}']"));
+    rt.write(&echo_config(addr, 1, ""));
     let child = rt
         .command()
         .arg("run")
@@ -436,7 +435,7 @@ fn windows_check_and_run_reject_ambiguous_config_paths_before_resolution() {
 #[test]
 fn windows_pid_alias_does_not_overwrite_the_configuration() {
     let rt = Runtime::new();
-    let config = "[process]\nlisten=[]\n";
+    let config = "[process]\nworkers=1\n";
     rt.write(config);
     let path = rt.dir.join("maia.toml");
     fs::hard_link(&path, rt.dir.join("aeg-maia.pid")).unwrap();
@@ -452,7 +451,6 @@ fn windows_logs_reject_aliases_and_follow_the_worker_generation() {
         format!(
             r#"[process]
 workers=1
-listen=[]
 [logging]
 directory="."
 format="{{message}}"
@@ -501,6 +499,7 @@ fn windows_reopen_switches_master_and_worker_logs_without_reloading() {
     rt.start(&format!(
         r#"[process]
 workers=1
+[modules.echo]
 listen=['{addr}']
 [logging]
 directory="."
@@ -551,6 +550,7 @@ fn windows_rotation_archives_worker_records_and_keeps_the_same_process() {
     rt.start(&format!(
         r#"[process]
 workers=1
+[modules.echo]
 listen=['{addr}']
 [logging]
 directory="."
@@ -607,9 +607,10 @@ fn windows_respawn_keeps_the_open_log_until_reload() {
     let config = format!(
         r#"[process]
 workers=1
-listen=['{addr}']
 [process.restart]
 max_retries=1
+[modules.echo]
+listen=['{addr}']
 [logging]
 directory="."
 [logging.outputs]
@@ -655,7 +656,6 @@ fn windows_http_proxy_static_and_live_route_update() {
     let config = format!(
         r#"[process]
 workers=2
-listen=[]
 [modules.http]
 listen=["{addr}"]
 [[modules.http.routes]]

@@ -200,7 +200,6 @@ fn config(address: SocketAddr, workers: usize) -> String {
     format!(
         r#"[process]
 workers = {workers}
-listen = ["{address}"]
 pid_file = "aeg-maia.pid"
 startup_timeout_ms = 3000
 drain_timeout_ms = 0
@@ -215,6 +214,7 @@ max_backoff_ms = 100
 [memory]
 shared_bytes = 4096
 [modules.echo]
+listen = ["{address}"]
 max_connections = 128
 max_line_bytes = 16384
 "#
@@ -1877,7 +1877,7 @@ fn startup_rejects_pid_config_inode_collisions_without_modifying_config() {
             _ => unreachable!(),
         };
         let original = format!(
-            "[process]\nworkers = 1\nlisten = []\npid_file = {}\n",
+            "[process]\nworkers = 1\npid_file = {}\n",
             toml::Value::String(pid_path)
         );
         fs::write(&config_path, &original).unwrap();
@@ -1917,7 +1917,7 @@ fn startup_rejects_pid_log_aliases_before_overwriting_existing_log() {
     fs::hard_link(&log, directory.0.join("aeg-maia.pid")).unwrap();
     fs::write(
         directory.0.join("maia.toml"),
-        "[process]\nlisten = []\n[logging]\ndirectory = '.'\n[logging.outputs]\ninfo = ['file:events.log']",
+        "[logging]\ndirectory = '.'\n[logging.outputs]\ninfo = ['file:events.log']",
     )
     .unwrap();
     let mut child = ManagedChild::spawn(&directory.0, "master", &["run", "-c", "maia.toml"]);
@@ -1932,7 +1932,7 @@ fn nested_includes_are_protected_from_pid_and_log_writes() {
         let directory = TempDirectory::new("include-collision");
         fs::write(
             directory.0.join("process.toml"),
-            "listen = []\n[restart]\ninclude = 'restart.toml'\n",
+            "[restart]\ninclude = 'restart.toml'\n",
         )
         .unwrap();
         let source = directory.0.join("restart.toml");
@@ -2086,10 +2086,10 @@ fn two_workers_route_concurrent_modules_and_preserve_old_connections_when_routes
     assert!(original_secondary.module_shared > 0);
 
     // Keep the listening addresses and raw sockets, but reverse their business
-    // owners in the new generation. process.listen remains just the demo default.
-    let mut swapped = config(runtime.address, 2);
+    // owners in the new generation.
+    let mut swapped = config(secondary_address, 2);
     swapped.push_str(&format!(
-        "listen = [\"{secondary_address}\"]\n[modules.echo_secondary]\nlisten = [\"{}\"]\n",
+        "[modules.echo_secondary]\nlisten = [\"{}\"]\n",
         runtime.address
     ));
     runtime.write_text(swapped);

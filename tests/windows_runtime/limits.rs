@@ -12,7 +12,6 @@ fn config(addr: SocketAddr, route: &str, limits: &str) -> String {
     format!(
         r#"
 [process]
-listen = []
 workers = 1
 startup_timeout_ms = 10000
 [modules.http]

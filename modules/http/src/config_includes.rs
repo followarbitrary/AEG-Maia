@@ -148,8 +148,6 @@ fn split_listener_files_share_fragments_but_freeze_independent_routes() {
     fs::write(
         &main,
         r#"
-        [process]
-        listen = []
         [[modules.http.listeners]]
         address = "127.0.0.1:8010"
         include = "listeners/one.toml"

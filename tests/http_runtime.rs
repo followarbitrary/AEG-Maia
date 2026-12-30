@@ -183,7 +183,6 @@ fn configuration(address: SocketAddr, body: &str, hosts: &[&str]) -> String {
     format!(
         r#"[process]
 workers = 1
-listen = []
 pid_file = "http.pid"
 startup_timeout_ms = 3000
 drain_timeout_ms = 0

@@ -1,5 +1,7 @@
 //! Real foreground replacements, with independent binaries and worker jobs.
-use super::{DrainingMaster, Runtime, address, binary, connect, echo, echo_pid, windows};
+use super::{
+    DrainingMaster, Runtime, address, binary, connect, echo, echo_config, echo_pid, windows,
+};
 use aeg_maia::process::{Control, is_master_running};
 use std::{
     fs,
@@ -81,7 +83,7 @@ fn stall_publication(rt: &Runtime) -> (fs::File, DrainingMaster) {
 fn binary_upgrade_stop_during_pid_publication_cancels_takeover() {
     let mut rt = Runtime::new();
     let addr = address();
-    rt.start(&format!("[process]\nworkers=1\nlisten=['{addr}']\n"));
+    rt.start(&echo_config(addr, 1, ""));
     let pid = rt.dir.join("aeg-maia.pid");
     let original = fs::read(&pid).unwrap();
     let (reader, candidate) = stall_publication(&rt);
@@ -112,9 +114,7 @@ fn binary_upgrade_stop_during_pid_publication_cancels_takeover() {
 fn binary_upgrade_pid_publication_timeout_preserves_service_and_allows_retry() {
     let mut rt = Runtime::new();
     let addr = address();
-    rt.start(&format!(
-        "[process]\nworkers=1\nlisten=['{addr}']\nstartup_timeout_ms=30000\n"
-    ));
+    rt.start(&echo_config(addr, 1, "startup_timeout_ms=30000"));
     let pid = rt.dir.join("aeg-maia.pid");
     let original = fs::read(&pid).unwrap();
     let mut held = connect(addr);
@@ -148,14 +148,14 @@ fn binary_upgrade_keeps_tcp_connections_and_pid_lock_across_two_handoffs() {
     let mut rt = Runtime::new();
     let addr = address();
     let pid = rt.dir.join("aeg-maia.pid");
-    let config = format!("[process]\nworkers=1\nlisten=['{addr}']\ndrain_timeout_ms=0\n");
+    let config = echo_config(addr, 1, "drain_timeout_ms=0");
     rt.start(&config);
     let mut draining = Vec::new();
     for name in ["second", "third"] {
         let mut held = connect(addr);
         let worker = echo_pid(&echo(&mut held));
         held.write_all(b"hel").unwrap();
-        rt.write(&format!("{config}[modules.echo]\nstartup_delay_ms=150\n"));
+        rt.write(&format!("{config}startup_delay_ms=150\n"));
         let mut previous = rt.upgrade(name);
         let next = rt.child.as_ref().unwrap().id();
         rt.wait_for("continued TCP service and PID transfer", || {
@@ -202,7 +202,7 @@ fn binary_upgrade_keeps_tcp_connections_and_pid_lock_across_two_handoffs() {
 fn failed_binary_upgrades_preserve_the_original_pid_and_service() {
     let mut rt = Runtime::new();
     let addr = address();
-    let config = format!("[process]\nworkers=1\nlisten=['{addr}']\n");
+    let config = echo_config(addr, 1, "");
     rt.start(&config);
     let mut held = connect(addr);
     let worker = echo_pid(&echo(&mut held));
@@ -215,9 +215,12 @@ fn failed_binary_upgrades_preserve_the_original_pid_and_service() {
             config.replace(&addr.to_string(), &address().to_string()),
             "unexpected TCP listener",
         ),
-        (format!("{config}pid_file='other.pid'\n"), "same PID file"),
         (
-            format!("{config}startup_timeout_ms=400\n[modules.echo]\nstartup_delay_ms=2000\n"),
+            echo_config(addr, 1, "pid_file='other.pid'"),
+            "same PID file",
+        ),
+        (
+            echo_config(addr, 1, "startup_timeout_ms=400") + "startup_delay_ms=2000\n",
             "startup timeout",
         ),
     ] {
@@ -241,10 +244,10 @@ fn failed_binary_upgrades_preserve_the_original_pid_and_service() {
 fn binary_upgrade_excludes_competitors_and_reload_but_allows_stop() {
     let mut rt = Runtime::new();
     let addr = address();
-    let config = format!("[process]\nworkers=1\nlisten=['{addr}']\n");
+    let config = echo_config(addr, 1, "");
     rt.start(&config);
     let worker = echo_pid(&echo(&mut connect(addr)));
-    rt.write(&format!("{config}[modules.echo]\nstartup_delay_ms=3000\n"));
+    rt.write(&format!("{config}startup_delay_ms=3000\n"));
     let next = DrainingMaster(rt.launch(rt.command().args(["-s", "upgrade"])));
     rt.wait_for("candidate startup", || {
         rt.logs().matches("master: starting generation=1").count() == 2

@@ -82,8 +82,8 @@ type run struct {
 	processes processSet
 }
 
-func (r *run) command(name string, args ...string) *exec.Cmd {
-	cmd := exec.Command(name, args...)
+func (r *run) command(ctx context.Context, name string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = r.dir
 	cmd.Env = append(os.Environ(), "MAIA_UDP_ADDR="+r.addr)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
@@ -114,7 +114,7 @@ func (r *run) launch() ([]int, error) {
 		args = []string{"-s", "upgrade"}
 		binary = r.binaries[i%2]
 	}
-	cmd := r.command(binary, args...)
+	cmd := r.command(context.Background(), binary, args...)
 	log := filepath.Join(r.dir, fmt.Sprintf("master%d.log", i))
 	f, err := os.Create(log)
 	if err != nil {
@@ -171,10 +171,7 @@ func (r *run) launch() ([]int, error) {
 func (r *run) stop() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, r.binaries[0], "-s", "stop")
-	cmd.Dir = r.dir
-	cmd.Env = append(os.Environ(), "MAIA_UDP_ADDR="+r.addr)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd := r.command(ctx, r.binaries[0], "-s", "stop")
 	if data, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("stop: %w: %s", err, data)
 	}
@@ -231,6 +228,28 @@ func endpoint(tcp bool) (string, error) {
 	return l.LocalAddr().String(), nil
 }
 
+// Older default assemblies also bind TCP 8080 unless Echo is explicitly
+// disabled. HTTP-only assemblies reject the Echo table. Check each binary
+// before measurement so both generations transfer only the requested UDP socket.
+func (r *run) writeConfig(binary, config string) error {
+	path := filepath.Join(r.dir, "maia.toml")
+	if r.Mode == "h3" {
+		if err := os.WriteFile(path, []byte(config+"\n[modules.echo]\nlisten=[]\n"), 0600); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		out, err := r.command(ctx, binary, "check").CombinedOutput()
+		if err == nil {
+			return nil
+		}
+		if !strings.Contains(string(out), `unknown module "echo"`) {
+			return fmt.Errorf("check %s: %w: %.2048s", binary, err, out)
+		}
+	}
+	return os.WriteFile(path, []byte(config), 0600)
+}
+
 func (r *run) measure(binary string, result map[string]any) error {
 	dir, err := os.MkdirTemp("", "maia-upgrade-")
 	if err != nil {
@@ -266,7 +285,7 @@ func (r *run) measure(binary string, result map[string]any) error {
 	var w workload
 	var m metrics
 	var gate *h3ProbeGate
-	config := fmt.Sprintf("[process]\nworkers=%d\nstartup_timeout_ms=10000\ndrain_timeout_ms=0\nlisten=[]\n", r.Workers)
+	config := fmt.Sprintf("[process]\nworkers=%d\nstartup_timeout_ms=10000\ndrain_timeout_ms=0\n", r.Workers)
 	switch r.Mode {
 	case "tcp":
 		config += fmt.Sprintf("[modules.echo]\nlisten=[%q]\nmax_connections=65536\n", r.addr)
@@ -301,7 +320,7 @@ func (r *run) measure(binary string, result map[string]any) error {
 			result["traffic"] = w.stop()
 		}
 	}()
-	if err = os.WriteFile(filepath.Join(dir, "maia.toml"), []byte(config), 0600); err != nil {
+	if err = r.writeConfig(r.initial, config); err != nil {
 		return err
 	}
 	ids, err := r.launch()
@@ -309,6 +328,11 @@ func (r *run) measure(binary string, result map[string]any) error {
 		return err
 	}
 	result["initial_pids"] = ids
+	if r.Mode == "h3" && r.InitialBinary != "" {
+		if err = r.writeConfig(r.binaries[0], config); err != nil {
+			return err
+		}
+	}
 	if ingress != nil {
 		if err = ingress.start(r, w.(*h3Run), config, result); err != nil {
 			return fmt.Errorf("start ingress: %w", err)

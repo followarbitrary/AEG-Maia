@@ -54,7 +54,6 @@ export GOMAXPROCS=3
 cat > maia.toml <<TOML
 [process]
 workers = $workers
-listen = []
 [modules.http]
 listen = ["127.0.0.1:9843"]
 access_log = false
@@ -67,6 +66,23 @@ method = "POST"
 proxy_pass = "127.0.0.1:9844"
 TOML
 sed -e 's/9843/9844/' -e 's/^proxy_pass.*$/body="ok"/' maia.toml > origin/maia.toml
+# Legacy default builds would otherwise compete for Echo's TCP port 8080.
+# Probe each assembly separately because HTTP-only builds reject Echo settings.
+printf '[modules.echo]\nlisten = []\n' > echo.toml
+for app in upstream A B; do
+    if [ "$app" = upstream ]; then
+        config=origin/maia.toml
+    else
+        config="$app.toml"
+        cp maia.toml "$config"
+    fi
+    if "./$app" check -c echo.toml >check.log 2>&1; then
+        cat echo.toml >> "$config"
+    elif ! grep -q 'unknown module "echo"' check.log; then
+        cat check.log >&2
+        exit 1
+    fi
+done
 sample_memory() {
     # Sum simultaneous worker snapshots, excluding master, client and origin.
     set -- "/proc/$1/smaps_rollup" "/proc/$2/smaps_rollup"
@@ -147,7 +163,7 @@ while [ "$i" -le "$rounds" ]; do
     for slot in $order; do
         if [ "$slot" = A ]; then version=$a; else version=$b; fi
         : > server.log
-        taskset -c 2,4 "./$slot" run > server.log 2>&1 &
+        taskset -c 2,4 "./$slot" run -c "$slot.toml" > server.log 2>&1 &
         active=$!
         await_line 'active generation=1' server.log "$active"
         px=$(bind_pair "$active" 2 4)

@@ -1,8 +1,10 @@
-//! Portable, bounded version-10 control packets. No native layouts or resources are serialized.
+//! Portable, bounded version-11 control packets. No native layouts or resources are serialized.
 //!
 //! All integers (including IEEE-754 float bits) are explicitly little-endian. The
 //! 20-byte header is `magic[4]`, version:u16, kind:u16, payload_len:u32, fd_count:u16,
-//! flags:u16, reserved:u32. Version 10 adds rotation.daily_at and rotation.cron
+//! flags:u16, reserved:u32. Version 11 removes the process address list from
+//! Init. The PID path follows worker limits. Module settings still carry listeners.
+//! Version 10 added rotation.daily_at and rotation.cron
 //! after rotation.daily in Init. Each has a u8 presence flag (0 or 1) followed
 //! by a length-prefixed UTF-8 string when present.
 //! Version 9 added rotation.daily (u8, 0 or 1) between interval_secs and keep.
@@ -38,7 +40,7 @@ use std::path::{Path, PathBuf};
 pub const MAX_FRAME_SIZE: usize = 256 * 1024;
 pub const HEADER_SIZE: usize = 20;
 pub const FRAME_MAGIC: [u8; 4] = *b"MAIA";
-pub const FRAME_VERSION: u16 = 10;
+pub const FRAME_VERSION: u16 = 11;
 // Stable wire tags, independent of Rust enum discriminants and serde spellings.
 const TIMER_BACKEND_WHEEL: u8 = 0;
 const TIMER_BACKEND_RBTREE: u8 = 1;
@@ -549,7 +551,6 @@ impl Encoder {
                 self.u64(value)?;
             }
         }
-        self.strings(&p.listen)?;
         self.path(&p.pid_file)?;
         self.u64(p.startup_timeout_ms)?;
         self.u64(p.drain_timeout_ms)?;
@@ -856,7 +857,6 @@ impl<'a> Decoder<'a> {
             core_bytes: self.limit()?,
             nproc: self.limit()?,
         };
-        let listen = self.strings()?;
         let pid_file = self.path()?;
         let startup_timeout_ms = self.u64()?;
         let drain_timeout_ms = self.u64()?;
@@ -879,7 +879,6 @@ impl<'a> Decoder<'a> {
             worker_cpu_affinity,
             worker_identity,
             worker_limits,
-            listen,
             pid_file,
             startup_timeout_ms,
             drain_timeout_ms,
@@ -1035,7 +1034,6 @@ mod tests {
         let mut c = Config::default();
         c.process.workers = 3;
         c.process.network_event_batch = 37;
-        c.process.listen = vec!["[::1]:8181".into(), "127.0.0.1:9191".into()];
         c.process.pid_file = PathBuf::from("run/custom.pid");
         c.process.startup_timeout_ms = 1001;
         c.process.drain_timeout_ms = 2002;
@@ -1195,7 +1193,7 @@ mod tests {
         assert_eq!(
             ready,
             [
-                0x4d, 0x41, 0x49, 0x41, 10, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+                0x4d, 0x41, 0x49, 0x41, 11, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
             ]
         );
         let peer = ControlMessage::AddPeer(PeerInfo {
@@ -1209,7 +1207,7 @@ mod tests {
         assert_eq!(
             peer,
             [
-                0x4d, 0x41, 0x49, 0x41, 10, 0, 7, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 3, 2,
+                0x4d, 0x41, 0x49, 0x41, 11, 0, 7, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 3, 2,
                 1, 0, 0, 0, 0, 0x40, 0x30, 0x20, 0x10, 8, 7, 6, 5, 4, 3, 2, 1, 0x18, 0x17, 0x16,
                 0x15, 0x14, 0x13, 0x12, 0x11,
             ]
@@ -1334,6 +1332,8 @@ mod tests {
         let bytes = roundtrip(&init(config.clone())).encode().unwrap();
         // Five u64s precede the auto tag, then the identity and six limit tags.
         let start = HEADER_SIZE + 5 * 8;
+        // The PID path follows worker policy directly, without a global address list.
+        assert!(bytes[start + 8..].starts_with(b"\0\x0e\0\0\0run/custom.pid"));
         for position in start..start + 8 {
             let mut malformed = bytes.clone();
             malformed[position] = 2;

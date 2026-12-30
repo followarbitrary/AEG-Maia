@@ -113,7 +113,6 @@ def proxy(binary, directory, address, credentials):
         config = f"""
 [process]
 workers = 1
-listen = []
 pid_file = "http.pid"
 drain_timeout_ms = 0
 

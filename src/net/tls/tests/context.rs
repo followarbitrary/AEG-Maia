@@ -185,7 +185,7 @@ fn master_tracks_all_inbound_pem_inputs_for_pid_and_log_checks() {
         .register(Arc::new(Service("one", vec![spec])))
         .unwrap();
     let path = default.directory.join("maia.toml");
-    std::fs::write(&path, "[process]\nworkers = 1\nlisten = []\n").unwrap();
+    std::fs::write(&path, "[process]\nworkers = 1\n").unwrap();
     let (_, _, sources) = crate::check_with_sources(&path, &registry).unwrap();
     for identity in [&default.profile, &other.profile] {
         for file in [&identity.certificate, &identity.private_key] {

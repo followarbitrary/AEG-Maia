@@ -107,7 +107,6 @@ def http(folder, work, workers, keys, client_bin, servers, label):
     (work / "maia.toml").write_text(f"""
 [process]
 workers = {workers}
-listen = []
 drain_timeout_ms = 2000
 [modules.http]
 listen = ["{addr}"]

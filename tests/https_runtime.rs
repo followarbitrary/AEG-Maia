@@ -228,7 +228,6 @@ fn configuration(directory: &Path, address: SocketAddr, body: &str) -> String {
     format!(
         r#"[process]
 workers = 1
-listen = []
 pid_file = {pid}
 startup_timeout_ms = 3000
 drain_timeout_ms = 2000

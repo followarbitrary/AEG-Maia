@@ -68,7 +68,6 @@ Linux ARM64 7.1.3，Apple Virtualization 独立虚拟机，2,200 MiB 内存。�
 ```toml
 [process]
 workers = 4
-listen = []
 drain_timeout_ms = 3000
 worker_cpu_affinity = "auto"
 

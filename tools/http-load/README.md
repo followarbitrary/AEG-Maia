@@ -106,7 +106,6 @@ GOMAXPROCS=2 ./client -proto origin -origin-listen 10.77.2.2:8443
 ```toml
 [process]
 workers = 4
-listen = []
 pid_file = "maia.pid"
 drain_timeout_ms = 500
 

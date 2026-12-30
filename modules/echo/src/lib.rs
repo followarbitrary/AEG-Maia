@@ -30,7 +30,7 @@ const CONNECTIONS_PER_TICK: usize = 64;
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct EchoSettings {
-    listen: Option<Vec<String>>,
+    listen: Vec<String>,
     max_connections: usize,
     max_line_bytes: usize,
     startup_delay_ms: u64,
@@ -39,7 +39,7 @@ struct EchoSettings {
 impl Default for EchoSettings {
     fn default() -> Self {
         Self {
-            listen: None,
+            listen: Vec::new(),
             max_connections: 1024,
             max_line_bytes: 16 * 1024,
             startup_delay_ms: 0,
@@ -172,16 +172,8 @@ impl Module for Echo {
     }
     fn listeners(&self, config: &Config) -> Result<Vec<ListenerSpec>, String> {
         let settings = EchoSettings::parse(config.modules.get(self.name))?;
-        // process.listen is only a compatibility template for the primary demo.
-        // The core listens exclusively to module declarations, never this field.
-        let addresses = settings.listen.as_deref().unwrap_or_else(|| {
-            if self.name == "echo" {
-                &config.process.listen
-            } else {
-                &[]
-            }
-        });
-        addresses
+        settings
+            .listen
             .iter()
             .enumerate()
             .map(|(index, address)| {
@@ -560,9 +552,45 @@ mod tests {
     }
 
     #[test]
+    fn echo_listeners_are_opt_in_for_both_instances() {
+        let mut registry = Registry::new();
+        register(&mut registry).unwrap();
+        for text in [
+            "",
+            "[modules.echo]\nmax_connections = 8",
+            "[modules.echo_secondary]",
+        ] {
+            let config: Config = toml::from_str(text).unwrap();
+            assert!(
+                registry.listener_plan(&config).unwrap().is_empty(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn echo_listener_plan_rejects_invalid_or_duplicate_addresses() {
+        let mut registry = Registry::new();
+        register(&mut registry).unwrap();
+        for addresses in [
+            "['localhost:8080']",
+            "['127.0.0.1']",
+            "['127.0.0.1:0']",
+            "['127.0.0.1:65536']",
+            "['127.0.0.1:8080', '127.0.0.1:8080']",
+            "['[::1]:8080', '[0:0:0:0:0:0:0:1]:8080']",
+        ] {
+            let config: Config =
+                toml::from_str(&format!("[modules.echo]\nlisten = {addresses}")).unwrap();
+            assert!(registry.listener_plan(&config).is_err(), "{addresses}");
+        }
+    }
+
+    #[test]
     fn echo_listener_declarations_are_indexed_and_instance_specific() {
-        let mut config = Config::default();
-        config.process.listen = vec!["127.0.0.1:19001".into(), "127.0.0.1:19002".into()];
+        let mut config: Config =
+            toml::from_str("[modules.echo]\nlisten = ['127.0.0.1:19001', '127.0.0.1:19002']")
+                .unwrap();
         let primary = Echo::new("echo");
         let secondary = Echo::new("echo_secondary");
         let listeners = primary.listeners(&config).unwrap();

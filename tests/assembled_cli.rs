@@ -72,6 +72,25 @@ fn assembled_cli_preserves_help_and_example_checks() {
 }
 
 #[test]
+fn check_accepts_module_listeners_only() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("maia.toml");
+    let check = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        invoke(&["check", "-c", path.to_str().unwrap()])
+    };
+    let result = check("[process]\nlisten = []\n");
+    assert!(!result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("listen"));
+
+    // Configuring Echo limits alone must leave the former default port free for HTTP.
+    let result = check(
+        "[modules.echo]\nmax_connections = 10\n[modules.http]\nlisten = ['127.0.0.1:8080']\n",
+    );
+    assert!(result.status.success(), "{result:?}");
+}
+
+#[test]
 fn reload_and_reopen_ignore_invalid_configuration_and_target_the_pid_file() {
     let scratch = Scratch::new();
     let config = scratch.0.join("invalid.toml");
@@ -198,9 +217,6 @@ fn unified_example_optional_tls_session_and_sni_validate_with_real_pem() {
     // Legacy listeners share both top-level routes and virtual hosts.
     let mut shared: Config = toml::from_str(
         r#"
-        [process]
-        listen = []
-
         [modules.http]
         listen = [
             { address = "127.0.0.1:8080" },

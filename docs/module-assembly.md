@@ -226,15 +226,16 @@ Linux worker 通过 fork 继承注册表。Windows master 使用相同的可执�
 - 默认监听 `127.0.0.1:8080` 加载 [listeners/http.toml](../examples/listeners/http.toml)，明文 HTTP/1.1 请求 `/health` 返回 `ok`。
 - 按[证书与启动说明](tls.md#装配与运行)准备证书，再取消主配置中 `OPTIONAL TLS` 整段配置的注释，即可保留 8080 并在 8443 上启用 HTTP/1.1、HTTP/2 和 HTTP/3。[listeners/https.toml](../examples/listeners/https.toml) 中的 `localhost` 站点为 `/health` 返回 `admin`，为 `/admin` 返回 `TLS only`。
 
-主配置中的 `process.listen = []` 使已注册的 Echo 实例保持空闲。编入 Echo 后可启用 `OPTIONAL ECHO`。core-only 应省略全部业务表且仅使用核心日志变量。
+编入 Echo 后，两个实例都默认不监听。启用 `OPTIONAL ECHO` 后，`[modules.echo]` 和 `[modules.echo_secondary]` 分别通过自己的 `listen` 数组声明地址。旧版 Echo 配置请参考[监听迁移说明](../README.md#监听资源归属)。
+
+core-only 省略全部业务表且仅使用核心日志变量，无需配置监听。
 
 ```toml
 [process]
-listen = []
 pid_file = "aeg-maia-core.pid"
 ```
 
-`process.listen` 只是 Echo 主实例的兼容模板，core 不直接据此绑定端口；业务未编入时不要期待这一字段自动生成服务器。配置检查不打开日志文件，也不保证运行时资源可取得。
+配置检查不打开日志文件，也不保证运行时资源可取得。
 
 运行 CLI 的 `check -c PATH` 检查配置。装配工具的 `check` 只做生成工程的 Cargo 检查。使用 [`-s reload-if-changed`](../README.md#按配置变化重载) 可在入口文件、递归导入文件和通配符匹配列表均未变化时跳过换代。仅更新模块自行读取的外部资源时，请用 `-s reload` 强制重载。两条命令都由 master 异步处理。更改模块组合需重新装配并启动新 master。Linux 和 Windows 上的 TCP、UDP 和 QUIC 服务可用新程序执行 [`-s upgrade`](../README.md#二进制热升级) 保留原监听，独立使用 Core 的程序也可调用 `aeg_maia::process::upgrade(config_path, pid_path, registry)`。PID、排空与回滚限制见[配置与换代](<../README.md#配置与换代>)。
 
@@ -246,7 +247,7 @@ UDP 监听的接收权由 master 控制。`is_receiving()` 为 `false` 时读取
 
 模块通过 `Module::shared_zones` 或兼容的 `Module::shared_regions` 声明[跨代共享区](shared-memory.md#模块接入)，所有 worker 通过 `ctx.shared` 读写同一块映射。补拉和 reload 会继承原有数据。请为可热更新的配置预留固定容量，避免根据当前 worker 数或路由数改变区域布局。所有模块的具名区域、区域头、分片锁、状态和对齐开销共用 `memory.region_bytes` 预算。更改区域名称、大小、顺序、布局、业务键语义、分片数、`memory.shared_bytes` 或 `memory.region_bytes` 均需启动新 master，热升级会新建独立映射。
 
-`timer.backend` 在运行时选择。更换后端需要新 master，现有定时器队列不会迁移。控制协议 v10 的配置快照包含 `process.network_event_batch`、worker 绑核策略、可选身份和资源限额、定时器后端标记和 `memory.shared_bytes`、`memory.region_bytes` 两项内存参数。`UdpOwnership(bool)` 控制帧使用类型 10，载荷 1 字节，0 撤销、1 授予接收权，不携带 FD。`UdpRelease(indices)` 使用类型 11，请求和回执均带严格递增的监听索引，用于部分交接和再次启用旧地址。类型 12 的 `QuitAwaitUdp` 让优雅停机时尚未获权的接收方停止接纳新业务并等待交接，随后只服务于 QUIC 排空。日志输出列表之后依次编码大小阈值、时间间隔、单字节的 `daily` 开关、可选字符串 `daily_at` 和 `cron`、保留份数和压缩开关。两项可选字符串各以 0 或 1 标记是否存在，存在时紧跟小端 u32 字节数及 UTF-8 内容。随后用小端 u32 编码 `logging.worker_queue_records`，再用小端 u64 编码 `logging.worker_queue_wait_ms`。类型 14 和 15 分别用于 Linux 和 Windows 的日志文件切换，类型 16 确认单个文件的切换结果。类型 13 的 `UdpGrant(indices)` 依次启用已完成交接的接收队列，使用与类型 11 相同的严格递增索引编码。该 worker 的全部接收队列都就绪时发送 `UdpOwnership(true)`。peer 业务数据协议保持不变。
+`timer.backend` 在运行时选择。更换后端需要新 master，现有定时器队列不会迁移。控制协议 v11 的配置快照包含 `process.network_event_batch`、worker 绑核策略、可选身份和资源限额、定时器后端标记和 `memory.shared_bytes`、`memory.region_bytes` 两项内存参数。`UdpOwnership(bool)` 控制帧使用类型 10，载荷 1 字节，0 撤销、1 授予接收权，不携带 FD。`UdpRelease(indices)` 使用类型 11，请求和回执均带严格递增的监听索引，用于部分交接和再次启用旧地址。类型 12 的 `QuitAwaitUdp` 让优雅停机时尚未获权的接收方停止接纳新业务并等待交接，随后只服务于 QUIC 排空。日志输出列表之后依次编码大小阈值、时间间隔、单字节的 `daily` 开关、可选字符串 `daily_at` 和 `cron`、保留份数和压缩开关。两项可选字符串各以 0 或 1 标记是否存在，存在时紧跟小端 u32 字节数及 UTF-8 内容。随后用小端 u32 编码 `logging.worker_queue_records`，再用小端 u64 编码 `logging.worker_queue_wait_ms`。类型 14 和 15 分别用于 Linux 和 Windows 的日志文件切换，类型 16 确认单个文件的切换结果。类型 13 的 `UdpGrant(indices)` 依次启用已完成交接的接收队列，使用与类型 11 相同的严格递增索引编码。该 worker 的全部接收队列都就绪时发送 `UdpOwnership(true)`。peer 业务数据协议保持不变。
 
 ## 验证与交付
 

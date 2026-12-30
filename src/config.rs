@@ -6,10 +6,9 @@ pub use crate::affinity::WorkerCpuAffinity;
 pub use worker::{WorkerCredentials, WorkerLimits};
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 /// Longest accepted finite timeout (24 hours), in milliseconds.
@@ -58,9 +57,6 @@ pub struct ProcessConfig {
     pub worker_limits: WorkerLimits,
     /// Upper bound on ready events per worker network poll.
     pub network_event_batch: usize,
-    /// Compatibility defaults consumed by the demo module when declaring listeners.
-    /// The core binds only module-registered ListenerSpec addresses; [] is allowed.
-    pub listen: Vec<String>,
     pub pid_file: PathBuf,
     pub startup_timeout_ms: u64,
     /// Zero means that graceful draining has no time limit.
@@ -79,7 +75,6 @@ impl Default for ProcessConfig {
             worker_identity: None,
             worker_limits: WorkerLimits::default(),
             network_event_batch: DEFAULT_NETWORK_EVENT_BATCH,
-            listen: vec!["127.0.0.1:8080".into()],
             pid_file: PathBuf::from("aeg-maia.pid"),
             startup_timeout_ms: 5_000,
             drain_timeout_ms: 0,
@@ -235,18 +230,11 @@ impl Config {
         sources: &mut Vec<ConfigSource>,
     ) -> Result<LoadedConfig, String> {
         sources.clear();
-        let mut loaded = include::load(path, sources)?;
+        let loaded = include::load(path, sources)?;
         loaded
             .config
             .validate()
             .map_err(|error| format!("invalid configuration {}: {error}", path.display()))?;
-        // Canonical keys ensure equivalent IPv6 spellings reuse the same listener.
-        for address in &mut loaded.config.process.listen {
-            *address = address
-                .parse::<SocketAddr>()
-                .expect("validated socket address")
-                .to_string();
-        }
         Ok(loaded)
     }
 
@@ -301,24 +289,6 @@ impl Config {
             return Err(format!(
                 "process.network_event_batch must be between 1 and {MAX_NETWORK_EVENT_BATCH}"
             ));
-        }
-        let mut addresses = BTreeSet::new();
-        for address in &process.listen {
-            let parsed: SocketAddr = address.parse().map_err(|error| {
-                format!(
-                    "process.listen contains invalid numeric socket address {address:?}: {error}"
-                )
-            })?;
-            if parsed.port() == 0 {
-                return Err(format!(
-                    "process.listen address {address:?} must have a nonzero port"
-                ));
-            }
-            if !addresses.insert(parsed) {
-                return Err(format!(
-                    "process.listen contains duplicate address {address:?}"
-                ));
-            }
         }
         #[cfg(windows)]
         crate::platform::windows::validate_file_path(&process.pid_file, "process.pid_file")?;
@@ -629,7 +599,6 @@ format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id}
         assert_eq!(config.process.workers, 2);
         assert_eq!(config.process.network_event_batch, 512);
         assert_eq!(config.logging.directory, std::env::temp_dir().join("maia"));
-        assert_eq!(config.process.listen, ["127.0.0.1:8080"]);
         assert_eq!(config.process.pid_file, PathBuf::from("aeg-maia.pid"));
         assert_eq!(config.process.startup_timeout_ms, 5_000);
         assert_eq!(config.process.drain_timeout_ms, 0);
@@ -730,7 +699,6 @@ format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id}
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
         let config = Config::load(root.join("examples/maia.toml")).unwrap();
         assert_eq!(config.timer.backend, crate::timer::TimerBackend::Wheel);
-        assert!(config.process.listen.is_empty());
         assert_eq!(config.modules.len(), 1);
         assert!(config.modules.contains_key("http"));
         let snapshot = worker_snapshot(&config);
@@ -837,27 +805,31 @@ format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id}
         config.process.restart.max_backoff_ms = 0;
         config.memory.shared_bytes = MIN_SHARED_BYTES;
         config.memory.region_bytes = 0;
-        config.process.listen = vec!["[::1]:8080".into()];
         config.validate().unwrap();
     }
 
     #[test]
-    fn invalid_listeners_and_pid_paths_are_rejected() {
-        let mut no_network = Config::default();
-        no_network.process.listen.clear();
-        no_network.validate().unwrap();
-        for listen in [
-            vec!["localhost:8080".into()],
-            vec!["127.0.0.1".into()],
-            vec!["127.0.0.1:0".into()],
-            vec!["127.0.0.1:65536".into()],
-            vec!["127.0.0.1:8080".into(), "127.0.0.1:8080".into()],
-            vec!["[::1]:8080".into(), "[0:0:0:0:0:0:0:1]:8080".into()],
+    fn listen_is_only_a_module_setting() {
+        for text in [
+            "listen = []",
+            "[process]\nlisten = []",
+            "process.listen = ['127.0.0.1:8080']",
         ] {
-            let mut config = Config::default();
-            config.process.listen = listen;
-            assert!(config.validate().is_err());
+            let error = toml::from_str::<Config>(text).unwrap_err();
+            assert!(
+                error.message().contains("unknown field `listen`"),
+                "{error}"
+            );
         }
+        let config: Config = toml::from_str("[modules.demo]\nlisten = ['[::1]:8080']").unwrap();
+        config.validate().unwrap();
+        let encoded = toml::Value::try_from(&config).unwrap();
+        assert!(encoded["process"].get("listen").is_none());
+        assert_eq!(worker_snapshot(&config).modules, config.modules);
+    }
+
+    #[test]
+    fn invalid_pid_paths_are_rejected() {
         let mut config = Config::default();
         config.process.pid_file = PathBuf::new();
         assert!(config.validate().is_err());

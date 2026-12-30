@@ -1635,7 +1635,6 @@ mod tests {
         assert_eq!(health.body, "ok\n");
         assert!(http.tls.is_none());
         assert_eq!(config.modules.len(), 1);
-        assert!(config.process.listen.is_empty());
     }
 
     #[test]

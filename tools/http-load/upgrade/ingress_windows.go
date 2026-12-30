@@ -101,7 +101,7 @@ func (g *h3Ingress) start(primary *run, h *h3Run, config string, result map[stri
 		}
 	}
 	config = strings.Replace(config, primary.addr, addr, 1)
-	if err = os.WriteFile(filepath.Join(alt.dir, "maia.toml"), []byte(config), 0600); err != nil {
+	if err = alt.writeConfig(alt.initial, config); err != nil {
 		return err
 	}
 	if result["alternate_pids"], err = alt.launch(); err != nil {

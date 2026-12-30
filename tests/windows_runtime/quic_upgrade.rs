@@ -23,7 +23,7 @@ fn bridge(server: &Runtime, addr: SocketAddr) -> (Runtime, SocketAddr) {
     fs::copy(server.dir.join("cert.pem"), proxy.dir.join("ca.pem")).unwrap();
     let local = address();
     let mut config = format!(
-        "[process]\nlisten=[]\nworkers=1\n[modules.http]\nlisten=['{local}']\nmax_body_bytes=524288\n"
+        "[process]\nworkers=1\n[modules.http]\nlisten=['{local}']\nmax_body_bytes=524288\n"
     );
     for (method, path) in [("GET", "/health"), ("POST", "/transfer")] {
         config += &format!(
@@ -259,7 +259,6 @@ fn handoff(mixed: bool) {
             r#"
 [process]
 workers={workers}
-listen=[]
 drain_timeout_ms=15000
 [logging]
 format="{revision}|{{message}}|{{uri}}|{{http_status}}|{{tls_alpn}}|"

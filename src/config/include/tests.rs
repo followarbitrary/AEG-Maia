@@ -109,13 +109,13 @@ fn root_and_nested_tables_expand_before_defaults_and_validation() {
     files.write("conf/sub/restart.toml", "max_retries = 9");
     let main = files.write(
         "main.toml",
-        "include = 'conf/base.toml'\n[process]\nlisten = ['[0:0:0:0:0:0:0:1]:8000']\n\
+        "include = 'conf/base.toml'\n[process]\nnetwork_event_batch = 64\n\
          [process.restart]\nbackoff_ms = 20",
     );
     let (config, _, sources) = crate::check_with_sources(&main, &Registry::new()).unwrap();
     assert_eq!(sources.len(), 3);
     assert_eq!(config.process.workers, 3);
-    assert_eq!(config.process.listen, ["[::1]:8000"]);
+    assert_eq!(config.process.network_event_batch, 64);
     assert_eq!(config.process.restart.max_retries, 9);
     assert_eq!(config.process.restart.backoff_ms, 20);
     files.write("conf/base.toml", "[process]\nworkers = 0");

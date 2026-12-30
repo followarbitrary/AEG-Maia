@@ -263,6 +263,23 @@ fn periodic_maintenance_removes_expired_records_orphans_and_obsolete_shards() {
 
 #[cfg(unix)]
 #[test]
+fn releasing_a_lock_does_not_wait_for_inherited_descriptors() {
+    let dir = Dir::new();
+    let guard = directory::lock(&dir.0).unwrap();
+    // Model a concurrent spawn retaining the same open file description
+    // until exec, without depending on the timing of an actual child.
+    let inherited = guard.file.try_clone().unwrap();
+    assert!(matches!(
+        directory::lock(&dir.0),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+    ));
+    drop(guard);
+    let _next = directory::lock(&dir.0).unwrap();
+    drop(inherited);
+}
+
+#[cfg(unix)]
+#[test]
 fn maintenance_does_not_follow_cache_subdirectory_symlinks() {
     let dir = Dir::new();
     let outside = Dir::new();

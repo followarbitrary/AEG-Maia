@@ -7,6 +7,8 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 #[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
@@ -47,7 +49,21 @@ fn open() -> OpenOptions {
     options
 }
 
-pub(super) fn lock(path: &Path) -> io::Result<File> {
+pub(super) struct DirectoryLock {
+    pub(super) file: File,
+}
+
+#[cfg(unix)]
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        // A concurrent spawn can retain the open file description until exec.
+        // Unlock now so the next write need not wait for that last close.
+        // SAFETY: The guard still owns the descriptor and its exclusive lock.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+pub(super) fn lock(path: &Path) -> io::Result<DirectoryLock> {
     let mut options = open();
     #[cfg(windows)]
     options.share_mode(0);
@@ -59,14 +75,12 @@ pub(super) fn lock(path: &Path) -> io::Result<File> {
         .open(path.join("lock"))?;
     #[cfg(unix)]
     {
-        use std::os::fd::AsRawFd;
-        // SAFETY: The returned File keeps this descriptor and its exclusive
-        // advisory lock alive until the caller finishes the directory update.
+        // SAFETY: The file stays open for the lifetime of the guard.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(io::Error::last_os_error());
         }
     }
-    Ok(file)
+    Ok(DirectoryLock { file })
 }
 
 impl Directory {
@@ -132,8 +146,9 @@ impl Directory {
     // Lock the directory only until we hold the destination shard. A layout
     // change must acquire each old shard in turn before publishing its new
     // limits. A busy writer or incomplete scan leaves the old layout in force.
-    fn lock_shard(&self, dir: &Path) -> Option<File> {
-        let mut root = lock(&self.root).ok()?;
+    fn lock_shard(&self, dir: &Path) -> Option<DirectoryLock> {
+        let mut root_lock = lock(&self.root).ok()?;
+        let root = &mut root_lock.file;
         // The root lock stores two lengths, a master fingerprint and its
         // big-endian generation number. Incomplete markers force a rescan.
         let mut previous = [0; 40];

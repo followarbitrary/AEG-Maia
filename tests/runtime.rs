@@ -5,6 +5,8 @@ mod linux_fds;
 use linux_fds::{open_fd_paths, unix_socket_inodes};
 #[path = "runtime/log_upgrade.rs"]
 mod log_upgrade;
+#[path = "runtime/status.rs"]
+mod status;
 #[path = "runtime/upgrade.rs"]
 mod upgrade;
 
@@ -531,6 +533,7 @@ fn generations_reload_respawn_shared_memory_and_graceful_stop() {
 
     // Kill the sole active worker, not the master: same generation and slot, new pid.
     // A generation can use a nonzero slot while older generations still drain.
+    let incarnation = status::sole_active_incarnation(&runtime, &third_reply);
     assert_eq!(unsafe { libc::kill(third_reply.pid, libc::SIGKILL) }, 0);
     let replacement = poll("replacement worker", || {
         runtime.master.assert_running();
@@ -542,6 +545,10 @@ fn generations_reload_respawn_shared_memory_and_graceful_stop() {
             .then_some(reply)
     });
     assert!(replacement.shared > third_reply.shared);
+    assert_ne!(
+        status::sole_active_incarnation(&runtime, &replacement),
+        incarnation
+    );
 
     // SIGHUP succeeds even while the master's configuration is invalid.
     fs::write(
@@ -1052,6 +1059,8 @@ fn binary_upgrade_preserves_listener_and_connections_across_two_handoffs() {
         );
         assert!(open_fd_paths(runtime.master.id()).contains(&listener));
         assert_private_worker_control_sockets(&runtime, &[active.pid]);
+        // Old masters are still draining. Only the new lock owner may answer.
+        status::sole_active_incarnation(&runtime, &active);
         poll("previous master released its listener", || {
             (!open_fd_paths(previous.id()).contains(&listener)).then_some(())
         });
@@ -1343,6 +1352,12 @@ fn wait_peer_count(client: &mut Client, count: usize) -> Reply {
 
 fn assert_private_worker_control_sockets(runtime: &Runtime, workers: &[i32]) {
     runtime.wait_children(workers.to_vec());
+    let status = unix_socket_inodes(runtime.master.id(), "0001");
+    assert_eq!(
+        status.len(),
+        1,
+        "expected one master status listener: {status:?}"
+    );
     let master_sockets = unix_socket_inodes(runtime.master.id(), "0005");
     assert_eq!(
         master_sockets.len(),
@@ -1358,6 +1373,10 @@ fn assert_private_worker_control_sockets(runtime: &Runtime, workers: &[i32]) {
     let mut worker_sockets = BTreeSet::new();
     let mut worker_inboxes = BTreeSet::new();
     for &pid in workers {
+        assert!(
+            unix_socket_inodes(pid, "0001").is_empty(),
+            "worker {pid} retained the master status listener"
+        );
         let inbox = unix_socket_inodes(pid, "0002");
         assert_eq!(
             inbox.len(),

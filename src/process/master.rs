@@ -5,6 +5,9 @@ use super::{
 };
 #[path = "logs.rs"]
 mod logs;
+#[path = "status.rs"]
+pub(super) mod status;
+use status::{ReloadMode, ReloadResult};
 #[path = "upgrade.rs"]
 mod upgrade;
 use crate::{
@@ -501,11 +504,14 @@ struct Child {
     kill_timer: Option<TimerId>,
     retiring: Option<Instant>,
     terminated: Option<Instant>,
+    // A forced kill can precede reap without a graceful termination timer.
+    kill_requested: bool,
     channel_failed: bool,
     awaiting_exit: bool,
 }
 impl Child {
     fn kill(&mut self) {
+        self.kill_requested = true;
         #[cfg(target_os = "linux")]
         unsafe {
             libc::kill(self.info.pid, libc::SIGKILL);
@@ -643,11 +649,6 @@ impl Child {
     }
 }
 
-enum ReloadMode {
-    Force,
-    IfChanged,
-}
-
 // Keep these together even if the generation is deferred. The files may
 // have changed again by the time its workers are started or activated.
 struct Candidate {
@@ -685,6 +686,7 @@ struct Master {
     #[cfg(target_os = "linux")]
     signals: Signals,
     upgrade: upgrade::Endpoint,
+    status: status::Service,
     #[cfg(windows)]
     job: Job,
     poller: Poller,
@@ -763,6 +765,7 @@ pub(super) fn run(path: &Path, registry: Registry, upgrade_from: Option<&Path>) 
     } else {
         logs::Management::default()
     };
+    let status = status::Service::bind(&pid_file)?;
     let upgrade = upgrade::Endpoint::prepare(&poller, &pid_file, upgrade_from)?;
     let (bytes, regions) = crate::shared_layout(&config, &registry)?;
     let peer_namespace = PeerNamespace::new()?;
@@ -784,6 +787,7 @@ pub(super) fn run(path: &Path, registry: Registry, upgrade_from: Option<&Path>) 
         logger: logger.clone(),
         #[cfg(target_os = "linux")]
         signals,
+        status,
         upgrade,
         #[cfg(windows)]
         job: Job::new()?,
@@ -1249,6 +1253,7 @@ impl Master {
             close_fds.extend(supervisor_logger.file_fds());
         }
         self.logs.close_in_child(&mut close_fds);
+        self.status.close_in_child(&mut close_fds);
         let close_fds = child_close_fds(&logger.file_fds(), close_fds);
         let worker_logger = logger.with_context("worker", Some(generation), Some(slot));
         let master_pid = std::process::id() as i32;
@@ -1408,6 +1413,7 @@ impl Master {
                 kill_timer: None,
                 retiring: None,
                 terminated: None,
+                kill_requested: false,
                 channel_failed: false,
                 awaiting_exit: false,
             },
@@ -1619,30 +1625,24 @@ impl Master {
     }
 
     fn reload(&mut self, mode: ReloadMode) {
-        if self.upgrade.busy() {
-            self.logger.report(
-                Level::Warn,
-                "master",
-                "master: reload rejected: binary upgrade in progress",
-            );
-            return;
-        }
-        if self.stopping || self.pending.is_some() || self.deferred_reload.is_some() {
-            self.logger.report(
-                Level::Warn,
-                "master",
-                format_args!("master: reload rejected: stop/start in progress"),
-            );
-            return;
-        }
-        if self.children.values().any(|c| {
+        let busy = if self.upgrade.busy() {
+            Some("binary upgrade in progress")
+        } else if self.stopping || self.pending.is_some() || self.deferred_reload.is_some() {
+            Some("stop/start in progress")
+        } else if self.children.values().any(|c| {
             Some(c.info.generation) != self.active
                 && !self.draining.contains_key(&c.info.generation)
         }) {
+            Some("rollback cleanup in progress")
+        } else {
+            None
+        };
+        if let Some(reason) = busy {
+            self.status.reject(mode, reason);
             self.logger.report(
                 Level::Warn,
                 "master",
-                format_args!("master: reload rejected: rollback cleanup in progress"),
+                format_args!("master: reload rejected: {reason}"),
             );
             return;
         }
@@ -1652,6 +1652,7 @@ impl Master {
         // even with identical bytes. Neither the skip nor a parse failure
         // may append a diagnostic to that input. Use the console only.
         if let Err(error) = validate_logs(&self.logger, self.pid_file(), &sources) {
+            self.status.reject(mode, "log file identity check failed");
             Logger::default().report(
                 Level::Warn,
                 "master",
@@ -1659,12 +1660,16 @@ impl Master {
             );
             return;
         }
+        self.status.current = Some(mode);
+        let mut rejection = "configuration load failed";
         let result = (|| -> Result<()> {
             let loaded = loaded?;
             let fingerprint = loaded.fingerprint;
             // Skip before module hooks, reopening logs or evicting a draining
             // generation. Never re-read the files between comparison and use.
             if matches!(mode, ReloadMode::IfChanged) && fingerprint == self.fingerprint {
+                self.status
+                    .finish(ReloadResult::Skipped, None, Some("configuration unchanged"));
                 self.logger.report(
                     Level::Info,
                     "master",
@@ -1672,6 +1677,7 @@ impl Master {
                 );
                 return Ok(());
             }
+            rejection = "configuration validation failed";
             let (config, variables, tls) =
                 crate::validate_loaded(loaded, &self.registry, &mut sources)?;
             // Never promote a mixed-identity generation (especially a reload
@@ -1688,6 +1694,7 @@ impl Master {
             }
             // Do not starve an overdue cut with back-to-back reloads. A
             // failed cut must not prevent a reload repairing the log path.
+            rejection = "log preparation failed";
             self.settle_log_deadline();
             // Prepare before disturbing any generation. The candidate logger owns its
             // variable snapshot, including while deferred; active workers keep the old one.
@@ -1702,9 +1709,11 @@ impl Master {
                 logger,
             };
             let process = &candidate.config.process;
+            rejection = "generation preparation failed";
             if self.draining.len() >= process.max_draining_generations {
                 match process.draining_overflow {
                     DrainingOverflow::Reject => {
+                        rejection = "draining generation limit reached";
                         return Err("draining generation limit reached".into());
                     }
                     DrainingOverflow::TerminateOldest => {
@@ -1738,6 +1747,8 @@ impl Master {
             self.begin_generation(candidate)
         })();
         if let Err(error) = result {
+            self.status
+                .finish(ReloadResult::Rejected, None, Some(rejection));
             self.logger.report(
                 Level::Warn,
                 "master",
@@ -1868,6 +1879,8 @@ impl Master {
         self.listeners_dirty = true;
         self.udp_changed = !self.bindings.udp.is_empty();
         self.ever_active = true;
+        self.status
+            .finish(ReloadResult::Success, Some(generation), None);
         drop(accept_gate.take());
         if let Some(old) = previous {
             let now = Instant::now();
@@ -2037,6 +2050,15 @@ impl Master {
     }
     fn abort_pending(&mut self, reason: &str) {
         if let Some(pending) = self.pending.take() {
+            let (result, summary) = if self.stopping {
+                (ReloadResult::Cancelled, "master stopping")
+            } else if reason == "startup timeout" {
+                (ReloadResult::RolledBack, "startup timeout")
+            } else {
+                (ReloadResult::RolledBack, "worker startup failed")
+            };
+            self.status
+                .finish(result, Some(pending.generation), Some(summary));
             self.upgrade.source.take();
             self.listeners_dirty = true;
             self.timers.cancel(pending.startup_timer);
@@ -2320,6 +2342,11 @@ impl Master {
         {
             let candidate = self.deferred_reload.take().unwrap();
             if let Err(error) = self.begin_generation(candidate) {
+                self.status.finish(
+                    ReloadResult::Rejected,
+                    None,
+                    Some("deferred generation preparation failed"),
+                );
                 self.logger.report(
                     Level::Warn,
                     "master",
@@ -2367,7 +2394,10 @@ impl Master {
         // forwarding for older binaries already have their own copies.
         self.upgrade.routes = Default::default();
         self.listeners_dirty = true;
-        self.deferred_reload = None;
+        if self.deferred_reload.take().is_some() {
+            self.status
+                .finish(ReloadResult::Cancelled, None, Some("master stopping"));
+        }
         for (_, restart) in std::mem::take(&mut self.restarts) {
             self.timers.cancel(restart.timer);
         }
@@ -2503,6 +2533,7 @@ impl Master {
             }
             self.grant_udp();
             self.progress_deferred_reload();
+            self.serve_status();
             if self.stopping && self.children.is_empty() {
                 return Ok(());
             }
@@ -2736,6 +2767,7 @@ mod tests {
             kill_timer: None,
             retiring: None,
             terminated: None,
+            kill_requested: false,
             channel_failed: false,
             awaiting_exit: false,
         };
@@ -2808,6 +2840,7 @@ mod tests {
             fingerprint: [1; 32],
             logger,
             signals,
+            status: status::Service::bind(&pid_file).unwrap(),
             upgrade,
             poller,
             shared: Arc::new(SharedMemory::create(4096).unwrap()),
@@ -4382,6 +4415,11 @@ mod tests {
                 assert_eq!(master.shared.counter(), 7);
                 assert!(master.pending.is_none());
                 assert!(!master.timers.contains(startup));
+                // Status can be served in the same turn, before the next reap.
+                assert_eq!(
+                    status::WorkerStatus::new(&master.children[&0], master.active).state,
+                    status::WorkerState::Terminating
+                );
                 wait_child_exit(master, 0);
                 master.reap();
                 assert!(master.children.is_empty());

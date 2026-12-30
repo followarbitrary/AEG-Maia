@@ -1,6 +1,10 @@
 //! Linux supervisor. The master is deliberately single-threaded: no fork+exec.
 mod acceptor;
 mod master;
+pub use master::status::{
+    MasterState, ReloadMode, ReloadResult, ReloadStatus, RuntimeStatus, WorkerState, WorkerStatus,
+    status,
+};
 mod policy;
 mod protocol;
 mod worker;
@@ -80,6 +84,40 @@ fn running_master(path: &Path) -> Result<(File, i32)> {
         return Err("invalid master pid".into());
     }
     Ok((file, pid))
+}
+
+// Both abstract supervisor sockets authenticate the process on the other end.
+fn peer_pid(socket: &socket2::Socket) -> std::io::Result<i32> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = size_of_val(&cred) as libc::socklen_t;
+    // SAFETY: both outputs are writable and the socket is live for the call.
+    if unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::addr_of_mut!(cred).cast(),
+            &mut len,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    if len as usize != size_of_val(&cred)
+        || cred.pid <= 1
+        || cred.pid == std::process::id() as i32
+        || cred.uid != unsafe { libc::geteuid() }
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "peer must be another process with the same effective UID",
+        ));
+    }
+    Ok(cred.pid)
 }
 
 pub fn is_alive(pid: i32) -> bool {

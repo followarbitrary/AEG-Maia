@@ -1313,7 +1313,7 @@ fn unix_millis(time: SystemTime) -> i128 {
 /// Pure proleptic-Gregorian UTC conversion, using 400-year eras (no timezone or
 /// locale state, chrono, libc localtime, or lock). Euclidean division handles
 /// timestamps before the Unix epoch as well as leap days and year boundaries.
-fn utc_timestamp(unix_ms: i128) -> String {
+pub(crate) fn utc_timestamp(unix_ms: i128) -> String {
     let days = unix_ms.div_euclid(86_400_000);
     let daytime = unix_ms.rem_euclid(86_400_000);
     let z = days + 719_468;

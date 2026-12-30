@@ -4,6 +4,10 @@
 mod acceptor;
 #[path = "master.rs"]
 mod master;
+pub use master::status::{
+    MasterState, ReloadMode, ReloadResult, ReloadStatus, RuntimeStatus, WorkerState, WorkerStatus,
+    status,
+};
 #[path = "protocol.rs"]
 mod protocol;
 #[path = "worker.rs"]
@@ -292,20 +296,38 @@ fn read_running_pid(file: &File) -> Result<i32> {
     Ok(pid)
 }
 
+// A tentative PID may still be rolled back until the decision is final.
+// Keep this open through event delivery, or release the lock before querying.
+fn published_master(path: &Path) -> Result<(File, i32)> {
+    let file = pid_file(path, false)?;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !try_lock_range(&file, PUBLICATION, 1, false)? {
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for PID publication".into());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let pid = read_running_pid(&file)?;
+    Ok((file, pid))
+}
+
+pub(crate) fn status_target(path: &Path) -> Result<(File, i32)> {
+    let (file, pid) = published_master(path)?;
+    // A read-only client must not delay a binary upgrade while waiting
+    // for the snapshot. Keep the same file open to identify the endpoint.
+    let mut position = OVERLAPPED::default();
+    position.Anonymous.Anonymous.Offset = PUBLICATION;
+    // SAFETY: release exactly the byte this synchronous handle just locked.
+    if unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut position) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok((file, pid))
+}
+
 /// Success acknowledges event delivery. The master handles commands asynchronously.
 pub fn control(path: &Path, command: Control) -> std::result::Result<i32, String> {
     (|| -> Result<i32> {
-        // Keep PID selection and event delivery on the same side of commit.
-        // A tentative PID may still be rolled back until the decision is final.
-        let file = pid_file(path, false)?;
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !try_lock_range(&file, PUBLICATION, 1, false)? {
-            if Instant::now() >= deadline {
-                return Err("timed out waiting for PID publication".into());
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let pid = read_running_pid(&file)?;
+        let (file, pid) = published_master(path)?;
         let name = event(file_id(&file)?, pid as u32, command);
         // SAFETY: name is NUL-terminated and the event is owned until SetEvent returns.
         unsafe {
@@ -728,9 +750,17 @@ fn control_times_out_without_reading_a_tentative_pid() {
         control(&path, Control::Stop).unwrap_err(),
         "timed out waiting for PID publication"
     );
+    assert_eq!(
+        status_target(&path).unwrap_err().to_string(),
+        "timed out waiting for PID publication"
+    );
     pid.publish().unwrap();
     drop(publication);
     assert_eq!(running_master(&path).unwrap().1, std::process::id() as i32);
+    let (target, selected) = status_target(&path).unwrap();
+    assert_eq!(selected, std::process::id() as i32);
+    assert!(try_publish(&pid_file(&path, false).unwrap()).unwrap());
+    drop(target);
     drop(pid);
     std::fs::remove_file(path).unwrap();
 }

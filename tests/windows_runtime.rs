@@ -101,6 +101,13 @@ impl Runtime {
         let result = self.command().args(["-s", action]).output().unwrap();
         assert!(result.status.success(), "{result:?}\n{}", self.logs());
     }
+    fn status(&self, args: &[&str]) -> serde_json::Value {
+        let result = self.command().args(args).output().unwrap();
+        assert!(result.status.success(), "{result:?}\n{}", self.logs());
+        let snapshot: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(snapshot["master_pid"], self.child.as_ref().unwrap().id());
+        snapshot
+    }
     fn reload(&self, config: &str) {
         self.write(config);
         self.control("reload");
@@ -195,6 +202,92 @@ fn fetch(addr: SocketAddr, path: &str) -> String {
     s.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
     response.split_once("\r\n\r\n").unwrap().1.to_string()
+}
+
+#[test]
+fn windows_status_tracks_worker_drain_and_reload_without_reading_config() {
+    use serde_json::{Value, json};
+
+    let mut rt = Runtime::new();
+    let addr = address();
+    let config = echo_config(addr, 1, "drain_timeout_ms=0");
+    rt.start(&config);
+    let mut old = connect(addr);
+    let old_pid = echo_pid(&echo(&mut old));
+    let initial = rt.status(&[
+        "status",
+        "--json",
+        "-p",
+        "aeg-maia.pid",
+        "-c",
+        "missing.toml",
+    ]);
+    assert_eq!(initial["state"], "running");
+    assert_eq!(initial["active_generation"], 1);
+    assert_eq!(initial["workers"][0]["pid"], old_pid);
+    assert_eq!(initial["workers"][0]["state"], "active");
+    assert_eq!(initial.get("last_reload"), Some(&Value::Null));
+
+    rt.reload("invalid = [");
+    rt.wait_log("master: reload rejected");
+    let rejected = rt.status(&["status", "--json"]);
+    assert_eq!(rejected["last_reload"]["result"], "rejected");
+    assert_eq!(rejected["active_generation"], 1);
+    rt.reload(&config);
+    rt.wait_log("master: quiesced generation=1");
+    let mut fresh = connect(addr);
+    let new_pid = echo_pid(&echo(&mut fresh));
+    let overlap = rt.status(&["status", "--json"]);
+    assert_eq!(overlap["last_reload"]["result"], "success");
+    assert_eq!(overlap["last_reload"]["generation"], 2);
+    assert_eq!(overlap["active_generation"], 2);
+    assert_eq!(overlap["draining_generations"], json!([1]));
+    let workers = overlap["workers"].as_array().unwrap();
+    assert_eq!(workers.len(), 2);
+    assert!(
+        workers
+            .iter()
+            .any(|w| w["pid"] == old_pid && w["state"] == "draining" && w["quiesced"] == true)
+    );
+    assert!(
+        workers
+            .iter()
+            .any(|w| w["pid"] == new_pid && w["state"] == "active")
+    );
+    let output = rt.command().arg("status").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let table = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<_> = table
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    for expected in ["Active generation 2", "Draining generations 1"] {
+        assert!(rows.iter().any(|row| row == expected), "{table}");
+    }
+    assert!(
+        rows.iter()
+            .any(|row| row.starts_with("Last reload ") && row.contains("success")),
+        "{table}"
+    );
+    for (pid, state) in [(old_pid, "draining yes"), (new_pid, "active no")] {
+        assert!(
+            rows.iter()
+                .any(|row| row.contains(&format!(" {pid} ")) && row.ends_with(state)),
+            "{table}"
+        );
+    }
+    drop(old);
+    rt.wait_log("master: reaped generation=1");
+    rt.control("stop");
+    rt.wait_log("master: quiesced generation=2");
+    let stopping = rt.status(&["status", "--json"]);
+    assert_eq!(stopping["state"], "stopping");
+    assert_eq!(stopping["draining_generations"], json!([2]));
+    drop(fresh);
+    rt.wait_exit();
+    let stopped = rt.command().arg("status").output().unwrap();
+    assert!(!stopped.status.success());
+    assert!(stopped.stdout.is_empty());
 }
 
 #[test]

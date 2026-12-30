@@ -63,6 +63,8 @@ fn assembled_cli_preserves_help_and_example_checks() {
     assert!(help.status.success());
     let usage = String::from_utf8_lossy(&help.stdout);
     assert!(usage.contains("USAGE:"));
+    assert!(usage.contains("aeg-maia status"));
+    assert!(usage.contains("--json"));
     assert!(usage.contains("reload-if-changed"));
     assert!(usage.contains("reopen"));
     let path = examples().join("maia.toml");
@@ -91,21 +93,23 @@ fn check_accepts_module_listeners_only() {
 }
 
 #[test]
-fn reload_and_reopen_ignore_invalid_configuration_and_target_the_pid_file() {
+fn controls_ignore_invalid_configuration_and_target_the_pid_file() {
     let scratch = Scratch::new();
     let config = scratch.0.join("invalid.toml");
     std::fs::write(&config, "invalid").unwrap();
     let pid = scratch.0.join("unlocked.pid");
     std::fs::write(&pid, "0\n").unwrap();
-    for command in ["reload", "reload-if-changed", "reopen"] {
-        let result = invoke(&[
-            "-s",
-            command,
-            "-p",
-            pid.to_str().unwrap(),
-            "-c",
-            config.to_str().unwrap(),
-        ]);
+    assert!(!invoke(&["-s", "status"]).status.success());
+    for command in [
+        &["status"][..],
+        &["status", "--json"],
+        &["-s", "reload"],
+        &["-s", "reload-if-changed"],
+        &["-s", "reopen"],
+    ] {
+        let mut args = command.to_vec();
+        args.extend(["-p", pid.to_str().unwrap(), "-c", config.to_str().unwrap()]);
+        let result = invoke(&args);
         let error = String::from_utf8_lossy(&result.stderr);
         let expected = if cfg!(any(target_os = "linux", windows)) {
             "pid file is not locked by a running master"
@@ -114,7 +118,7 @@ fn reload_and_reopen_ignore_invalid_configuration_and_target_the_pid_file() {
         };
         assert!(
             !result.status.success() && error.contains(expected),
-            "{command}: {error}"
+            "{command:?}: {error}"
         );
     }
 }

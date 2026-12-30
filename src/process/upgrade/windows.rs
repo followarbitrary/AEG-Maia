@@ -47,7 +47,7 @@ fn address(id: FileId, pid: u32) -> String {
 
 // Compare the token's logon LUID as well as its Windows session. A readable
 // PID file and a connection to a predictable pipe do not authorize a transfer.
-fn identity(process: HANDLE) -> io::Result<(u32, i32, u32)> {
+pub(in crate::process::master) fn identity(process: HANDLE) -> io::Result<(u32, i32, u32)> {
     let mut token = null_mut();
     let mut stats = TOKEN_STATISTICS::default();
     let mut session = 0u32;

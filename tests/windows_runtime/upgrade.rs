@@ -170,6 +170,15 @@ fn binary_upgrade_keeps_tcp_connections_and_pid_lock_across_two_handoffs() {
                 && rt.logs().matches("master: quiesced generation=1").count() > draining.len()
                 && echo_pid(&reply) != worker
         });
+        // Status follows the published PID even while an older master and
+        // its identically numbered generation still serve accepted streams.
+        let snapshot = rt.status(&["status", "--json"]);
+        assert_eq!(snapshot["active_generation"], 1);
+        assert_eq!(snapshot["workers"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            snapshot["workers"][0]["pid"],
+            echo_pid(&echo(&mut connect(addr)))
+        );
         assert!(fs::write(&pid, "1\n").is_err());
         assert!(!rt.command().arg("run").output().unwrap().status.success());
         held.write_all(b"lo\n").unwrap();

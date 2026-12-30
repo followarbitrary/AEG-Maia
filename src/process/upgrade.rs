@@ -26,12 +26,12 @@ use super::Poller as Signals;
 use super::Signals;
 use super::logs::LogDeadline;
 use super::{Bindings, Channel, Level, Master, PidFile, Poller, Result, UdpAssignment, UdpGroups};
-#[cfg(target_os = "linux")]
-use crate::platform::Received;
 use crate::{
     ipc::Packet,
     process::{MAX_PID_BYTES, running_master},
 };
+#[cfg(target_os = "linux")]
+use crate::{platform::Received, process::peer_pid};
 #[cfg(target_os = "linux")]
 pub(super) use predecessor::Predecessor;
 #[cfg(target_os = "linux")]
@@ -54,9 +54,9 @@ use std::{
 #[cfg(windows)]
 use std::{os::windows::fs::FileExt, rc::Rc};
 #[cfg(windows)]
-pub(super) use windows::Peer as Predecessor;
-#[cfg(windows)]
 use windows::same_file;
+#[cfg(windows)]
+pub(super) use windows::{Peer as Predecessor, identity};
 
 // Master epoll uses 0 for signals and slot + 1 for worker controls.
 #[cfg(target_os = "linux")]
@@ -217,37 +217,6 @@ fn address(file: &File, pid: i32) -> io::Result<SockAddr> {
 #[cfg(target_os = "linux")]
 fn socket() -> io::Result<Socket> {
     Socket::new(Domain::UNIX, Type::SEQPACKET.nonblocking(), None)
-}
-
-#[cfg(target_os = "linux")]
-fn peer_pid(socket: &Socket) -> Result<i32> {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = size_of_val(&cred) as libc::socklen_t;
-    // SAFETY: both outputs are writable and the socket is live for the call.
-    if unsafe {
-        libc::getsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            std::ptr::addr_of_mut!(cred).cast(),
-            &mut len,
-        )
-    } != 0
-    {
-        return Err(io::Error::last_os_error().into());
-    }
-    if len as usize != size_of_val(&cred)
-        || cred.pid <= 1
-        || cred.pid == std::process::id() as i32
-        || cred.uid != unsafe { libc::geteuid() }
-    {
-        return Err("upgrade peer must be another process with the same effective UID".into());
-    }
-    Ok(cred.pid)
 }
 
 #[cfg(target_os = "linux")]

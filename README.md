@@ -9,6 +9,7 @@ AEG Maia 是面向 Linux 和 Windows 的 Rust 多进程运行时。单线程 mas
 | 想做什么 | 从这里开始 |
 | --- | --- |
 | 跑通第一个请求 | [默认构建计划](builds/default.toml) 和 [带注释的运行配置](examples/maia.toml) |
+| 查询运行状态 | [查看 worker、活跃代、排空进度和最近重载结果](#运行状态查询) |
 | 在线更换程序 | [二进制热升级](#二进制热升级) · [配置重载](#重载时序) |
 | 看懂一个请求经过哪些组件 | [Core 事件循环](#worker-事件循环) → [HTTP 协议入口](modules/http/README.md#模块架构) → [请求处理流程](modules/http/README.md#请求处理流程) |
 | 编写模块 | [装配工具](tools/maia-build/) · [模块契约](src/module.rs) · [新建模块示例](docs/module-assembly.md#4-新建业务模块) |
@@ -37,6 +38,7 @@ maia=./target/assembled/default/target/release/aeg-maia
 ```sh
 maia=./target/assembled/default/target/release/aeg-maia
 curl -i http://127.0.0.1:8080/health
+"$maia" status
 "$maia" -s reload
 ```
 
@@ -58,6 +60,7 @@ $maia = ".\target\assembled\default\target\release\aeg-maia.exe"
 ```powershell
 $maia = ".\target\assembled\default\target\release\aeg-maia.exe"
 Invoke-RestMethod http://127.0.0.1:8080/health
+& $maia status
 & $maia -s reload
 # 等待新的 active generation 日志后，结束试用
 & $maia -s stop
@@ -83,6 +86,7 @@ Windows 下的控制命令须与 master 处于同一登录会话，能访问 PID
 | 命令 | 配置和进程行为 |
 | --- | --- |
 | `check -c PATH` / `run -c PATH` | 读取指定配置。`run` 使用其中的 `process.pid_file`。 |
+| `status [-p PIDFILE] [--json]` | 查询 [运行状态](#运行状态查询)，默认显示表格，加 `--json` 输出 JSON。 |
 | `-s reload-if-changed` | [按配置变化重载](#按配置变化重载)。配置文件和通配符匹配列表均未变化时，保留当前 worker。 |
 | `-s reload` | 强制重载。即使配置未变，也会尝试换代。适用于在原路径替换 TLS 证书等情况。 |
 | `-s reopen` | [重新打开日志文件](#日志轮转与-reopen)，保留配置、worker 和连接。 |
@@ -92,7 +96,50 @@ Windows 下的控制命令须与 master 处于同一登录会话，能访问 PID
 
 两种重载、`reopen` 和 `stop` 都通过 `-p PIDFILE` 选择目标。控制端不读取 `-c` 指定的配置。重载时，master 异步读取启动时的配置路径。
 
-Linux 用 `flock` 独占 PID 文件，子进程关闭继承的锁 fd。Windows 用 [`LockFileEx`](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex) 在 PID 正文外为 master 预留两个锁位，平时只锁一个。热升级时新 master 先锁另一个位置，旧 master 再释放原锁，worker 不继承锁。另一个字节锁保护控制命令从读取 PID 到发送事件的全过程。若 PID 正在切换，控制端最多等待 1 秒。**请保留 PID 文件**，控制端通过锁判断 master 是否仍在运行，避免向陈旧 PID 发送信号。Linux master 在发布 PID 前已接管控制信号。查看[重载日志](#重载时序)确认 worker 已就绪。
+Linux 用 `flock` 独占 PID 文件，子进程关闭继承的锁 fd。Windows 用 [`LockFileEx`](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex) 在 PID 正文外为 master 预留两个锁位，平时只锁一个。热升级时新 master 先锁另一个位置，旧 master 再释放原锁，worker 不继承锁。另一个字节锁保护控制命令从读取 PID 到发送事件的全过程。若 PID 正在切换，控制端最多等待 1 秒。**请保留 PID 文件**，控制端通过锁判断 master 是否仍在运行，避免向陈旧 PID 发送信号。Linux master 在发布 PID 前已接管控制信号。可用 [`status`](#运行状态查询) 或[重载日志](#重载时序)确认 worker 已就绪。
+
+### 运行状态查询
+
+在启动服务的工作目录执行 `aeg-maia status`，默认查询 `aeg-maia.pid`。使用自定义 PID 文件时，执行 `aeg-maia status -p /run/maia.pid`。相对路径按查询端当前目录解析。查询直接读取 master 的进程表，忽略 `-c`，因此磁盘上的配置写坏后也能查看上次重载结果。
+
+默认按表格显示 master 和 worker 的状态。`-` 表示暂无对应值，重载完成时间使用 UTC。下例中，master 拒绝了最近一次重载，两个 worker 仍在第 1 代提供服务。
+
+```text
+Master PID            1811
+State                 running
+Active generation     1
+Pending generation    -
+Draining generations  -
+Configured workers    2
+Restarting slots      -
+Reload in progress    -
+Last reload           rejected (#2, reload)
+Completed at          2026-12-30T10:33:26.722Z
+Reason                configuration load failed
+
+SLOT   PID  GENERATION  INCARNATION  STATE   QUIESCED
+----  ----  ----------  -----------  ------  --------
+   0  1814           1            1  active  no
+   1  1816           1            2  active  no
+```
+
+**脚本使用 `aeg-maia status --json`**，也可组合 `-p` 指定 PID 文件。可用 `aeg-maia status --json | jq '.workers[] | select(.state == "draining")'` 筛选正在排空的 worker，或在 PowerShell 中执行 `(& $maia status --json | ConvertFrom-Json).last_reload` 查看重载结果。JSON 字段如下。
+
+| 字段 | 含义 |
+| --- | --- |
+| `master_pid`、`state` | 当前 master 及其阶段，分别为启动中 `starting`、运行中 `running`、停止中 `stopping`。 |
+| `active_generation`、`pending_generation` | 最近提交的活跃代和正在启动的候选代。尚无对应代时为 `null`。 |
+| `draining_generations` | 正在排空且仍有 worker 尚未回收的代号。优雅停止时也包含正在退出的活跃代。 |
+| `configured_workers`、`restarting_slots` | 当前配置的目标 worker 数和等待补拉的 slot 列表。 |
+| `workers` | 每个尚未回收的进程都有 `pid`、`slot`、`generation`、`incarnation`、`state`、`quiesced`。同一 slot 补拉后，`incarnation` 会改变。 |
+| `reload_in_progress` | 正在执行或等待排空名额的重载命令，无重载时为 `null`。 |
+| `last_reload` | 最近一次已完成的重载，初始为 `null`。包含完成序号 `sequence`、时间 `completed_at_unix_ms`、命令 `command`、结果 `result`、候选代 `generation` 和原因摘要 `reason`。 |
+
+worker 从 `starting` 进入 `ready`。候选 worker 已确认激活但整代尚未提交时显示 `activated`，提交后显示 `active`。进入 `draining` 后，表格中的 `QUIESCED` 为 `yes`（JSON 中为 `true`）表示已确认停止接收新连接，已有连接仍可继续。终止中、等待退出和控制通道故障分别显示 `terminating`、`exiting`、`failed`。
+
+**确认重载结果**　重载命令是异步的。可在发送前记下 `master_pid` 和 `last_reload.sequence`，再查询同一 master 的新完成记录。`success` 表示已提交新代，`skipped` 表示配置未变，`rejected` 表示拒绝，`rolled_back` 表示候选代回滚，`cancelled` 表示停止时取消。没有分配候选代时 `generation` 为 `null`。重复信号可能合并，并发请求也可能被拒绝，序号仅按完成顺序递增。具体错误见 master 日志。
+
+查询使用本机专用通道。Linux 上，查询端和 master 须使用相同的有效 UID，位于相同的 PID 命名空间和网络命名空间，双方 PID 均大于 1。Windows 要求同一登录会话。PID 文件未加锁、master 版本不支持查询、响应超时或查询中发生 PID 切换时，命令以非零状态退出，错误写入标准错误。热升级后只显示新 master 管理的 worker，重载记录从头开始。Rust 调用方可使用 [`aeg_maia::process::status`](src/process/status.rs)。
 
 ### 二进制热升级
 
@@ -392,7 +439,7 @@ sequenceDiagram
     end
 ```
 
-**如何确认换代结果**　控制命令成功只表示已发送请求。检查 master 配置的日志输出，`active generation=N` 表示新代已提交，`reload rejected` 表示拒绝重载，`rollback generation=N` 表示候选代回滚。`Quiesced` 只确认旧 worker 已停止接收新连接，进程可能仍在排空。
+**如何确认换代结果**　重载命令成功只表示已发送请求。可查看 [`status` 表格的 `Last reload` 行](#运行状态查询)，也可检查 master 配置的日志输出。`active generation=N` 表示新代已提交，`reload rejected` 表示拒绝重载，`rollback generation=N` 表示候选代回滚。`Quiesced` 只确认旧 worker 已停止接收新连接，进程可能仍在排空。
 
 同一协议的不变地址复用监听 socket。TCP 允许两代短暂同时 accept，旧代收到 QUIT 前仍可能接到少量连接。启动、就绪或激活失败时清理新代并保留旧代，无法撤销新代已处理的请求。UDP 按接收队列交接，同一队列的所有原接收方确认撤权或退出后，新代才能读取该队列。QUIC 连接和密钥留在旧进程，已交接地址上的旧流通过 worker 间的直接通道接收数据报。
 

@@ -302,13 +302,16 @@ impl Channel {
         let mut pid = 0;
         // SAFETY: PIPE_NOWAIT prevents a stalled child from blocking the master.
         let pipe = self.pipe.as_raw_handle();
-        if unsafe { ConnectNamedPipe(pipe, null_mut()) } == 0 {
-            let err = io::Error::last_os_error();
-            match err.raw_os_error().map(|n| n as u32) {
-                Some(ERROR_PIPE_LISTENING) => return Ok(None),
-                Some(ERROR_PIPE_CONNECTED) => {}
-                _ => return Err(err),
-            }
+        if unsafe { ConnectNamedPipe(pipe, null_mut()) } != 0 {
+            // With PIPE_NOWAIT, success after a disconnect only puts the
+            // instance back into listening mode. No client PID is ready yet.
+            return Ok(None);
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error().map(|n| n as u32) {
+            Some(ERROR_PIPE_LISTENING) => return Ok(None),
+            Some(ERROR_PIPE_CONNECTED) => {}
+            _ => return Err(err),
         }
         // SAFETY: on success the kernel supplies the connected client's PID.
         if unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) } == 0 {
@@ -317,8 +320,8 @@ impl Channel {
         Ok(Some(pid))
     }
 
-    /// Upgrade clients are independently launched. Authenticate the kernel's
-    /// PID before allowing any protocol messages or Winsock transfers.
+    /// Verify independently launched upgrade and status clients before sending
+    /// any messages or transferring sockets.
     pub(crate) fn accept_client<T>(
         &self,
         verify: impl FnOnce(u32) -> io::Result<T>,
@@ -333,8 +336,8 @@ impl Channel {
 
     pub(crate) fn disconnect(&self) {
         self.verified.set(false);
-        // SAFETY: only the upgrade server reuses a listening pipe. Discard
-        // all unread messages from the failed session before accepting again.
+        // SAFETY: the server owns this instance. Discard any unread messages
+        // before accepting another client.
         unsafe { DisconnectNamedPipe(self.pipe.as_raw_handle()) };
     }
 
@@ -570,6 +573,24 @@ pub(crate) fn import(bytes: &[u8]) -> io::Result<OwnedSocket> {
 mod tests {
     use super::*;
     use crate::ipc::{ControlMessage as Wire, FailureFrame, HEADER_SIZE};
+
+    #[test]
+    fn reused_pipe_waits_for_another_client_before_checking_its_pid() {
+        let token = Namespace::new().unwrap().0;
+        let pid = std::process::id();
+        let server = Channel::listen(&token).unwrap();
+        let first = Channel::connect(&token, pid).unwrap();
+        assert_eq!(server.accept_client(Ok).unwrap(), Some(pid));
+        drop(first);
+        server.disconnect();
+
+        // The first poll re-arms this instance. A later poll can still be idle.
+        assert_eq!(server.accept_client(Ok).unwrap(), None);
+        assert_eq!(server.accept_client(Ok).unwrap(), None);
+        assert!(!server.verified.get());
+        let _second = Channel::connect(&token, pid).unwrap();
+        assert_eq!(server.accept_client(Ok).unwrap(), Some(pid));
+    }
 
     #[test]
     fn control_pipe_rejects_mismatched_process_ids_on_both_ends() {

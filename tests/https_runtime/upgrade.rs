@@ -54,7 +54,7 @@ fn drained_quic(remove_listener: bool) {
         .replace("version = \"v1\"", "versions = ['v1', 'v3']")
         .replace(
             "idle_timeout_ms = 5000",
-            "idle_timeout_ms = 30000\nheader_timeout_ms = 30000",
+            "idle_timeout_ms = 30000\nheader_timeout_ms = 30000\nmin_read_grace_ms = 30000",
         )
         .replace("drain_timeout_ms = 2000", "drain_timeout_ms = 0");
     let removed = if remove_listener {
@@ -84,6 +84,17 @@ fn drained_quic(remove_listener: bool) {
         server.reload(&config);
         server.wait_log("master: quiesced generation=1 slot=0");
         server.health("first");
+        // The old HTTPS connection keeps its worker alive. Only the upgrade
+        // listener, two worker controls and the active relay should remain.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let sockets = linux_fds::unix_socket_inodes(server.master.group, "0005");
+            if sockets.len() == 4 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "master relay FDs: {sockets:?}");
+            thread::sleep(Duration::from_millis(20));
+        }
     }
     let next = upgrade_https(&server, &config);
     let mut previous = std::mem::replace(&mut server.master, next);
@@ -303,8 +314,19 @@ proxy_pass = '{upstream}'
     } else {
         // A graceful stop must keep the final reader alive for the original
         // master's QUIC streams, even when it has no streams of its own.
+        let original = linux_fds::unix_socket_inodes(draining[0].group, "0005");
+        let successor = server.master.group;
+        let holds_relay = || {
+            linux_fds::unix_socket_inodes(successor, "0005")
+                .iter()
+                .any(|inode| original.contains(inode))
+        };
+        assert!(holds_relay(), "missing inherited QUIC sender");
         server.master.signal(libc::SIGQUIT);
         server.wait_log(&previous_owner);
+        // The worker still forwards both streams, but its master will
+        // never pass this descriptor to another worker or successor.
+        assert!(!holds_relay(), "stopping master retained QUIC sender");
     }
 
     // Both suffixes exceed the initial congestion window. In particular

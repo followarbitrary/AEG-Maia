@@ -83,7 +83,7 @@ impl UpgradeTarget {
 }
 
 #[cfg(any(target_os = "linux", windows))]
-fn inbox_alive(sender: &Sender) -> bool {
+pub(crate) fn inbox_alive(sender: &Sender) -> bool {
     #[cfg(windows)]
     return sender.is_alive();
     #[cfg(target_os = "linux")]
@@ -837,7 +837,15 @@ impl super::Connector {
 impl super::Connector {
     // The master's copy cannot release this worker's references. The set
     // of inherited inboxes can only shrink, even across later upgrades.
-    pub(crate) fn prune_upgrade_routes(&self) -> bool {
+    pub(crate) fn prune_upgrade_routes(&self, draining: bool) -> bool {
+        // Once the last grant has arrived, a draining worker can only lose
+        // queues. It still needs its own inbox for local connections, but
+        // only readers forward to ancestors. Check all listeners because
+        // they can share the same LocalInbox.
+        let finished = draining
+            && !self.udp.iter().any(|(_, socket)| {
+                socket.is_receiving() && socket.relay().is_some_and(Relay::in_use)
+            });
         let mut remaining = false;
         let mut last = None;
         for relay in self.udp.iter().filter_map(|(_, socket)| socket.relay()) {
@@ -852,11 +860,15 @@ impl super::Connector {
                 .iter()
                 .filter_map(|target| target.inbox.as_ref())
             {
-                remaining |= inbox.is_alive();
+                if finished {
+                    inbox.sender.lock().unwrap().take();
+                } else {
+                    remaining |= inbox.is_alive();
+                }
             }
             if relay.routes.has_external.load(Ordering::Relaxed) {
                 let mut targets = relay.routes.external.lock().unwrap();
-                targets.retain(UpgradeTarget::is_alive);
+                targets.retain(|target| !finished && target.is_alive());
                 if targets.is_empty() {
                     relay.routes.has_external.store(false, Ordering::Relaxed);
                 } else {
@@ -1117,9 +1129,9 @@ mod upgrade_tests {
             peers.clone(),
         );
         let relay = worker.udp[0].1.relay().unwrap();
-        assert!(relay.serves_previous() && worker.prune_upgrade_routes());
+        assert!(relay.serves_previous() && worker.prune_upgrade_routes(false));
         drop(rx);
-        assert!(!worker.prune_upgrade_routes());
+        assert!(!worker.prune_upgrade_routes(false));
         assert!(observer.upgrade().is_none());
         assert!(!relay.serves_previous());
         peers.0.lock().unwrap().incarnation = 10;
@@ -1339,6 +1351,7 @@ mod upgrade_tests {
         assert!(!finish(&mut inbox));
         assert!(inbox.is_none());
         assert!(socket.is_receiving());
+        assert!(worker.prune_upgrade_routes(true));
         let mut packet = Datagram {
             len: 48,
             ..Default::default()
@@ -1355,6 +1368,60 @@ mod upgrade_tests {
             socket.local_addr().unwrap_err().kind(),
             io::ErrorKind::NotConnected
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn revoked_reader_drops_inherited_senders_while_its_own_quic_drains() {
+        let (local, _local_rx) = pair();
+        let (external, _external_rx) = pair();
+        let local = Arc::new(local);
+        let external = Arc::new(external);
+        let local_fd = Arc::downgrade(&local);
+        let external_fd = Arc::downgrade(&external);
+        let worker = planned_connector(
+            Handoff {
+                group: None,
+                label: 9,
+                shared: vec![],
+                previous: vec![Target {
+                    label: 8,
+                    generation: 1,
+                    slot: 0,
+                    index: 0,
+                    inbox: Some(LocalInbox::new(1, local)),
+                }],
+                external: vec![UpgradeTarget {
+                    label: 7,
+                    index: 0,
+                    tx: external,
+                }],
+            },
+            Arc::new(LocalPeers),
+        );
+        let poller = Poller::new().unwrap();
+        worker.register_udp(&poller, 42).unwrap();
+        let relay = worker.udp[0].1.relay().unwrap();
+        relay.attach();
+        let (_sender, receiver) = pair();
+        let mut inbox = Some(receiver);
+        // Before the final grant a reader can still acquire the queue.
+        assert!(worker.prune_upgrade_routes(false));
+        worker.set_udp_ownership(true, &poller, 42).unwrap();
+        assert!(worker.prune_upgrade_routes(true));
+        assert!(local_fd.upgrade().is_some() && external_fd.upgrade().is_some());
+        // A successor now forwards to both generations directly. This
+        // worker still needs its own inbox and UDP socket for replies.
+        worker.set_udp_ownership(false, &poller, 42).unwrap();
+        assert!(!worker.finish_quic_handoff(&poller, &mut inbox).unwrap());
+        assert!(!worker.prune_upgrade_routes(true));
+        assert!(local_fd.upgrade().is_none());
+        assert!(external_fd.upgrade().is_none());
+        assert!(inbox.is_some());
+        assert!(worker.udp[0].1.local_addr().is_ok());
+        relay.finish_drain();
+        assert!(worker.finish_quic_handoff(&poller, &mut inbox).unwrap());
+        assert!(inbox.is_none());
     }
 
     #[test]
@@ -1382,12 +1449,12 @@ mod upgrade_tests {
         );
         let relay = worker.udp[0].1.relay().unwrap();
         drop(first_rx);
-        assert!(worker.prune_upgrade_routes());
+        assert!(worker.prune_upgrade_routes(false));
         assert!(first_fd.upgrade().is_none());
         assert!(second_fd.upgrade().is_some());
         assert!(relay.has_routes() && relay.serves_previous());
         drop(second_rx);
-        assert!(!worker.prune_upgrade_routes());
+        assert!(!worker.prune_upgrade_routes(false));
         assert!(second_fd.upgrade().is_none());
         assert!(!relay.has_routes() && !relay.serves_previous());
     }

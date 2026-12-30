@@ -20,6 +20,8 @@ mod reassembly;
 mod recovery;
 mod relay;
 pub(super) use relay::Relay;
+#[cfg(target_os = "linux")]
+pub(crate) use relay::inbox_alive;
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) use relay::{Handoff, LocalInbox, RELAY_MODULE, Target, UpgradeTarget};
 #[cfg(test)]

@@ -716,7 +716,10 @@ pub(super) fn run(
                 if last_route_prune
                     .is_some_and(|at| last_reclaim.duration_since(at) >= Duration::from_secs(1))
                 {
-                    last_route_prune = ctx.connector.prune_upgrade_routes().then_some(last_reclaim);
+                    last_route_prune = ctx
+                        .connector
+                        .prune_upgrade_routes(draining && !awaiting_udp)
+                        .then_some(last_reclaim);
                 }
             }
             // epoll uses whole milliseconds. Round up, retaining the existing 10ms

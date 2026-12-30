@@ -155,7 +155,7 @@ impl Snapshot {
         for c in master
             .children
             .values()
-            .filter(|c| !c.udp_granted.is_empty() && c.accepts_control())
+            .filter(|c| !c.udp_granted.is_empty() && c.accepts_control() && !c.relay_finished())
         {
             let tx = c.upgrade_tx.as_ref().ok_or("missing UDP relay")?;
             for &index in &c.udp_granted {

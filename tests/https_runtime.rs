@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 mod h2_client;
 #[path = "https_runtime/inbound_tls.rs"]
 mod inbound_tls;
+#[path = "common/linux_fds.rs"]
+mod linux_fds;
 #[path = "https_runtime/multiplexed_proxy.rs"]
 mod multiplexed_proxy;
 #[path = "https_runtime/performance.rs"]

@@ -536,6 +536,12 @@ impl Child {
         !self.channel_failed && !self.awaiting_exit
     }
 
+    // A retired worker can outlive its QUIC inbox. Do not turn a pruned
+    // sender into an unobserved route, as used during active restart gaps.
+    fn relay_finished(&self) -> bool {
+        self.quiesced && self.upgrade_tx.is_none()
+    }
+
     fn cancel_timers(&mut self, timers: &TimerService) {
         cancel_timer(timers, &mut self.startup_timer);
         cancel_timer(timers, &mut self.drain_timer);
@@ -1151,6 +1157,7 @@ impl Master {
                 && !c.udp_granted.is_empty()
                 && c.retiring.is_some()
                 && c.accepts_control()
+                && !c.relay_finished()
         }) {
             include(old.info.slot, old.info.generation, &old.bindings);
         }
@@ -2356,6 +2363,9 @@ impl Master {
     fn stop(&mut self, fast: bool) {
         self.cancel_upgrade();
         self.stopping = true;
+        // No more workers or successors can inherit these senders. Readers
+        // forwarding for older binaries already have their own copies.
+        self.upgrade.routes = Default::default();
         self.listeners_dirty = true;
         self.deferred_reload = None;
         for (_, restart) in std::mem::take(&mut self.restarts) {
@@ -2467,6 +2477,14 @@ impl Master {
             if health {
                 self.next_health = Instant::now() + Duration::from_secs(1);
                 self.upgrade.routes.prune();
+                // Quiescence stops new accepts, but only a closed inbox
+                // proves that the worker no longer needs relayed datagrams.
+                #[cfg(target_os = "linux")]
+                for child in self.children.values_mut().filter(|c| c.quiesced) {
+                    child
+                        .upgrade_tx
+                        .take_if(|tx| !crate::net::quic::inbox_alive(tx));
+                }
                 for (name, shard) in self.shared.quarantined() {
                     if self.reported_zones.insert((name.to_owned(), shard)) {
                         self.logger.report(
@@ -2612,22 +2630,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn dummy_worker() {
+        if std::env::var_os("AEG_MAIA_DUMMY_WORKER").is_some() {
+            std::thread::sleep(Duration::from_secs(10));
+        }
+    }
+
     // Every test Child owns an actual unreaped subprocess; no synthetic PID can
     // accidentally signal an unrelated process, even when an assertion fails.
     struct TestProcess(libc::pid_t);
     impl TestProcess {
         fn spawn() -> Self {
-            // The child uses only async-signal-safe syscalls and never unwinds
-            // into the multithreaded Rust test harness or inherited destructors.
-            let pid = unsafe { libc::fork() };
-            assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
-            if pid == 0 {
-                unsafe {
-                    libc::poll(std::ptr::null_mut(), 0, 10_000);
-                    libc::_exit(0);
-                }
-            }
-            Self(pid)
+            // exec closes earlier workers' CLOEXEC channels and locks before
+            // spawn returns. TestProcess or Master owns the waitpid below.
+            let pid = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "process::master::tests::dummy_worker",
+                    "--test-threads=1",
+                ])
+                .env("AEG_MAIA_DUMMY_WORKER", "1")
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+                .id();
+            Self(pid as libc::pid_t)
         }
 
         fn assert_killed(&mut self) {
@@ -2663,9 +2691,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn later_test_child_does_not_keep_an_earlier_channel_open() {
+        if isolated_test("later_test_child_does_not_keep_an_earlier_channel_open") {
+            return;
+        }
+        let mut poller = Poller::new().unwrap();
+        let (first, peer, _first_process) = test_child(0, &poller);
+        let (second, _second_peer, _second_process) = test_child(1, &poller);
+        drop(peer);
+        assert_eq!(poller.wait(1000).unwrap(), [1]);
+        assert!(matches!(
+            first.channel.recv::<Wire>(),
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+        assert_pid_running(second.info.pid);
+    }
+
     fn test_child(slot: usize, poller: &Poller) -> (Child, Channel, TestProcess) {
-        // Fork before opening the endpoints so the dummy process cannot retain
-        // a copy and hide channel EOF from send/receive failure tests.
         let process = TestProcess::spawn();
         let (channel, peer) = Channel::pair().unwrap();
         poller.add(channel.as_raw_fd(), slot as u64 + 1).unwrap();
@@ -2825,23 +2868,24 @@ mod tests {
     }
 
     fn assert_child_running(master: &Master, slot: usize) {
+        assert_pid_running(master.children[&slot].info.pid);
+    }
+
+    fn assert_pid_running(pid: libc::pid_t) {
+        // Leave the PID reserved for TestProcess or Master even on failure.
         let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
         assert_eq!(
             unsafe {
                 libc::waitid(
                     libc::P_PID,
-                    master.children[&slot].info.pid as libc::id_t,
+                    pid as libc::id_t,
                     &mut status,
                     libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
                 )
             },
             0
         );
-        assert_eq!(
-            unsafe { status.si_pid() },
-            0,
-            "stale event killed current worker"
-        );
+        assert_eq!(unsafe { status.si_pid() }, 0, "worker {pid} exited early");
     }
 
     fn wait_child_exit(master: &Master, slot: usize) {
@@ -3786,6 +3830,13 @@ mod tests {
                 );
                 assert!(next.recv::<Wire>().unwrap().is_none());
 
+                // Model a respawn after slot 0's inbox has been pruned.
+                // Slot 1 has yet to quiesce and must still be reachable.
+                let replacement = master.udp_handoff(2, 2, &master.bindings);
+                let previous = &replacement[0].group.as_ref().unwrap().previous;
+                assert_eq!(previous.len(), 1);
+                assert_eq!(previous[0].slot, 1);
+
                 if stop {
                     master.stop(false);
                     master.flush();
@@ -4680,10 +4731,7 @@ mod tests {
             Wire::Activate
         ));
         assert!(!healthy.channel_failed);
-        assert_eq!(
-            unsafe { libc::waitpid(healthy_process.0, std::ptr::null_mut(), libc::WNOHANG) },
-            0
-        );
+        assert_pid_running(healthy_process.0);
         stalled_process.assert_killed();
     }
 

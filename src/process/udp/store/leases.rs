@@ -219,10 +219,10 @@ impl Store {
         attempt: u64,
         demand: &[(usize, usize)],
     ) -> io::Result<Manifest> {
-        let epoch = self.words()[7]
-            .fetch_update(AcqRel, Acquire, |v| (v < FREE - 1).then_some(v + 1))
-            .map_err(|_| invalid("UDP lease epoch exhausted"))?
-            + 1;
+        let epoch =
+            crate::net::udp::fetch_increment_below(&self.words()[7], FREE - 1, AcqRel, Acquire)
+                .ok_or_else(|| invalid("UDP lease epoch exhausted"))?
+                + 1;
         let mut batch = Manifest {
             kind,
             epoch,

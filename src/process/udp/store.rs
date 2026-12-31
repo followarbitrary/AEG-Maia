@@ -253,9 +253,7 @@ impl Store {
             && !matches!(backend.ip(), std::net::IpAddr::V4(ip) if ip.is_broadcast())
     }
     fn issue_id(&self) -> Option<u64> {
-        self.words()[0]
-            .fetch_update(Release, Relaxed, |n| (n < FREE - 1).then(|| n + 1))
-            .ok()
+        crate::net::udp::fetch_increment_below(&self.words()[0], FREE - 1, Release, Relaxed)
             .map(|n| n + 1)
     }
     fn begin_slot(&self, slot: usize, id: u64, now: u64) {

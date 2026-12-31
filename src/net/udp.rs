@@ -7,6 +7,8 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
+#[cfg(any(target_os = "linux", windows, test))]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(any(windows, test))]
 pub(crate) mod forward;
@@ -16,6 +18,24 @@ pub(crate) mod route;
 pub use request::*;
 #[cfg(test)]
 mod tests;
+
+/// Return the previous value without advancing beyond the last usable sequence.
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) fn fetch_increment_below(
+    counter: &AtomicU64,
+    limit: u64,
+    success: Ordering,
+    failure: Ordering,
+) -> Option<u64> {
+    let mut current = counter.load(failure);
+    while current < limit {
+        match counter.compare_exchange_weak(current, current + 1, success, failure) {
+            Ok(previous) => return Some(previous),
+            Err(actual) => current = actual,
+        }
+    }
+    None
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

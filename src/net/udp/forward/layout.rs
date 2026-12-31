@@ -434,9 +434,8 @@ impl Layout {
                 }
             }
         }
-        let receiver = NEXT
-            .fetch_update(SeqCst, SeqCst, |n| n.checked_add(1))
-            .map_err(|_| invalid("UDP attachment counter exhausted"))?;
+        let receiver = crate::net::udp::fetch_increment_below(&NEXT, u64::MAX, SeqCst, SeqCst)
+            .ok_or_else(|| invalid("UDP attachment counter exhausted"))?;
         let mut remote = 0;
         let mut outputs = Vec::with_capacity(self.plan.partitions);
         for q in 0..self.plan.partitions {

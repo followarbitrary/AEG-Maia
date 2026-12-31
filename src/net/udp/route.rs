@@ -239,9 +239,8 @@ impl Router {
             return Err(io::Error::other("UDP deletion by non-owner"));
         }
         let words = self.deletions.words()?;
-        let old = words[0]
-            .fetch_update(SeqCst, SeqCst, |v| v.checked_add(1))
-            .map_err(|_| io::Error::other("UDP deletion counter exhausted"))?;
+        let old = super::fetch_increment_below(&words[0], u64::MAX, SeqCst, SeqCst)
+            .ok_or_else(|| io::Error::other("UDP deletion counter exhausted"))?;
         // Other owners can concurrently delete colliding keys.
         words[1 + bucket].fetch_max(old + 1, SeqCst);
         Ok(())

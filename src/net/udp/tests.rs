@@ -1,4 +1,46 @@
 use super::*;
+
+#[test]
+fn udp_counter_stops_at_the_limit_without_wrapping() {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+    let value = AtomicU64::new(u64::MAX - 1);
+    assert_eq!(
+        fetch_increment_below(&value, u64::MAX, SeqCst, SeqCst),
+        Some(u64::MAX - 1)
+    );
+    assert_eq!(
+        fetch_increment_below(&value, u64::MAX, SeqCst, SeqCst),
+        None
+    );
+    assert_eq!(fetch_increment_below(&value, 8, SeqCst, SeqCst), None);
+    assert_eq!(value.load(SeqCst), u64::MAX);
+}
+
+#[test]
+fn udp_counter_issues_each_slot_once_under_contention() {
+    use std::sync::atomic::{AtomicU64, Ordering::*};
+
+    let value = AtomicU64::new(0);
+    let mut slots = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    std::iter::from_fn(|| fetch_increment_below(&value, 1024, Release, Relaxed))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    slots.sort_unstable();
+    assert!(slots.into_iter().eq(0..1024));
+    assert_eq!(value.load(Acquire), 1024);
+}
+
 #[test]
 fn mapped_listener_aliases_the_ipv4_source_pool() {
     let p = ManagedUdp::default();

@@ -5,11 +5,14 @@ mod acceptor;
 #[path = "master.rs"]
 mod master;
 pub use master::status::{
-    MasterState, ReloadMode, ReloadResult, ReloadStatus, RuntimeStatus, WorkerState, WorkerStatus,
-    status,
+    ManagedUdpStatus, MasterState, ReloadMode, ReloadResult, ReloadStatus, RuntimeStatus, UdpPhase,
+    WorkerState, WorkerStatus, status,
 };
 #[path = "protocol.rs"]
 mod protocol;
+mod udp;
+#[path = "udp_channel.rs"]
+mod udp_channel;
 #[path = "worker.rs"]
 mod worker;
 
@@ -465,6 +468,7 @@ struct Snapshot {
     namespace: String,
     tcp: Vec<ListenerBinding>,
     udp: Vec<ListenerBinding>,
+    managed: Option<(udp::Layout, String)>,
     handoff: Vec<crate::net::quic::Handoff>,
     relay_token: Option<String>,
     routes: Vec<RelayRoute>,
@@ -489,6 +493,8 @@ fn spawn_worker<'a>(
     cpu: Option<usize>,
     tcp: impl Iterator<Item = (&'a ListenerBinding, &'a TcpListener)>,
     udp: impl Iterator<Item = (&'a ListenerBinding, &'a UdpSocket)>,
+    managed: Option<(&udp::Layout, &str)>,
+    managed_sockets: impl Iterator<Item = &'a UdpSocket>,
     handoff: Vec<crate::net::quic::Handoff>,
     live: impl Iterator<Item = PeerInfo>,
     reaped: &BTreeMap<usize, u64>,
@@ -496,6 +502,10 @@ fn spawn_worker<'a>(
 ) -> Result<(i32, Channel, Option<Arc<RelaySender>>)> {
     let (tcp, tcp_sockets): (Vec<_>, Vec<_>) = tcp.map(|(b, s)| (b.clone(), s)).unzip();
     let (udp, udp_sockets): (Vec<_>, Vec<_>) = udp.map(|(b, s)| (b.clone(), s)).unzip();
+    let managed_sockets: Vec<_> = managed_sockets.collect();
+    if managed_sockets.len() != managed.map_or(0, |(layout, _)| layout.sockets.len()) {
+        return Err("managed UDP bootstrap plan does not match the socket count".into());
+    }
     let mut pinned = BTreeMap::new();
     let mut routes = Vec::new();
     let mut local_inboxes = BTreeMap::new();
@@ -533,6 +543,7 @@ fn spawn_worker<'a>(
         namespace: namespace.0.clone(),
         tcp,
         udp,
+        managed: managed.map(|(layout, token)| (layout.clone(), token.to_owned())),
         handoff,
         relay_token,
         routes,
@@ -544,7 +555,9 @@ fn spawn_worker<'a>(
             .map(|file| LogFile::snapshot(&file))
             .collect::<io::Result<_>>()?,
     })?;
-    if snapshot.len() > MAX_FRAME_SIZE || (tcp_sockets.len() + udp_sockets.len()) > 4096 {
+    if snapshot.len() > MAX_FRAME_SIZE
+        || tcp_sockets.len() + udp_sockets.len() + managed_sockets.len() > 4096
+    {
         return Err("Windows worker bootstrap exceeds snapshot or listener limit".into());
     }
     let token = format!("{}-{incarnation}", Namespace::new()?.0);
@@ -562,7 +575,7 @@ fn spawn_worker<'a>(
         for socket in tcp_sockets {
             startup.push_back(duplicate(socket, pid)?);
         }
-        for socket in udp_sockets {
+        for socket in udp_sockets.into_iter().chain(managed_sockets) {
             startup.push_back(duplicate(socket, pid)?);
         }
         Ok(startup)
@@ -626,8 +639,16 @@ fn bootstrap_worker(channel: &Channel, pid: u32, registry: Registry) -> Result<i
     use crate::net::quic::{LocalInbox, UpgradeTarget};
     let deadline = Instant::now() + Duration::from_secs(30);
     let snapshot: Snapshot = serde_json::from_slice(&channel.initial(deadline)?)?;
-    if snapshot.tcp.len() + snapshot.udp.len() > 4096
+    let managed_count = snapshot
+        .managed
+        .as_ref()
+        .map_or(0, |(layout, _)| layout.sockets.len());
+    if snapshot.tcp.len() + snapshot.udp.len() + managed_count > 4096
         || snapshot.udp.len() != snapshot.handoff.len()
+        || snapshot
+            .handoff
+            .iter()
+            .any(|plan| !plan.quic && (!plan.shared.is_empty() || !plan.previous.is_empty()))
         || snapshot.udp.is_empty() != snapshot.relay_token.is_none()
     {
         return Err("invalid worker listener count".into());
@@ -660,6 +681,7 @@ fn bootstrap_worker(channel: &Channel, pid: u32, registry: Registry) -> Result<i
         let plan = listeners
             .handoff
             .get_mut(route.listener)
+            .filter(|plan| plan.quic)
             .ok_or("invalid QUIC relay listener")?;
         let tx = RelaySender::import(&mut senders, pid, route.handle)?;
         plan.external.push(UpgradeTarget {
@@ -685,10 +707,53 @@ fn bootstrap_worker(channel: &Channel, pid: u32, registry: Registry) -> Result<i
         }
         listeners.udp.push((binding, socket));
     }
+    if let Some((layout, token)) = snapshot.managed {
+        if layout.reader >= layout.workers || layout.bank > 1 {
+            return Err("invalid managed UDP worker layout".into());
+        }
+        let registry = Channel::connect(&token, pid)?;
+        let mut sockets = Vec::with_capacity(layout.sockets.len());
+        for (binding, queue) in &layout.sockets {
+            let socket = UdpSocket::from(import(&channel.initial(deadline)?)?);
+            if *queue != 0 || socket.local_addr()? != binding.address {
+                return Err("managed UDP listener identity mismatch".into());
+            }
+            sockets.push(socket);
+        }
+        listeners.managed = Some(udp::Start {
+            channel: udp_channel::UdpChannel::new(registry, pid),
+            layout,
+            sockets,
+        });
+    }
     let protocol::Wire::Init(init) = protocol::Wire::decode(&channel.initial(deadline)?)? else {
         return Err("expected initial binary configuration snapshot".into());
     };
     let (variables, tls) = registry.validate_with_contexts(&init.config)?;
+    // Every reader must receive the complete set of managed listeners, even
+    // when it owns no logical partition. Reject a missing channel too.
+    let expected = registry
+        .udp_receive_plan(&init.config)?
+        .into_iter()
+        .filter_map(|(binding, plan)| {
+            matches!(
+                plan,
+                crate::module::UdpReceivePlan::Plain(crate::module::UdpPolicy::Managed(_))
+            )
+            .then_some((binding, 0))
+        })
+        .collect::<Vec<_>>();
+    match &listeners.managed {
+        None if expected.is_empty() => {}
+        Some(start)
+            if !expected.is_empty()
+                && start.layout.workers == init.config.process.workers
+                && start.layout.sockets == expected => {}
+        _ => {
+            return Err("managed UDP layout differs from the validated generation".into());
+        }
+    }
+    drop(expected);
     if tls.certificate_digest() != snapshot.tls_certificates {
         return Err(
             "worker TLS certificates or trust roots differ from the validated generation".into(),

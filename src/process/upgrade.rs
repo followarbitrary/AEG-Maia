@@ -421,6 +421,11 @@ impl Source {
         timeout_ms: u64,
         signals: &Signals,
     ) -> Result<Inherited> {
+        if !bindings.supports_udp_upgrade() {
+            return Err(
+                "binary upgrade does not support managed or grouped plain UDP listeners".into(),
+            );
+        }
         let mut expected: BTreeMap<_, _> = bindings
             .tcp
             .iter()
@@ -798,6 +803,17 @@ impl Master {
             let _ = channel.send(&Frame::Busy, None);
             return;
         }
+        if !self.bindings.supports_udp_upgrade()
+            || self
+                .children
+                .values()
+                .any(|child| !child.bindings.supports_udp_upgrade())
+        {
+            // A draining or cancelled generation may still own references.
+            // Never snapshot or revoke UDP ownership in this case.
+            let _ = channel.send(&Frame::UdpUnsupported, None);
+            return;
+        }
         self.settle_log_deadline();
         let snapshot = self
             .logs
@@ -981,7 +997,7 @@ mod tests {
     fn binary_upgrade_requires_complete_ordered_distinct_udp_queues() {
         let _mask = crate::process::SignalMask::save().unwrap();
         let signals = Signals::new().unwrap();
-        let sockets = crate::net::bind_quic_group("127.0.0.1:0".parse().unwrap(), 2).unwrap();
+        let sockets = crate::net::bind_udp_group("127.0.0.1:0".parse().unwrap(), 2).unwrap();
         let address = sockets[0].local_addr().unwrap();
         let assignment = |queue| UdpAssignment {
             binding: ListenerBinding {

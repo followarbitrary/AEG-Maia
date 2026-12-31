@@ -1,5 +1,5 @@
-//! Local supervision primitives. One message pipe per child, kept distinct
-//! from its peer mailbox. All handles here are non-inheritable.
+//! Local supervision primitives. Control and UDP registry pipes are separate
+//! from each other and from peer mailboxes. Handles here are non-inheritable.
 pub(crate) mod relay;
 use crate::ipc::{MAX_FRAME_SIZE, Packet};
 use std::{
@@ -298,6 +298,24 @@ impl Channel {
         Ok(true)
     }
 
+    /// Called once on a fresh secondary pipe, before any socket duplication.
+    /// The listener has no Child of its own. The client already verified the
+    /// server in connect(), but must also check the supplied duplication PID.
+    pub(crate) fn verify_registry_peer(&self, expected_pid: u32) -> io::Result<bool> {
+        if !self.verified.get() {
+            return self.verify_client(expected_pid);
+        }
+        let mut pid = 0;
+        // SAFETY: the connected client owns the pipe and pid is writable.
+        if unsafe { GetNamedPipeServerProcessId(self.pipe.as_raw_handle(), &mut pid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if pid != expected_pid {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(true)
+    }
+
     fn client_pid(&self) -> io::Result<Option<u32>> {
         let mut pid = 0;
         // SAFETY: PIPE_NOWAIT prevents a stalled child from blocking the master.
@@ -377,6 +395,11 @@ impl Channel {
     pub(crate) fn send_control(&self, frame: &crate::ipc::EncodedControl) -> io::Result<()> {
         self.flush_bootstrap()?;
         self.write(frame.bytes())
+    }
+
+    pub(crate) fn send_registry(&self, frame: &[u8]) -> io::Result<()> {
+        self.flush_bootstrap()?;
+        self.write(frame)
     }
 
     fn flush_bootstrap(&self) -> io::Result<()> {

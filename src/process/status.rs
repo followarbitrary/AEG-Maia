@@ -20,6 +20,8 @@ use std::{
 // Each compact JSON worker record fits in 240 bytes even at maximum widths.
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(target_os = "linux")]
+pub(super) const WAKE: u64 = u64::MAX - 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -90,6 +92,8 @@ pub enum ReloadMode {
 #[serde(rename_all = "snake_case")]
 pub enum ReloadResult {
     Success,
+    /// Committed with an incomplete UDP roster. Recovery needs a new reload.
+    Degraded,
     Skipped,
     Rejected,
     RolledBack,
@@ -108,6 +112,100 @@ pub struct ReloadStatus {
     pub reason: Option<String>,
 }
 
+/// Supervisor progress for opt-in managed UDP listeners only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UdpPhase {
+    Preparing,
+    Pausing,
+    Freezing,
+    /// All previous owners are frozen. Waiting for the candidate to seal.
+    Sealing,
+    Restoring,
+    /// A separate stop command is waiting for release proof or OS exit.
+    Isolating,
+    /// Rollback sent, awaiting the old readers' acknowledgements.
+    Resuming,
+    /// Only a subset of the new generation has acknowledged service.
+    PartialServing,
+    /// Every reader is parked, with registered sockets retained.
+    Unavailable,
+    Detaching,
+    Serving,
+    Stopping,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ManagedUdpStatus {
+    /// Attempt corresponding to the following monotonic timestamps. Zero
+    /// timestamps indicate an absent or incomplete event. These record
+    /// supervisor observations, not the instant a packet crossed the NIC.
+    #[serde(default)]
+    pub timing_generation: u64,
+    /// Before preparing the candidate's first worker.
+    #[serde(default)]
+    pub generation_start_us: u64,
+    /// Last candidate attached after fork (Windows: process creation).
+    #[serde(default)]
+    pub fork_done_us: u64,
+    /// Start of the old-reader pause barrier.
+    #[serde(default)]
+    pub pause_us: u64,
+    /// Ownership committed to the candidate.
+    #[serde(default)]
+    pub commit_us: u64,
+    /// First acknowledged read loop in this generation.
+    #[serde(default)]
+    pub first_read_us: u64,
+    /// All readers acknowledged their first service sweep.
+    #[serde(default)]
+    pub covered_us: u64,
+    /// Most recently observed exit of an older worker after commit.
+    #[serde(default)]
+    pub retired_us: u64,
+    pub phase: UdpPhase,
+    /// Retained upstream sockets, excluding unacknowledged local creations.
+    pub registered_sessions: usize,
+    /// Released slots waiting on outstanding cross-process references.
+    pub pending_releases: usize,
+    /// Worker roles with an acknowledged first service pass.
+    #[serde(default)]
+    pub serving_readers: usize,
+    /// Confirmed UDP detachments and exits without a scheduled replacement.
+    #[serde(default)]
+    pub parked_readers: usize,
+    /// Successful same-PID UDP reinstallations during this master lifetime.
+    #[serde(default)]
+    pub reinstalled_readers: u64,
+    /// Original idle deadlines reached without a replacement reader.
+    #[serde(default)]
+    pub expired_parked_sessions: u64,
+    /// Logical partitions across all managed listeners.
+    #[serde(default)]
+    pub expected_partitions: usize,
+    /// Exact partition assignments acknowledged after the initial scan.
+    #[serde(default)]
+    pub serving_partitions: usize,
+    /// Observed refusals and drops, excluding unobservable network loss.
+    #[serde(default)]
+    pub detected_losses: u64,
+    /// Handoffs blocked by a change in the cumulative loss tally.
+    #[serde(default)]
+    pub loss_rollbacks: u64,
+    /// Additional credential imports discarded for already registered ids.
+    #[serde(default)]
+    pub duplicate_registrations: u64,
+    /// Slow stop proofs. A timeout does not grant permission to reassign.
+    #[serde(default)]
+    pub stop_timeouts: u64,
+    /// Completed replacements of a failed registry stream within one access.
+    #[serde(default)]
+    pub registry_reconnects: u64,
+    /// Independent single-partition reinstalls acknowledged by their owner.
+    #[serde(default)]
+    pub partition_repairs: u64,
+}
+
 /// One consistent view of the master identified by the PID file.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RuntimeStatus {
@@ -122,6 +220,8 @@ pub struct RuntimeStatus {
     /// Also set while waiting for space to start a deferred generation.
     pub reload_in_progress: Option<ReloadMode>,
     pub last_reload: Option<ReloadStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_udp: Option<ManagedUdpStatus>,
 }
 
 /// Query a running master without loading its configuration or signalling it.
@@ -151,9 +251,15 @@ pub(super) struct Service {
 }
 
 impl Service {
-    pub(super) fn bind(pid: &PidFile) -> Result<Self> {
+    pub(super) fn bind(
+        pid: &PidFile,
+        #[cfg(target_os = "linux")] poller: &crate::platform::Poller,
+    ) -> Result<Self> {
+        let endpoint = transport::Endpoint::bind(pid)?;
+        #[cfg(target_os = "linux")]
+        endpoint.watch(poller)?;
         Ok(Self {
-            endpoint: transport::Endpoint::bind(pid)?,
+            endpoint,
             current: None,
             last: None,
         })
@@ -235,10 +341,13 @@ impl Master {
                 workers: self
                     .children
                     .values()
-                    .map(|c| WorkerStatus::new(c, self.active))
+                    .map(|c| {
+                        WorkerStatus::new(c, self.active.filter(|_| self.broker.live(c.info.slot)))
+                    })
                     .collect(),
                 reload_in_progress: self.status.current,
                 last_reload: self.status.last.clone(),
+                managed_udp: self.broker.status(self.pending.is_some(), self.stopping),
             };
             serde_json::to_vec(&snapshot).expect("status has only JSON-compatible fields")
         });

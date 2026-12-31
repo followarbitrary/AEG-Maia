@@ -16,11 +16,10 @@
 //! limits after network_event_batch in Init and UdpGrant (13) for partial
 //! receive grants. It retains the v4 region_bytes
 //! field after shared_bytes and the v3 timer backend byte before modules.
-//! Only kind 14 takes an FD. All other kinds require zero FDs, including
+//! Kinds 14 and (on Linux) 19 and 21 take one FD. All other kinds require zero FDs, including
 //! metadata-only AddPeer. Earlier versions are rejected. Header size and other
 //! payload layouts are unchanged.
-//! Message kinds 1..=16 follow `ControlMessage`
-//! declaration order. Payloads use fixed-width scalar fields, u32 byte/collection
+//! Kinds 20 and 21 negotiate a replacement registry channel and watermark. Payloads use fixed-width scalar fields, u32 byte/collection
 //! lengths and recursively tagged TOML values. Strings
 //! are UTF-8. Paths additionally support native Unix bytes and Windows UTF-16LE,
 //! with explicit tags: foreign native encodings are rejected, never guessed/lossy.
@@ -120,6 +119,32 @@ pub enum ControlMessage {
         index: usize,
         success: bool,
     },
+    /// Revoke just the managed UDP runtime for this worker incarnation.
+    StopManagedUdp(u64),
+    /// Report a broken custody stream through the independent control pipe.
+    RegistryLost {
+        access: u64,
+        epoch: u64,
+    },
+    /// The master's terminal prefix on the fenced stream. New credentials
+    /// can be issued only for the unconfirmed suffix.
+    RegistryResume {
+        access: u64,
+        epoch: u64,
+        through: u64,
+        pid: u32,
+        token: String,
+    },
+    /// Final proof, sent over the independent control channel after drop.
+    ManagedUdpStopped(u64),
+    /// Fresh, instance-specific custody transport. Linux uses SCM_RIGHTS,
+    /// Windows authenticates the named pipe against the master PID.
+    RestoreManagedUdp {
+        previous: u64,
+        access: u64,
+        pid: u32,
+        token: String,
+    },
 }
 
 /// Parsed wire header, not a native-memory or ABI representation.
@@ -140,8 +165,9 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 fn expected_descriptors(kind: u16) -> io::Result<u16> {
     match kind {
-        1..=13 | 15 | 16 => Ok(0),
+        1..=13 | 15..=18 | 20 => Ok(0),
         14 => Ok(1),
+        19 | 21 => Ok(u16::from(cfg!(target_os = "linux"))),
         _ => Err(invalid("unknown control message kind")),
     }
 }
@@ -245,7 +271,14 @@ impl EncodedControl {
 
 impl Packet for ControlMessage {
     fn descriptor_count(&self) -> usize {
-        usize::from(matches!(self, Self::ReopenLog(_)))
+        usize::from(
+            matches!(self, Self::ReopenLog(_))
+                || cfg!(target_os = "linux")
+                    && matches!(
+                        self,
+                        Self::RestoreManagedUdp { .. } | Self::RegistryResume { .. }
+                    ),
+        )
     }
 
     fn encode(&self) -> io::Result<Vec<u8>> {
@@ -317,6 +350,45 @@ impl Packet for ControlMessage {
                 w.usize(*index)?;
                 w.u8(u8::from(*success))?;
                 16
+            }
+            Self::RegistryLost { access, epoch } => {
+                w.u64(*access)?;
+                w.u64(*epoch)?;
+                20
+            }
+            Self::RegistryResume {
+                access,
+                epoch,
+                through,
+                pid,
+                token,
+            } => {
+                w.u64(*access)?;
+                w.u64(*epoch)?;
+                w.u64(*through)?;
+                w.u32(*pid)?;
+                w.string(token)?;
+                21
+            }
+            Self::StopManagedUdp(incarnation) => {
+                w.u64(*incarnation)?;
+                17
+            }
+            Self::ManagedUdpStopped(incarnation) => {
+                w.u64(*incarnation)?;
+                18
+            }
+            Self::RestoreManagedUdp {
+                previous,
+                access,
+                pid,
+                token,
+            } => {
+                w.u64(*previous)?;
+                w.u64(*access)?;
+                w.u32(*pid)?;
+                w.string(token)?;
+                19
             }
         };
         w.finish(kind)
@@ -397,6 +469,25 @@ impl Packet for ControlMessage {
             16 => Self::LogReopened {
                 index: r.usize()?,
                 success: r.present()?,
+            },
+            20 => Self::RegistryLost {
+                access: r.u64()?,
+                epoch: r.u64()?,
+            },
+            21 => Self::RegistryResume {
+                access: r.u64()?,
+                epoch: r.u64()?,
+                through: r.u64()?,
+                pid: r.u32()?,
+                token: r.string()?,
+            },
+            17 => Self::StopManagedUdp(r.u64()?),
+            18 => Self::ManagedUdpStopped(r.u64()?),
+            19 => Self::RestoreManagedUdp {
+                previous: r.u64()?,
+                access: r.u64()?,
+                pid: r.u32()?,
+                token: r.string()?,
             },
             _ => return Err(invalid("unknown control message kind")),
         };
@@ -1133,6 +1224,43 @@ mod tests {
             let header = FrameHeader::decode(&bytes[..HEADER_SIZE]).unwrap();
             assert_eq!(usize::from(header.kind), index + 1);
             assert_eq!(header.fd_count, 0);
+        }
+        let restore = ControlMessage::RestoreManagedUdp {
+            previous: 3,
+            access: 101,
+            pid: 358,
+            token: "new".into(),
+        };
+        assert_eq!(
+            roundtrip(&restore).descriptor_count(),
+            usize::from(cfg!(target_os = "linux"))
+        );
+        let resume = ControlMessage::RegistryResume {
+            access: 1,
+            epoch: 2,
+            through: 3,
+            pid: 4,
+            token: "resume".into(),
+        };
+        assert_eq!(
+            roundtrip(&resume).descriptor_count(),
+            usize::from(cfg!(target_os = "linux"))
+        );
+        for (kind, message) in [
+            (
+                20,
+                ControlMessage::RegistryLost {
+                    access: 1,
+                    epoch: 2,
+                },
+            ),
+            (17, ControlMessage::StopManagedUdp(53)),
+            (18, ControlMessage::ManagedUdpStopped(53)),
+        ] {
+            roundtrip(&message);
+            let bytes = message.encode().unwrap();
+            let header = FrameHeader::decode(&bytes[..HEADER_SIZE]).unwrap();
+            assert_eq!((header.kind, header.fd_count), (kind, 0));
         }
     }
 

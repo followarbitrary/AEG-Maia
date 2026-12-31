@@ -15,7 +15,7 @@ use crate::{
     ipc::EncodedControl,
     logging::{Level, Logger, LoggingModule},
     memory::SharedMemory,
-    module::{PeerInfo, QuicReceiveQueues, Registry},
+    module::{PeerInfo, QuicReceiveQueues, Registry, UdpPolicy, UdpReceivePlan},
     net::{ListenerBinding, tls::TlsContextManager},
     timer::{DispatchBudget, TimerId, TimerService},
 };
@@ -240,7 +240,15 @@ struct Bindings {
     cpus: BTreeMap<usize, usize>,
     tls: GenerationTls,
     tcp: Vec<ListenerBinding>,
+    // The legacy grant and relay protocols index only this vector.
     udp: BTreeMap<usize, Vec<UdpAssignment>>,
+    #[cfg(target_os = "linux")]
+    managed_cpus: usize,
+    managed_udp: BTreeMap<usize, Vec<UdpAssignment>>,
+    managed: BTreeMap<SocketAddr, crate::net::udp::ManagedUdp>,
+    slots: Vec<usize>,
+    // Includes an explicit one-queue group and the shared Windows mode.
+    plain_groups: BTreeSet<SocketAddr>,
     udp_queues: BTreeMap<SocketAddr, usize>,
     // Anonymous and private to this generation. Each worker counts its
     // undrained multi-queue QUIC endpoints in one dense slot.
@@ -258,7 +266,7 @@ fn descriptor_usage() -> std::io::Result<(usize, libc::rlim_t)> {
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok((std::fs::read_dir("/proc/self/fd")?.count(), limit.rlim_cur))
+    Ok((super::policy::descriptor_budget_used()?, limit.rlim_cur))
 }
 
 /// Reserve only for a single QUIC address. Each extra socket costs both
@@ -337,6 +345,73 @@ fn budget_quic_queues(
 }
 
 impl Bindings {
+    fn managed_layout(&self, slot: usize, bank: usize) -> Option<super::udp::Layout> {
+        // Workers without a physical queue still join the generation barrier.
+        if self.managed.is_empty() {
+            return None;
+        }
+        Some(super::udp::Layout {
+            reader: self
+                .slots
+                .iter()
+                .position(|&s| s == slot)
+                .expect("planned worker slot"),
+            workers: self.slots.len(),
+            bank,
+            sockets: self
+                .managed_udp
+                .get(&slot)
+                .into_iter()
+                .flatten()
+                .map(|a| (a.binding.clone(), a.queue))
+                .collect(),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn udp_count(&self, slot: usize) -> usize {
+        self.udp.get(&slot).map_or(0, Vec::len) + self.managed_udp.get(&slot).map_or(0, Vec::len)
+    }
+
+    fn supports_udp_upgrade(&self) -> bool {
+        self.managed.is_empty() && self.plain_groups.is_empty()
+    }
+
+    fn check_managed_reload(&self, next: &Self) -> Result<()> {
+        if self.managed.len() != next.managed.len() {
+            return Err("changing managed UDP listeners requires a master restart".into());
+        }
+        for (&address, current) in &self.managed {
+            if !next
+                .managed
+                .get(&address)
+                .is_some_and(|new| current.compatible(new))
+            {
+                return Err(format!(
+                    "changing managed UDP listener {address} or its layout requires a master restart"
+                ).into());
+            }
+        }
+        // Every managed address has queue zero on the first generation-local
+        // worker, on both platforms. Compare by address, not declaration order.
+        let identities = |plan: &Self| {
+            plan.slots
+                .first()
+                .and_then(|slot| plan.managed_udp.get(slot))
+                .into_iter()
+                .flatten()
+                .filter(|a| a.queue == 0)
+                .map(|a| (a.binding.address, a.binding.clone()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        if identities(self) != identities(next) {
+            return Err(
+                "changing a managed UDP listener name or module requires a master restart".into(),
+            );
+        }
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     fn activity_slot(&self, slot: usize) -> Option<(Arc<SharedMemory>, usize)> {
         let activity = self.udp_activity.as_ref()?;
@@ -356,23 +431,75 @@ impl Bindings {
         existing: impl Fn(SocketAddr) -> Option<usize>,
     ) -> Result<Self> {
         let mut udp = BTreeMap::<usize, Vec<UdpAssignment>>::new();
+        let mut managed_udp = BTreeMap::<usize, Vec<UdpAssignment>>::new();
+        let mut managed = BTreeMap::new();
+        let mut plain_groups = BTreeSet::new();
         let mut udp_queues = BTreeMap::new();
         let tcp = registry.listener_plan(config)?;
         let listeners = registry.udp_receive_plan(config)?;
         #[cfg(target_os = "linux")]
         let single_quic = listeners
             .iter()
-            .filter(|(_, policy)| policy.is_some())
+            .filter(|(_, policy)| matches!(policy, UdpReceivePlan::Quic(_)))
             .count()
             == 1;
         #[cfg(target_os = "linux")]
-        let other_listeners = listeners.len().saturating_sub(1);
+        let other_listeners = listeners
+            .iter()
+            .map(|(_, plan)| match plan {
+                UdpReceivePlan::Quic(_) => 0,
+                UdpReceivePlan::Plain(UdpPolicy::PlainGroup(count)) => *count,
+                UdpReceivePlan::Plain(UdpPolicy::Managed(options)) => options.receive_queues(),
+                UdpReceivePlan::Plain(_) => 1,
+            })
+            .sum();
         for (index, (binding, policy)) in listeners.into_iter().enumerate() {
-            let quic = policy.is_some();
             // Never add or remove a group member on reload. Even an uncommitted
             // candidate would immediately divert packets from the active readers.
-            let queues = match (existing(binding.address), policy) {
-                (Some(bound), Some(QuicReceiveQueues::AtLeast(minimum))) if minimum > bound => {
+            let bound = existing(binding.address);
+            let policy = match policy {
+                UdpReceivePlan::Quic(policy) => policy,
+                UdpReceivePlan::Plain(plain) => {
+                    let (assignments, queues, readers, base) = match plain {
+                        UdpPolicy::PlainSingle => (&mut udp, 1, 1, index),
+                        UdpPolicy::PlainGroup(count) => {
+                            plain_groups.insert(binding.address);
+                            (&mut udp, count, count, 0)
+                        }
+                        UdpPolicy::SharedConcurrent => {
+                            plain_groups.insert(binding.address);
+                            (&mut udp, 1, slots.len(), 0)
+                        }
+                        UdpPolicy::Managed(options) => {
+                            let count = options.receive_queues();
+                            let readers = if cfg!(windows) { slots.len() } else { count };
+                            managed.insert(binding.address, options);
+                            (&mut managed_udp, count, readers, 0)
+                        }
+                    };
+                    if bound.is_some_and(|width| width != queues) {
+                        return Err(format!(
+                            "changing the UDP queue count at {} requires a master restart",
+                            binding.address
+                        )
+                        .into());
+                    }
+                    udp_queues.insert(binding.address, queues);
+                    for i in 0..readers {
+                        assignments
+                            .entry(slots[(base + i) % slots.len()])
+                            .or_default()
+                            .push(UdpAssignment {
+                                binding: binding.clone(),
+                                queue: i % queues,
+                                quic: false,
+                            });
+                    }
+                    continue;
+                }
+            };
+            let queues = match (bound, policy) {
+                (Some(bound), QuicReceiveQueues::AtLeast(minimum)) if minimum > bound => {
                     return Err(format!(
                         "UDP {} has {bound} QUIC receive queues; increasing to {minimum} requires a master restart",
                         binding.address,
@@ -380,31 +507,15 @@ impl Bindings {
                 }
                 (Some(bound), _) => bound,
                 #[cfg(target_os = "linux")]
-                (None, Some(QuicReceiveQueues::AtLeast(minimum))) => slots.len().max(minimum),
+                (None, QuicReceiveQueues::AtLeast(minimum)) => slots.len().max(minimum),
                 #[cfg(target_os = "linux")]
-                (None, Some(QuicReceiveQueues::Auto)) if single_quic => {
+                (None, QuicReceiveQueues::Auto) if single_quic => {
                     automatic_quic_queues(config, slots.len(), tcp.len(), other_listeners)
                 }
-                (None, Some(_)) if cfg!(target_os = "linux") => slots.len(),
+                (None, _) if cfg!(target_os = "linux") => slots.len(),
                 _ => 1,
             };
             udp_queues.insert(binding.address, queues);
-            if !quic {
-                if queues > 1 {
-                    return Err(format!(
-                        "UDP {} has multiple QUIC queues; switching to plain UDP requires a restart",
-                        binding.address,
-                    ).into());
-                }
-                udp.entry(slots[index % slots.len()])
-                    .or_default()
-                    .push(UdpAssignment {
-                        binding,
-                        queue: 0,
-                        quic,
-                    });
-                continue;
-            }
             // Shrink: a worker can drive multiple queues. Growth beyond the
             // original group (or Winsock): multiple readers share a queue,
             // using the authenticated peer channel for off-worker packets.
@@ -414,17 +525,28 @@ impl Bindings {
                     .push(UdpAssignment {
                         binding: binding.clone(),
                         queue: i % queues,
-                        quic,
+                        quic: true,
                     });
             }
         }
         // A single grant/release must be encodable before any worker starts.
         // In particular a shrink can place many old queues on one new worker.
-        for (slot, assigned) in &udp {
-            if assigned.len() > crate::ipc::MAX_COLLECTION_ITEMS {
+        for slot in slots {
+            let count =
+                udp.get(slot).map_or(0, Vec::len) + managed_udp.get(slot).map_or(0, Vec::len);
+            if count == 0 && managed.is_empty() {
+                continue;
+            }
+            if count > crate::ipc::MAX_COLLECTION_ITEMS {
                 return Err(format!(
-                    "worker slot {slot}: too many UDP queues for handoff ({})",
-                    assigned.len()
+                    "worker slot {slot}: too many UDP queues for handoff ({count})"
+                )
+                .into());
+            }
+            #[cfg(windows)]
+            if tcp.len() + count > crate::ipc::MAX_COLLECTION_ITEMS {
+                return Err(format!(
+                    "worker slot {slot}: too many listeners for Windows bootstrap"
                 )
                 .into());
             }
@@ -432,7 +554,19 @@ impl Bindings {
             // group can be wider, especially after shrinking the worker set.
             // Reject this before TerminateOldest can disturb any generation.
             if let Some(limit) = config.process.worker_limits.nofile {
-                let needed = tcp.len() + assigned.len() + 4;
+                // A single hot partition may hold the entire listener quota.
+                let sessions = managed_udp
+                    .get(slot)
+                    .into_iter()
+                    .flatten()
+                    .map(|a| a.binding.address)
+                    .collect::<BTreeSet<_>>()
+                    .iter()
+                    .fold(0usize, |sum, addr| {
+                        sum.saturating_add(managed[addr].max_sessions + 1)
+                    });
+                let needed = (tcp.len() + count + 4 + usize::from(!managed.is_empty()))
+                    .saturating_add(sessions);
                 if limit < needed as u64 {
                     return Err(format!(
                         "worker slot {slot}: process.worker_limits.nofile needs at least {needed} for assigned listeners, got {limit}"
@@ -441,7 +575,11 @@ impl Bindings {
             }
         }
         #[cfg(target_os = "linux")]
-        let udp_activity = if udp_queues.values().any(|&queues| queues > 1) {
+        let udp_activity = if udp
+            .values()
+            .flatten()
+            .any(|b| b.quic && udp_queues[&b.binding.address] > 1)
+        {
             // minimum_bytes includes slot zero. This mapping needs neither
             // application regions nor changes to the upgrade protocol.
             let bytes = SharedMemory::minimum_bytes(&[])? + (udp.len() - 1) * size_of::<u64>();
@@ -464,6 +602,18 @@ impl Bindings {
                 .collect(),
             tcp,
             udp,
+            #[cfg(target_os = "linux")]
+            managed_cpus: if managed.is_empty() {
+                0
+            } else {
+                std::thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(usize::MAX)
+            },
+            managed_udp,
+            managed,
+            slots: slots.to_vec(),
+            plain_groups,
             udp_queues,
             #[cfg(target_os = "linux")]
             udp_activity,
@@ -675,6 +825,39 @@ struct Restart {
     config: Arc<Config>,
     bindings: Arc<Bindings>,
 }
+
+// A frozen cohort can be CPU-bound inside close(epfd) even after its
+// successor covers every queue. Pace only large, oversubscribed handoffs.
+// Never delay a mixed listener, a short drain or a small replacement.
+#[cfg(target_os = "linux")]
+fn spread_udp_quit(sessions: usize, old: usize, new: usize, cpus: usize, drain_ms: u64) -> bool {
+    old > 1 && sessions / old >= 4096 && old + new > cpus && (drain_ms == 0 || drain_ms >= 500)
+}
+
+struct UdpQuit {
+    generation: u64,
+    // Before the first Quit, wait for coverage. After it, only wait for
+    // the last selected worker. Never extend the absolute budget.
+    next: Instant,
+    finish: Instant,
+    last: Option<usize>,
+}
+
+impl UdpQuit {
+    fn new(generation: u64, now: Instant, spread: bool) -> Self {
+        Self {
+            generation,
+            next: now + Duration::from_millis(10),
+            finish: if spread {
+                now + Duration::from_millis(48)
+            } else {
+                now
+            },
+            last: None,
+        }
+    }
+}
+
 struct Master {
     logs: logs::Management,
     peer_namespace: PeerNamespace,
@@ -696,6 +879,7 @@ struct Master {
     reported_zones: std::collections::BTreeSet<(String, usize)>,
     listeners: BTreeMap<SocketAddr, TcpListener>,
     udp_listeners: UdpGroups,
+    broker: super::udp::Broker,
     // Only transitions that remove a plan or release an owner need a sweep.
     listeners_dirty: bool,
     // Re-evaluate address conflicts once per batch of ownership changes.
@@ -714,6 +898,7 @@ struct Master {
     stopping: bool,
     ever_active: bool,
     deferred_reload: Option<Candidate>,
+    deferred_udp_quit: Option<UdpQuit>,
     timers: TimerService,
     supervisor_inbox: SupervisorInbox,
     // Drop last unless ownership has passed to an activated successor.
@@ -734,6 +919,18 @@ pub(super) fn run(path: &Path, registry: Registry, upgrade_from: Option<&Path>) 
     let loaded = Config::load_with_sources(&path, &mut sources)?;
     let fingerprint = loaded.fingerprint;
     let (config, variables, tls) = crate::validate_loaded(loaded, &registry, &mut sources)?;
+    if upgrade_from.is_some()
+        && registry
+            .udp_receive_plan(&config)?
+            .iter()
+            .any(|(_, plan)| !plan.supports_upgrade())
+    {
+        // Reject before contacting the predecessor. The v1 listener exchange
+        // cannot convey queue purpose, managed sessions or source leases.
+        return Err(
+            "binary upgrade does not support managed or grouped plain UDP listeners".into(),
+        );
+    }
     let config = Arc::new(config);
     // Block control signals before the PID/lock becomes externally visible,
     // including slow log preparation. Restore the caller's mask only after the
@@ -765,7 +962,11 @@ pub(super) fn run(path: &Path, registry: Registry, upgrade_from: Option<&Path>) 
     } else {
         logs::Management::default()
     };
-    let status = status::Service::bind(&pid_file)?;
+    let status = status::Service::bind(
+        &pid_file,
+        #[cfg(target_os = "linux")]
+        &poller,
+    )?;
     let upgrade = upgrade::Endpoint::prepare(&poller, &pid_file, upgrade_from)?;
     let (bytes, regions) = crate::shared_layout(&config, &registry)?;
     let peer_namespace = PeerNamespace::new()?;
@@ -797,6 +998,7 @@ pub(super) fn run(path: &Path, registry: Registry, upgrade_from: Option<&Path>) 
         reported_zones: Default::default(),
         listeners: BTreeMap::new(),
         udp_listeners: BTreeMap::new(),
+        broker: Default::default(),
         listeners_dirty: false,
         udp_changed: false,
         bindings: Arc::default(),
@@ -812,6 +1014,7 @@ pub(super) fn run(path: &Path, registry: Registry, upgrade_from: Option<&Path>) 
         stopping: false,
         ever_active: false,
         deferred_reload: None,
+        deferred_udp_quit: None,
         // Construct before the initial fork, with no dispatch/callback/lock
         // active at fork. A child never drives this inherited supervisor queue;
         // worker::run creates its own independent business timer service.
@@ -858,6 +1061,30 @@ impl Master {
         let bindings = Bindings::plan(&self.registry, config, &slots, |addr| {
             self.udp_listeners.get(&addr).map(Vec::len)
         })?;
+        if self.active.is_some() {
+            self.bindings.check_managed_reload(&bindings)?;
+            // A detached generation can still pin an address via its reply
+            // handle. Never reinterpret that group as a QUIC or legacy socket.
+            let mut seen = BTreeSet::new();
+            for prior in std::iter::once(&self.bindings)
+                .chain(self.children.values().map(|child| &child.bindings))
+                .filter(|plan| seen.insert(Arc::as_ptr(plan)))
+            {
+                for address in prior
+                    .plain_groups
+                    .symmetric_difference(&bindings.plain_groups)
+                {
+                    if prior.udp_queues.contains_key(address)
+                        && bindings.udp_queues.contains_key(address)
+                        && self.udp_listeners.contains_key(address)
+                    {
+                        return Err(format!(
+                            "changing the plain UDP receive mode at {address} requires a master restart"
+                        ).into());
+                    }
+                }
+            }
+        }
         Ok((slots, bindings))
     }
 
@@ -949,7 +1176,7 @@ impl Master {
         for (&address, &queues) in &bindings.udp_queues {
             if !self.udp_listeners.contains_key(&address) {
                 #[cfg(target_os = "linux")]
-                let group = crate::net::bind_quic_group(address, queues);
+                let group = crate::net::bind_udp_group(address, queues);
                 #[cfg(windows)]
                 let group = {
                     debug_assert_eq!(queues, 1);
@@ -968,14 +1195,20 @@ impl Master {
         #[cfg(target_os = "linux")]
         {
             let (open, soft) = descriptor_usage()?;
+            let channels = 2 + usize::from(!bindings.managed.is_empty());
+            let capacity = bindings
+                .managed
+                .values()
+                .fold(0usize, |sum, p| sum.saturating_add(p.max_sessions));
             let needed = open
-                .saturating_add(config.process.workers.saturating_mul(2))
+                .saturating_add(capacity.saturating_sub(self.broker.retained()))
+                .saturating_add(bindings.managed.len())
+                .saturating_add(config.process.workers.saturating_mul(channels))
                 .saturating_add(bindings.tcp.len())
                 .saturating_add(
-                    bindings
-                        .udp
-                        .values()
-                        .map(Vec::len)
+                    slots
+                        .iter()
+                        .map(|&slot| bindings.udp_count(slot))
                         .max()
                         .unwrap_or_default(),
                 )
@@ -987,6 +1220,7 @@ impl Master {
                 .into());
             }
         }
+        self.broker.begin(&self.shared, &bindings.managed)?;
         self.listeners.extend(added);
         self.udp_listeners.extend(added_udp);
         let generation = self.next_generation;
@@ -1063,6 +1297,7 @@ impl Master {
         let indices: BTreeMap<_, _> = assigned
             .iter()
             .enumerate()
+            .filter(|(_, b)| b.quic)
             .map(|(i, b)| (b.key(), i))
             .collect();
         // Linux can choose a different SO_REUSEPORT queue after a path
@@ -1072,7 +1307,7 @@ impl Master {
         let mut groups = BTreeMap::new();
         #[cfg(target_os = "linux")]
         for (index, b) in assigned.iter().enumerate() {
-            if bindings.udp_queues[&b.binding.address] > 1 {
+            if b.quic && bindings.udp_queues[&b.binding.address] > 1 {
                 let (range, _, _) = groups
                     .entry(b.binding.address)
                     .or_insert_with(|| (index..index, vec![], vec![]));
@@ -1083,12 +1318,13 @@ impl Master {
         let mut plan: Vec<_> = assigned
             .iter()
             .map(|b| Handoff {
+                quic: b.quic,
                 label: bindings.label(slot, b),
                 shared: vec![],
                 previous: vec![],
                 #[cfg(target_os = "linux")]
                 group: None,
-                external: if bindings.udp_queues[&b.binding.address] == 1 {
+                external: if b.quic && bindings.udp_queues[&b.binding.address] == 1 {
                     self.upgrade.routes.for_binding(b)
                 } else {
                     vec![]
@@ -1114,6 +1350,9 @@ impl Master {
                         ))
                     });
                 for (index, b) in sockets.iter().enumerate() {
+                    if !b.quic {
+                        continue;
+                    }
                     let target = || Target {
                         label: old.label(owner, b),
                         generation: old_generation,
@@ -1210,8 +1449,27 @@ impl Master {
         } else {
             (None, None)
         };
+        let layout = bindings.managed_layout(slot, self.broker.bank(generation));
+        let (registry_parent, managed) = if let Some(layout) = &layout {
+            let (tx, rx) = Channel::pair()?;
+            let sockets = layout
+                .sockets
+                .iter()
+                .map(|(binding, queue)| self.udp_listeners[&binding.address][*queue].try_clone())
+                .collect::<std::io::Result<_>>()?;
+            let start = super::udp::Start {
+                channel: super::udp_channel::UdpChannel::new(rx, std::process::id()),
+                layout: layout.clone(),
+                inherited: Vec::new(),
+                sockets,
+            };
+            (Some(tx), Some(start))
+        } else {
+            (None, None)
+        };
         let mut inherited_listeners = worker::Listeners {
             upgrade_inbox,
+            managed,
             tls: Default::default(),
             tcp: Vec::with_capacity(bindings.tcp.len()),
             udp: Vec::new(),
@@ -1271,6 +1529,16 @@ impl Master {
             }
             // Also contain unwinding during policy setup and writer initialization.
             let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // These descriptors are owned by RAII values, never close them
+                // a second time through close_fds. Retain only this child's
+                // registry endpoint and its selected listener copies.
+                drop(registry_parent);
+                let custody = std::mem::take(&mut self.broker);
+                if let Some(start) = &mut inherited_listeners.managed {
+                    custody.inherit(start);
+                } else {
+                    drop(custody)
+                }
                 self.upgrade.discard_in_worker();
                 self.logs.discard_in_worker();
                 // Drop the supervisor's references, preserving only the
@@ -1323,6 +1591,14 @@ impl Master {
         drop(child);
         drop(peer_inbox);
         drop(inherited_listeners);
+        if let (Some(layout), Some(channel)) = (layout, registry_parent) {
+            self.broker.add(
+                slot,
+                generation,
+                layout,
+                super::udp_channel::UdpChannel::new(channel, pid as u32),
+            );
+        }
         Ok((pid, parent, upgrade_tx))
     }
 
@@ -1334,6 +1610,10 @@ impl Master {
         bindings: Arc<Bindings>,
         logger: Logger,
     ) -> Result<()> {
+        #[cfg(windows)]
+        if Some(generation) == self.active {
+            self.broker.reset()?;
+        }
         let incarnation = self.next_incarnation;
         self.next_incarnation += 1;
         #[cfg(target_os = "linux")]
@@ -1347,6 +1627,14 @@ impl Master {
         )?;
         #[cfg(windows)]
         let (pid, parent, upgrade_tx) = {
+            let layout = bindings.managed_layout(slot, self.broker.bank(generation));
+            let registry = if layout.is_some() {
+                let token = PeerNamespace::new()?.0;
+                let pipe = Channel::listen(&token)?;
+                Some((token, pipe))
+            } else {
+                None
+            };
             let tcp = bindings
                 .tcp
                 .iter()
@@ -1362,7 +1650,7 @@ impl Master {
                 .values()
                 .filter(|c| c.ready && c.accepts_control())
                 .map(|c| c.info.clone());
-            super::spawn_worker(
+            let spawned = super::spawn_worker(
                 &self.job,
                 &self.peer_namespace,
                 incarnation,
@@ -1370,12 +1658,31 @@ impl Master {
                 bindings.cpus.get(&slot).copied(),
                 tcp,
                 udp,
+                layout
+                    .as_ref()
+                    .zip(registry.as_ref().map(|(token, _)| token.as_str())),
+                bindings
+                    .managed_udp
+                    .get(&slot)
+                    .into_iter()
+                    .flatten()
+                    .map(|b| &self.udp_listeners[&b.binding.address][b.queue]),
                 self.udp_handoff(slot, generation, &bindings),
                 live,
                 &self.reaped,
                 &logger,
-            )?
+            )?;
+            if let (Some(layout), Some((_, channel))) = (layout, registry) {
+                self.broker.add(
+                    slot,
+                    generation,
+                    layout,
+                    super::udp_channel::UdpChannel::new(channel, spawned.0 as u32),
+                );
+            }
+            spawned
         };
+        self.broker.identify(slot, incarnation);
         let info = PeerInfo {
             slot,
             pid,
@@ -1422,6 +1729,8 @@ impl Master {
         #[cfg(target_os = "linux")]
         self.poller
             .add(self.children[&slot].channel.as_raw_fd(), slot as u64 + 1)?;
+        #[cfg(target_os = "linux")]
+        self.broker.watch(&self.poller, slot)?;
         self.enqueue(
             slot,
             EncodedControl::init(
@@ -1525,12 +1834,20 @@ impl Master {
                     Wire::Activated => {
                         if let Some(c) = self.children.get_mut(&slot) {
                             c.activated = true;
+                            self.broker
+                                .activated(slot, c.config.process.startup_timeout_ms);
                             cancel_timer(&self.timers, &mut c.startup_timer);
                             // Same-generation replacement. Candidates are
                             // considered together only after commit.
                             self.udp_changed |= Some(c.info.generation) == self.active
                                 && c.bindings.udp.contains_key(&slot);
                         }
+                    }
+                    Wire::RegistryLost { access, epoch } => {
+                        self.broker.registry_lost(slot, access, epoch)
+                    }
+                    Wire::ManagedUdpStopped(access) => {
+                        self.broker.stopped(slot, access);
                     }
                     Wire::UdpRelease(indices) => {
                         if let Some(c) = self.children.get_mut(&slot) {
@@ -1548,6 +1865,7 @@ impl Master {
                             if c.retiring.is_some() {
                                 self.listeners_dirty |= !c.quiesced;
                                 c.quiesced = true;
+                                self.broker.quiesced(slot);
                                 cancel_timer(&self.timers, &mut c.startup_timer);
                                 self.udp_changed |= !c.udp_granted.is_empty() || self.stopping;
                                 self.logger.report(
@@ -1624,16 +1942,28 @@ impl Master {
         }
     }
 
+    fn udp_handoff_settled(&self) -> bool {
+        // A stopped (parked) reader may outlive broker membership. Never
+        // let the next commit overwrite its outstanding Quit schedule.
+        self.deferred_udp_quit.is_none() && self.broker.settled()
+    }
+
     fn reload(&mut self, mode: ReloadMode) {
         let busy = if self.upgrade.busy() {
             Some("binary upgrade in progress")
-        } else if self.stopping || self.pending.is_some() || self.deferred_reload.is_some() {
+        } else if self.stopping
+            || self.pending.is_some()
+            || self.deferred_reload.is_some()
+            || self.status.current.is_some()
+        {
             Some("stop/start in progress")
         } else if self.children.values().any(|c| {
             Some(c.info.generation) != self.active
                 && !self.draining.contains_key(&c.info.generation)
         }) {
             Some("rollback cleanup in progress")
+        } else if !self.udp_handoff_settled() {
+            Some("managed UDP handoff or recovery in progress")
         } else {
             None
         };
@@ -1844,6 +2174,14 @@ impl Master {
         if !members.iter().all(|s| self.children[s].activated) {
             return;
         }
+        match self.broker.prepare(generation, members.len()) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                self.abort_pending(&e.to_string());
+                return;
+            }
+        }
         // This O(1) transition guard is not a deadline sweep. Actual timeout
         // actions are timer-driven, including while workers never become Ready.
         if Instant::now() >= self.pending.as_ref().unwrap().startup_deadline {
@@ -1870,6 +2208,33 @@ impl Master {
         let pending = self.pending.take().unwrap();
         self.timers.cancel(pending.startup_timer);
         let previous = self.active.replace(generation);
+        self.broker.commit(generation, members.len());
+        // The frozen cohort cannot read again. Let the new readers cover
+        // their queues before releasing every old epoll watch and socket
+        // at once. Mixed listeners still quiesce immediately and retirement
+        // deadlines always run from commit, including on a failed handoff.
+        if let Some(old) = previous {
+            let drain = self.config.process.drain_timeout_ms;
+            if !self.bindings.managed.is_empty()
+                && self.bindings.tcp.is_empty()
+                && self.bindings.udp.is_empty()
+                && (drain == 0 || drain >= 100)
+            {
+                #[cfg(target_os = "linux")]
+                let spread = pending.bindings.tcp.is_empty()
+                    && pending.bindings.udp.is_empty()
+                    && spread_udp_quit(
+                        self.broker.retained(),
+                        self.bindings.slots.len(),
+                        members.len(),
+                        pending.bindings.managed_cpus,
+                        drain,
+                    );
+                #[cfg(windows)]
+                let spread = false;
+                self.deferred_udp_quit = Some(UdpQuit::new(old, Instant::now(), spread));
+            }
+        }
         self.logger = pending.candidate.logger;
         self.config = pending.candidate.config;
         self.logs
@@ -1879,8 +2244,10 @@ impl Master {
         self.listeners_dirty = true;
         self.udp_changed = !self.bindings.udp.is_empty();
         self.ever_active = true;
-        self.status
-            .finish(ReloadResult::Success, Some(generation), None);
+        if !self.broker.enabled() {
+            self.status
+                .finish(ReloadResult::Success, Some(generation), None);
+        }
         drop(accept_gate.take());
         if let Some(old) = previous {
             let now = Instant::now();
@@ -2008,6 +2375,13 @@ impl Master {
                     SupervisorAction::Drain(c.info.clone()),
                 ));
             }
+            if self
+                .deferred_udp_quit
+                .as_ref()
+                .is_some_and(|plan| c.info.generation == plan.generation)
+            {
+                return;
+            }
             let awaiting_udp = self.stopping
                 && Some(c.info.generation) == self.active
                 && c.bindings
@@ -2048,8 +2422,66 @@ impl Master {
             );
         }
     }
+    fn release_udp_quit(&mut self) {
+        if self.deferred_udp_quit.is_some() {
+            self.release_udp_quit_at(Instant::now());
+        }
+    }
+    fn release_udp_quit_at(&mut self, now: Instant) {
+        let Some(plan) = &self.deferred_udp_quit else {
+            return;
+        };
+        let spread = !self.stopping && now < plan.finish;
+        if !self.stopping && now < plan.next {
+            let waiting = match plan.last {
+                None => !self.broker.serving(),
+                Some(slot) => {
+                    spread
+                        && self.children.get(&slot).is_some_and(|c| {
+                            c.info.generation == plan.generation && !c.quiesced && !c.channel_failed
+                        })
+                }
+            };
+            if waiting {
+                return;
+            }
+        }
+        // The cohort is frozen at commit. No same-generation replacements
+        // can be added, and a reaped slot can only belong to a newer cohort.
+        let mut pending = self
+            .children
+            .iter()
+            .filter(|(slot, c)| {
+                plan.last.is_none_or(|last| **slot > last)
+                    && c.info.generation == plan.generation
+                    && c.retiring.is_some()
+                    && !c.quiesced
+            })
+            .map(|(&slot, _)| slot);
+        if spread {
+            if let Some(slot) = pending.next() {
+                if pending.next().is_some() {
+                    let plan = self.deferred_udp_quit.as_mut().unwrap();
+                    plan.last = Some(slot);
+                    plan.next = now + Duration::from_millis(12);
+                } else {
+                    self.deferred_udp_quit = None;
+                }
+                self.queue(slot, Wire::Quit);
+            } else {
+                self.deferred_udp_quit = None;
+            }
+            return;
+        }
+        let slots: Vec<_> = pending.collect();
+        self.deferred_udp_quit = None;
+        for slot in slots {
+            self.queue(slot, Wire::Quit);
+        }
+    }
     fn abort_pending(&mut self, reason: &str) {
         if let Some(pending) = self.pending.take() {
+            self.broker.abort(pending.generation);
             let (result, summary) = if self.stopping {
                 (ReloadResult::Cancelled, "master stopping")
             } else if reason == "startup timeout" {
@@ -2090,6 +2522,7 @@ impl Master {
                 continue;
             };
             let mut child = self.children.remove(&slot).unwrap();
+            self.broker.reap(slot, child.info.generation);
             // A crashed worker cannot release its endpoint counts. Reset
             // only after waitpid and before the same slot can be restarted.
             #[cfg(target_os = "linux")]
@@ -2145,6 +2578,159 @@ impl Master {
         self.cleanup_listeners();
     }
 
+    // Send the new channel only after the independent lifecycle pipe has
+    // authenticated the previous epoch. A dying child must not consume two
+    // restart credits just because its registry EOF won the race with reap.
+    fn reconnect_registry(&mut self, slot: usize) -> std::io::Result<bool> {
+        let Some((access, epoch, through)) = self.broker.renewal(slot) else {
+            return Ok(false);
+        };
+        let Some(child) = self.children.get(&slot) else {
+            return Ok(false);
+        };
+        if self.stopping
+            || !child.accepts_control()
+            || child.retiring.is_some()
+            || child.kill_requested
+            || Some(child.info.generation) != self.active
+        {
+            return Ok(false);
+        }
+        let policy = &child.config.process.restart;
+        let history = self.failures.entry(slot).or_default();
+        let now = Instant::now();
+        history.retain(|t| now.duration_since(*t) < Duration::from_millis(policy.window_ms));
+        if history.len() >= policy.max_retries as usize {
+            return Ok(false);
+        }
+        // Do not repeatedly poll a dead pipe during the proof window.
+        #[cfg(target_os = "linux")]
+        self.broker.unwatch(slot, &self.poller);
+        if !child.outbox.is_empty() || !self.broker.registry_requested(slot) {
+            return Ok(self.broker.defer_registry(slot));
+        }
+        #[cfg(target_os = "linux")]
+        let (tx, rx) = Channel::pair()?;
+        #[cfg(target_os = "linux")]
+        self.poller.add(tx.as_raw_fd(), super::udp::CUSTODY_TOKEN)?;
+        #[cfg(target_os = "linux")]
+        let (token, fd) = (String::new(), Some(rx.as_raw_fd()));
+        #[cfg(windows)]
+        let (token, fd) = (PeerNamespace::new()?.0, None);
+        #[cfg(windows)]
+        let tx = Channel::listen(&token)?;
+        if let Err(e) = child.channel.send(
+            &Wire::RegistryResume {
+                access,
+                epoch,
+                through,
+                pid: std::process::id(),
+                token,
+            },
+            fd,
+        ) {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                return Ok(self.broker.defer_registry(slot));
+            }
+            return Err(e);
+        }
+        history.push_back(now);
+        self.broker.rebind(
+            slot,
+            super::udp_channel::UdpChannel::new(tx, child.info.pid as u32),
+            epoch,
+            through,
+            child.config.process.startup_timeout_ms,
+        )?;
+        self.logger.report(Level::Info,"master",format_args!("master: renewing UDP registry slot={slot} access={access} epoch={epoch} through={through}"));
+        Ok(true)
+    }
+
+    fn repair_udp(&mut self) -> std::io::Result<()> {
+        let Some((slot, previous)) = self.broker.repair() else {
+            return Ok(());
+        };
+        if self.stopping {
+            return Ok(());
+        }
+        let Some(child) = self.children.get(&slot) else {
+            self.broker.cancel_repair(slot);
+            return Ok(());
+        };
+        if !child.accepts_control()
+            || child.retiring.is_some()
+            || child.kill_requested
+            || Some(child.info.generation) != self.active
+        {
+            self.broker.cancel_repair(slot);
+            return Ok(());
+        }
+        let policy = &child.config.process.restart;
+        let history = self.failures.entry(slot).or_default();
+        let now = Instant::now();
+        history.retain(|t| now.duration_since(*t) < Duration::from_millis(policy.window_ms));
+        if history.len() >= policy.max_retries as usize {
+            self.broker.cancel_repair(slot);
+            return Ok(());
+        }
+        if self.broker.repair_overdue(slot) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "UDP reinstall send timeout",
+            ));
+        }
+        if !child.outbox.is_empty() {
+            return Ok(());
+        }
+        let layout = child
+            .bindings
+            .managed_layout(slot, self.broker.bank(child.info.generation))
+            .ok_or_else(|| std::io::Error::other("missing UDP repair plan"))?;
+        let access = self.next_incarnation;
+        #[cfg(target_os = "linux")]
+        let (tx, rx) = Channel::pair()?;
+        #[cfg(target_os = "linux")]
+        self.poller.add(tx.as_raw_fd(), super::udp::CUSTODY_TOKEN)?;
+        #[cfg(target_os = "linux")]
+        let (token, fd) = (String::new(), Some(rx.as_raw_fd()));
+        #[cfg(windows)]
+        let (token, fd) = (PeerNamespace::new()?.0, None);
+        #[cfg(windows)]
+        let tx = Channel::listen(&token)?;
+        if let Err(error) = child.channel.send(
+            &Wire::RestoreManagedUdp {
+                previous,
+                access,
+                pid: std::process::id(),
+                token,
+            },
+            fd,
+        ) {
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                return Ok(());
+            }
+            return Err(error);
+        }
+        self.next_incarnation += 1;
+        history.push_back(now);
+        self.broker.reinstall(
+            slot,
+            access,
+            layout,
+            super::udp_channel::UdpChannel::new(tx, child.info.pid as u32),
+            child.config.process.startup_timeout_ms,
+        );
+        self.logger.report(
+            Level::Info,
+            "master",
+            format_args!(
+                "master: reinstalling UDP slot={slot} pid={} previous={previous} access={access}",
+                child.info.pid
+            ),
+        );
+        Ok(())
+    }
+
     fn schedule_restart(&mut self, source: PeerInfo, config: Arc<Config>, bindings: Arc<Bindings>) {
         let slot = source.slot;
         let generation = source.generation;
@@ -2158,6 +2744,7 @@ impl Master {
             history.pop_front();
         }
         if history.len() >= policy.max_retries as usize {
+            self.broker.park(slot);
             self.logger.report(Level::Error, "master", format_args!(
                 "master: restart limit exhausted slot={slot} generation={generation}; slot disabled until reload"
             ));
@@ -2335,6 +2922,7 @@ impl Master {
     fn progress_deferred_reload(&mut self) {
         if !self.stopping
             && self.pending.is_none()
+            && self.udp_handoff_settled()
             && self
                 .deferred_reload
                 .as_ref()
@@ -2369,7 +2957,7 @@ impl Master {
         {
             seen.insert(Arc::as_ptr(plan));
             tcp.extend(plan.tcp.iter().map(|b| b.address));
-            udp.extend(plan.udp.values().flatten().map(|b| b.binding.address));
+            udp.extend(plan.udp_queues.keys().copied());
         }
         // A quiesced UDP worker retains its socket for final sends. Keep a
         // reusable master descriptor until the last such worker exits, even if
@@ -2382,6 +2970,9 @@ impl Master {
             if let Some(assigned) = c.bindings.udp.get(&c.info.slot) {
                 udp.extend(assigned.iter().map(|b| b.binding.address));
             }
+            if let Some(assigned) = c.bindings.managed_udp.get(&c.info.slot) {
+                udp.extend(assigned.iter().map(|b| b.binding.address));
+            }
         }
         self.listeners.retain(|address, _| tcp.contains(address));
         self.udp_listeners
@@ -2390,6 +2981,7 @@ impl Master {
     fn stop(&mut self, fast: bool) {
         self.cancel_upgrade();
         self.stopping = true;
+        self.release_udp_quit();
         // No more workers or successors can inherit these senders. Readers
         // forwarding for older binaries already have their own copies.
         self.upgrade.routes = Default::default();
@@ -2402,6 +2994,13 @@ impl Master {
             self.timers.cancel(restart.timer);
         }
         self.abort_pending("master stopping");
+        if self.status.current.is_some() {
+            self.status.finish(
+                ReloadResult::Cancelled,
+                self.active,
+                Some("master stopping"),
+            );
+        }
         let slots: Vec<_> = self.children.keys().copied().collect();
         let now = Instant::now();
         for slot in slots {
@@ -2431,7 +3030,15 @@ impl Master {
             // next_timeout returns zero for due/unfinished timer work, including
             // maintenance or callbacks left over by the default dual budget.
             let timeout = self.timers.next_timeout(self.logs.poll_limit());
-            let timeout_ms = timeout.as_nanos().div_ceil(1_000_000).min(20) as i32;
+            let timeout_ms = timeout
+                .as_nanos()
+                .div_ceil(1_000_000)
+                .min(self.broker.wait_limit_ms())
+                .min(if self.deferred_udp_quit.is_some() {
+                    1
+                } else {
+                    20
+                }) as i32;
             #[cfg(target_os = "linux")]
             {
                 let events = match self.poller.wait(timeout_ms) {
@@ -2459,7 +3066,10 @@ impl Master {
                         }
                     } else if token == upgrade::LISTEN {
                         self.accept_upgrade();
-                    } else if token != upgrade::SESSION {
+                    } else if !matches!(
+                        token,
+                        upgrade::SESSION | super::udp::CUSTODY_TOKEN | status::WAKE
+                    ) {
                         self.receive((token - 1) as usize);
                     }
                 }
@@ -2470,7 +3080,10 @@ impl Master {
                 // per supervision turn, independent of Win32's 64-handle wait limit.
                 // The candidate already owns socket handles here. Its
                 // bindings are only published after the ownership barrier.
-                let timeout_ms = if !self.upgrade.busy() {
+                let timeout_ms = if self.broker.enabled() && timeout_ms > 0 {
+                    std::thread::sleep(Duration::from_micros(500));
+                    0
+                } else if !self.upgrade.busy() {
                     timeout_ms
                 } else if self.udp_listeners.is_empty() {
                     timeout_ms.min(1)
@@ -2495,6 +3108,51 @@ impl Master {
                 }
             }
             self.reap();
+            for (slot, error) in self.broker.service_with_clock(&mut self.next_incarnation) {
+                match self.reconnect_registry(slot) {
+                    Ok(true) => continue,
+                    Err(e) => self.logger.report(
+                        Level::Warn,
+                        "master",
+                        format_args!("registry replacement failed: {e}"),
+                    ),
+                    _ => {}
+                }
+                if let Some(child) = self.children.get_mut(&slot) {
+                    if child.retiring.is_none() && !self.stopping {
+                        if self.broker.awaiting_stop(slot) {
+                            self.logger.report(
+                                Level::Warn,
+                                "master",
+                                format_args!(
+                                    "master: retaining UDP isolation slot={slot}: {error}"
+                                ),
+                            );
+                        } else if let Some(access) = self.broker.revoke(slot) {
+                            #[cfg(target_os = "linux")]
+                            self.broker.unwatch(slot, &self.poller);
+                            self.logger.report(Level::Warn,"master", format_args!("master: isolating managed UDP slot={slot} access={access}: {error}"));
+                            self.queue(slot, Wire::StopManagedUdp(access));
+                        } else {
+                            child.fail_channel(
+                                &self.poller,
+                                &self.logger,
+                                format_args!("UDP custody: {error}"),
+                            );
+                        }
+                    }
+                }
+            }
+            if let Err(error) = self.repair_udp() {
+                if let Some((slot, _)) = self.broker.repair() {
+                    self.broker.cancel_repair(slot);
+                    self.logger.report(
+                        Level::Warn,
+                        "master",
+                        format_args!("master: UDP restore remains parked slot={slot}: {error}"),
+                    );
+                }
+            }
             // Consume queued UDP release acknowledgements from a cancelled
             // offer before snapshotting owners for an immediate retry.
             #[cfg(windows)]
@@ -2532,7 +3190,25 @@ impl Master {
                 self.progress_pending(&mut accept_gate);
             }
             self.grant_udp();
+            self.release_udp_quit();
             self.progress_deferred_reload();
+            if self.status.current.is_some()
+                && self.pending.is_none()
+                && self.deferred_reload.is_none()
+                && self.broker.enabled()
+                && self.broker.serving()
+                && !self.stopping
+            {
+                if self.broker.degraded() {
+                    self.status.finish(
+                        ReloadResult::Degraded,
+                        self.active,
+                        Some("managed UDP readers parked"),
+                    );
+                } else {
+                    self.status.finish(ReloadResult::Success, self.active, None);
+                }
+            }
             self.serve_status();
             if self.stopping && self.children.is_empty() {
                 return Ok(());
@@ -2579,6 +3255,98 @@ impl Drop for Master {
             // SAFETY: the PID file remains open for the entire call.
             unsafe { libc::flock(pid.file.as_raw_fd(), libc::LOCK_UN) };
         }
+    }
+}
+
+#[cfg(test)]
+mod udp_binding_tests {
+    use super::*;
+    use crate::{module::Module, net::ListenerSpec};
+
+    struct Mixed;
+    impl Module for Mixed {
+        fn name(&self) -> &str {
+            "mixed"
+        }
+        fn udp_listeners(&self, _: &Config) -> std::result::Result<Vec<ListenerSpec>, String> {
+            Ok(["plain", "managed", "quic"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| ListenerSpec {
+                    name: name.into(),
+                    address: SocketAddr::from(([127, 0, 0, 1], 8100 + i as u16)),
+                })
+                .collect())
+        }
+        fn is_quic_listener(&self, name: &str) -> bool {
+            name == "quic"
+        }
+        fn udp_policy(&self, _: &Config, name: &str) -> std::result::Result<UdpPolicy, String> {
+            Ok(match name {
+                "managed" => UdpPolicy::Managed(Default::default()),
+                #[cfg(target_os = "linux")]
+                "plain" => UdpPolicy::PlainGroup(3),
+                #[cfg(windows)]
+                "plain" => UdpPolicy::SharedConcurrent,
+                _ => UdpPolicy::PlainSingle,
+            })
+        }
+    }
+
+    #[test]
+    fn mixed_udp_plans_preserve_legacy_indices_and_generation_local_readers() {
+        let mut registry = Registry::new();
+        registry.register(Arc::new(Mixed)).unwrap();
+        let build = |slots: &[usize]| {
+            let mut config = Config::default();
+            config.process.workers = slots.len();
+            Bindings::plan(&registry, &config, slots, |_| None).unwrap()
+        };
+        let full = build(&[8, 2, 9, 11]);
+        assert!(!full.supports_udp_upgrade());
+        let mut shrunk = build(&[1, 13]);
+        full.check_managed_reload(&shrunk).unwrap();
+        for plan in [&full, &shrunk] {
+            for (reader, &slot) in plan.slots.iter().enumerate() {
+                let layout = plan.managed_layout(slot, 1).unwrap();
+                assert_eq!(
+                    (layout.reader, layout.workers, layout.bank),
+                    (reader, plan.slots.len(), 1)
+                );
+                assert!(layout.sockets.iter().all(|(b, _)| b.name == "managed"));
+                let managed: Vec<_> = layout.sockets.iter().map(|(_, q)| *q).collect();
+                let assigned = &plan.udp[&slot];
+                let last = assigned.last().unwrap();
+                assert!(last.quic && last.binding.name == "quic");
+                let plain: Vec<_> = assigned
+                    .iter()
+                    .filter(|b| !b.quic)
+                    .map(|b| {
+                        assert_eq!(b.binding.name, "plain");
+                        b.queue
+                    })
+                    .collect();
+                #[cfg(target_os = "linux")]
+                {
+                    let queues = |count| {
+                        (reader..count)
+                            .step_by(plan.slots.len())
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(plain, queues(3));
+                    assert_eq!(managed, queues(8));
+                }
+                #[cfg(windows)]
+                {
+                    assert_eq!(plain, [0]);
+                    assert_eq!(managed, [0]);
+                }
+            }
+        }
+        shrunk.managed_udp.get_mut(&1).unwrap()[0].binding.name = "new".into();
+        assert!(full.check_managed_reload(&shrunk).is_err());
+        assert!(full.check_managed_reload(&Bindings::default()).is_err());
+        assert!(Bindings::default().check_managed_reload(&full).is_err());
     }
 }
 
@@ -2809,6 +3577,24 @@ mod tests {
         true
     }
 
+    #[test]
+    fn descriptor_usage_counts_sparse_open_files_and_one_directory_slot() {
+        if isolated_test("descriptor_usage_counts_sparse_open_files_and_one_directory_slot") {
+            return;
+        }
+        let baseline = descriptor_usage().unwrap().0;
+        let mut files = (0..16)
+            .map(|_| std::fs::File::open("/dev/null").unwrap())
+            .collect::<Vec<_>>();
+        files.remove(1);
+        files.remove(3);
+        let open = descriptor_usage().unwrap().0;
+        assert_eq!(open, baseline + files.len());
+        assert_eq!(open, std::fs::read_dir("/proc/self/fd").unwrap().count());
+        drop(files);
+        assert_eq!(descriptor_usage().unwrap().0, baseline);
+    }
+
     pub(super) fn with_test_master<T>(
         backend: crate::timer::TimerBackend,
         test: impl FnOnce(&mut Master) -> T,
@@ -2840,7 +3626,7 @@ mod tests {
             fingerprint: [1; 32],
             logger,
             signals,
-            status: status::Service::bind(&pid_file).unwrap(),
+            status: status::Service::bind(&pid_file, &poller).unwrap(),
             upgrade,
             poller,
             shared: Arc::new(SharedMemory::create(4096).unwrap()),
@@ -2848,6 +3634,7 @@ mod tests {
             reported_zones: Default::default(),
             listeners: BTreeMap::new(),
             udp_listeners: BTreeMap::new(),
+            broker: Default::default(),
             listeners_dirty: false,
             udp_changed: false,
             bindings: Arc::default(),
@@ -2863,6 +3650,7 @@ mod tests {
             stopping: false,
             ever_active: true,
             deferred_reload: None,
+            deferred_udp_quit: None,
             timers: TimerService::with_backend(backend),
             supervisor_inbox: Arc::new(Mutex::new(VecDeque::new())),
             pid_file: Some(pid_file),
@@ -3093,6 +3881,120 @@ mod tests {
             assert!(master.children[&1].channel_failed);
             wait_child_exit(master, 1);
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn large_udp_retirement_limits_bursts_without_holding_drain() {
+        if isolated_test("large_udp_retirement_limits_bursts_without_holding_drain") {
+            return;
+        }
+        assert!(spread_udp_quit(100_000, 3, 2, 4, 0));
+        assert!(!spread_udp_quit(100_000, 3, 2, 8, 0));
+        assert!(!spread_udp_quit(100_000, 3, 2, 4, 100));
+        assert!(!spread_udp_quit(500, 3, 2, 4, 0));
+        for mode in 0..6 {
+            with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+                let peers = [0, 2, 3].map(|slot| insert_test_child(master, slot));
+                let next = insert_test_child(master, 1);
+                master.children.get_mut(&1).unwrap().info.generation = 2;
+                master.active = Some(2);
+                let now = Instant::now();
+                master.deferred_udp_quit = Some(UdpQuit::new(1, now, true));
+                for slot in [0, 2, 3] {
+                    master.retire(slot, now);
+                    assert_eq!(master.children[&slot].retiring, Some(now));
+                }
+                let check = |master: &mut Master, expected: [bool; 3]| {
+                    master.release_udp_quit_at(now);
+                    master.flush();
+                    for (peer, expected) in peers.iter().zip(expected) {
+                        let wire = peer.recv::<Wire>().unwrap();
+                        assert_eq!(wire.is_some(), expected);
+                        if let Some(wire) = wire {
+                            assert!(matches!(wire.message, Wire::Quit));
+                        }
+                    }
+                    assert!(next.recv::<Wire>().unwrap().is_none());
+                };
+                check(master, [true, false, false]);
+                check(master, [false; 3]);
+                // A parked reader may still have a process and control pipe
+                // after it is gone from the broker.
+                assert!(master.broker.settled());
+                assert!(!master.udp_handoff_settled());
+                match mode {
+                    0 => {
+                        peers[0].send(&Wire::Quiesced, None).unwrap();
+                        master.receive(0);
+                    }
+                    1 => master.deferred_udp_quit.as_mut().unwrap().next = now,
+                    2 => master.stopping = true,
+                    3 => master.deferred_udp_quit.as_mut().unwrap().finish = now,
+                    4 => master.children.get_mut(&0).unwrap().info.generation = 2,
+                    _ => master.children.get_mut(&0).unwrap().channel_failed = true,
+                }
+                let all = matches!(mode, 2 | 3);
+                check(master, [false, true, all]);
+                if !all {
+                    check(master, [false; 3]);
+                    master.stopping = true;
+                    check(master, [false, false, true]);
+                }
+                check(master, [false; 3]);
+                assert!(master.deferred_udp_quit.is_none());
+                assert!(master.udp_handoff_settled());
+            });
+        }
+    }
+
+    #[test]
+    fn udp_quit_waits_only_for_coverage_deadline_or_stop() {
+        if isolated_test("udp_quit_waits_only_for_coverage_deadline_or_stop") {
+            return;
+        }
+        use crate::net::udp::{ManagedUdp, name};
+        for mode in 0..3 {
+            with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+                let peer = insert_test_child(master, 0);
+                let successor = insert_test_child(master, 1);
+                master.children.get_mut(&1).unwrap().info.generation = 2;
+                let addr = "127.0.0.1:9250".parse().unwrap();
+                let plan = ManagedUdp::default();
+                let zone = plan.state_zone(&name(addr)).unwrap();
+                let bytes = SharedMemory::minimum_zone_bytes(std::slice::from_ref(&zone)).unwrap();
+                let shared = Arc::new(SharedMemory::create_with_zones(bytes, &[zone]).unwrap());
+                master
+                    .broker
+                    .begin(&shared, &BTreeMap::from([(addr, plan)]))
+                    .unwrap();
+                master.broker.commit(2, 1);
+                master.active = Some(2);
+                let now = Instant::now();
+                master.deferred_udp_quit =
+                    Some(UdpQuit::new(1, now + Duration::from_secs(30), false));
+                master.retire(0, now);
+                master.release_udp_quit();
+                master.flush();
+                assert_eq!(master.children[&0].retiring, Some(now));
+                assert!(peer.recv::<Wire>().unwrap().is_none());
+                match mode {
+                    0 => master.broker.park(1),
+                    1 => master.deferred_udp_quit.as_mut().unwrap().next = now,
+                    _ => master.stopping = true,
+                }
+                master.release_udp_quit();
+                master.release_udp_quit();
+                master.flush();
+                assert!(master.deferred_udp_quit.is_none());
+                assert!(matches!(
+                    peer.recv::<Wire>().unwrap().unwrap().message,
+                    Wire::Quit
+                ));
+                assert!(peer.recv::<Wire>().unwrap().is_none());
+                assert!(successor.recv::<Wire>().unwrap().is_none());
+            });
+        }
     }
 
     fn retiring_peer(master: &mut Master) -> Channel {
@@ -3770,7 +4672,7 @@ mod tests {
         for stop in [false, true] {
             with_test_master(crate::timer::TimerBackend::Wheel, |master| {
                 let sockets =
-                    crate::net::bind_quic_group("127.0.0.1:0".parse().unwrap(), 2).unwrap();
+                    crate::net::bind_udp_group("127.0.0.1:0".parse().unwrap(), 2).unwrap();
                 let address = sockets[0].local_addr().unwrap();
                 let extra = SocketAddr::from(([127, 0, 0, 2], address.port()));
                 master

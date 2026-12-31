@@ -1602,6 +1602,7 @@ fn routing_to_previous_workers_depends_on_the_plan_not_current_peer_liveness() {
         connector.install_quic_handoff(
             (0..2)
                 .map(|i| Handoff {
+                    quic: true,
                     #[cfg(target_os = "linux")]
                     group: None,
                     label: 10 + i,

@@ -2,11 +2,13 @@
 mod acceptor;
 mod master;
 pub use master::status::{
-    MasterState, ReloadMode, ReloadResult, ReloadStatus, RuntimeStatus, WorkerState, WorkerStatus,
-    status,
+    ManagedUdpStatus, MasterState, ReloadMode, ReloadResult, ReloadStatus, RuntimeStatus, UdpPhase,
+    WorkerState, WorkerStatus, status,
 };
 mod policy;
 mod protocol;
+mod udp;
+mod udp_channel;
 mod worker;
 
 use crate::{config::ConfigSource, module::Registry};

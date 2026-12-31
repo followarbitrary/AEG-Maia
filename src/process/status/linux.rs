@@ -56,6 +56,31 @@ impl Endpoint {
         }
     }
 
+    // Wake supervision on arrival, including just after a reap. Continue to
+    // serve one reply at the end of every regular turn, so coalesced arrivals
+    // get serviced even if the listener never becomes empty. A pending reply
+    // must not turn an unread accept backlog into a level-triggered spin.
+    pub(super) fn watch(&self, poller: &crate::platform::Poller) -> io::Result<()> {
+        let mut event = libc::epoll_event {
+            events: (libc::EPOLLIN | libc::EPOLLET) as u32,
+            u64: super::WAKE,
+        };
+        // SAFETY: the listener and poller own their FDs and the event lives
+        // through epoll_ctl. Closing the listener removes its watch.
+        if unsafe {
+            libc::epoll_ctl(
+                poller.as_raw_fd(),
+                libc::EPOLL_CTL_ADD,
+                self.listener.as_raw_fd(),
+                &mut event,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     // Keep at most one partial response. A slow reader must never delay
     // supervision or force the master to buffer an unbounded set of replies.
     pub(super) fn serve(&mut self, snapshot: impl FnOnce() -> Vec<u8>) {
@@ -127,6 +152,26 @@ pub(super) fn query(file: &File, pid: i32) -> io::Result<Vec<u8>> {
         }
         bytes.extend_from_slice(&buf[..n]);
     }
+}
+
+#[test]
+fn new_status_clients_wake_idle_master_once_without_spinning_on_backlog() {
+    super::super::tests::with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+        let addr = address(&master.pid_file().file, std::process::id() as i32).unwrap();
+        for _ in 0..2 {
+            let mut client = socket().unwrap();
+            client.connect(&addr).unwrap();
+            assert_eq!(master.poller.wait(100).unwrap(), [super::WAKE]);
+            // A slow previous reply may prevent accept for several turns.
+            assert!(master.poller.wait(0).unwrap().is_empty());
+            master.serve_status();
+            let mut bytes = Vec::new();
+            client.read_to_end(&mut bytes).unwrap();
+            // This in-process client verifies the wake and the accept,
+            // but must never pass the independent peer credential check.
+            assert!(bytes.is_empty());
+        }
+    });
 }
 
 #[test]

@@ -13,12 +13,12 @@ mod sendfile;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use sendfile::FileSender;
 #[cfg(target_os = "linux")]
-mod packet_info;
+pub(crate) mod packet_info;
 #[cfg(windows)]
 #[path = "net/packet_info_windows.rs"]
-mod packet_info;
+pub(crate) mod packet_info;
 #[cfg(target_os = "linux")]
-pub(crate) use packet_info::bind_quic_group;
+pub(crate) use packet_info::bind_udp_group;
 #[cfg(any(all(test, target_os = "linux"), windows))]
 pub(crate) use packet_info::bind_udp_listener;
 pub mod proxy_protocol;
@@ -26,6 +26,7 @@ pub mod quic;
 mod reactor;
 mod resolver;
 pub mod tls;
+pub mod udp;
 
 pub use connector::{
     ConnectOptions, ConnectRequest, Connecting, Connector, RemoteEndpoint, UnixEndpoint,

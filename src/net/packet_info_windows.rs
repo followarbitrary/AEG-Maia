@@ -100,19 +100,67 @@ impl Control {
             _ => None,
         }
     }
+
+    fn local(&self, msg: &WSAMSG, bound: SocketAddr) -> io::Result<(SocketAddr, u32)> {
+        if !bound.ip().is_unspecified() {
+            let interface = match bound {
+                SocketAddr::V6(addr) => addr.scope_id(),
+                _ => 0,
+            };
+            return Ok((bound, interface));
+        }
+        let ip = self
+            .destination(msg)
+            .filter(|ip| !ip.is_unspecified() && ip.is_ipv6() == bound.is_ipv6())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let mut local = SocketAddr::new(ip, bound.port());
+        // Keep the receive interface in the descriptor, but do not split
+        // ordinary global-destination sessions by the inbound interface.
+        let offset = if ip.is_ipv4() { 4 } else { 16 };
+        let interface = u32::from_ne_bytes(self.data[offset..offset + 4].try_into().unwrap());
+        if let SocketAddr::V6(addr) = &mut local {
+            if addr.ip().is_unicast_link_local() {
+                if interface == 0 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                addr.set_scope_id(interface);
+            }
+        }
+        Ok((local, interface))
+    }
 }
 
 #[derive(Debug, Default)]
-pub(super) struct PacketReader {
+pub(crate) struct PacketReader {
     recv: OnceLock<LPFN_WSARECVMSG>,
 }
 
 impl PacketReader {
-    pub(super) fn receive(
+    pub(crate) fn receive(
         &self,
         socket: &UdpSocket,
         buffer: &mut [u8],
     ) -> io::Result<(usize, SocketAddr, Option<IpAddr>)> {
+        self.recv_msg(socket, buffer, |control, msg| Ok(control.destination(msg)))
+    }
+
+    pub(crate) fn receive_local(
+        &self,
+        socket: &UdpSocket,
+        buffer: &mut [u8],
+        bound: SocketAddr,
+    ) -> io::Result<(usize, SocketAddr, SocketAddr, u32)> {
+        let (n, peer, (local, interface)) =
+            self.recv_msg(socket, buffer, |control, msg| control.local(msg, bound))?;
+        Ok((n, peer, local, interface))
+    }
+
+    fn recv_msg<T>(
+        &self,
+        socket: &UdpSocket,
+        buffer: &mut [u8],
+        local: impl FnOnce(&Control, &WSAMSG) -> io::Result<T>,
+    ) -> io::Result<(usize, SocketAddr, T)> {
         let fd = socket.as_raw_socket() as _;
         let recv = if let Some(&Some(recv)) = self.recv.get() {
             recv
@@ -135,7 +183,9 @@ impl PacketReader {
                 )
             })?;
             if bytes as usize != size_of_val(&extension) {
-                return Err(io::ErrorKind::InvalidData.into());
+                // WSARecvMsg has not run. This is a provider lookup
+                // failure, not a consumed datagram with bad metadata.
+                return Err(io::ErrorKind::Unsupported.into());
             }
             let recv = extension.ok_or(io::ErrorKind::Unsupported)?;
             // Cache only a successful lookup. A transient Winsock error must
@@ -173,28 +223,40 @@ impl PacketReader {
         let peer = unsafe { SockAddr::new(peer, msg.namelen) }
             .as_socket()
             .ok_or(io::ErrorKind::InvalidData)?;
-        let local = control.destination(&msg);
+        let local = local(&control, &msg)?;
         Ok((count as usize, peer, local))
     }
 
-    pub(super) fn send(
+    pub(crate) fn send(
         &self,
         socket: &UdpSocket,
         buffer: &[u8],
         source: IpAddr,
         peer: SocketAddr,
     ) -> io::Result<usize> {
+        self.send_local(socket, buffer, SocketAddr::new(source, 0), peer)
+    }
+
+    pub(crate) fn send_local(
+        &self,
+        socket: &UdpSocket,
+        buffer: &[u8],
+        source: SocketAddr,
+        peer: SocketAddr,
+    ) -> io::Result<usize> {
         let mut control = Control::default();
         let (level, kind, size) = match source {
-            IpAddr::V4(ip) => {
-                control.data[..4].copy_from_slice(&ip.octets());
+            SocketAddr::V4(addr) => {
+                control.data[..4].copy_from_slice(&addr.ip().octets());
                 (IPPROTO_IP, IP_PKTINFO, V4)
             }
-            IpAddr::V6(ip) => {
-                control.data[..16].copy_from_slice(&ip.octets());
-                if let SocketAddr::V6(peer) = peer {
-                    control.data[16..20].copy_from_slice(&peer.scope_id().to_ne_bytes());
-                }
+            SocketAddr::V6(addr) => {
+                control.data[..16].copy_from_slice(&addr.ip().octets());
+                let interface = match peer {
+                    SocketAddr::V6(peer) if addr.scope_id() == 0 => peer.scope_id(),
+                    _ => addr.scope_id(),
+                };
+                control.data[16..20].copy_from_slice(&interface.to_ne_bytes());
                 (IPPROTO_IPV6, IPV6_PKTINFO, V6)
             }
         };
@@ -243,6 +305,7 @@ impl PacketReader {
         // source exists. A UDP connect resolves the route without sending a
         // packet. Retry once on the original socket to preserve its port.
         use windows_sys::Win32::Networking::WinSock::{WSAEADDRNOTAVAIL, WSAEINVAL};
+        let source = source.ip();
         if source.is_ipv4()
             && source.is_loopback()
             && peer.ip().is_loopback()
@@ -253,5 +316,55 @@ impl PacketReader {
             return send();
         }
         Err(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recvmsg_preserves_scope_only_for_link_local_destinations() {
+        let bound: SocketAddr = "[::]:9000".parse().unwrap();
+        let mut control = Control::default();
+        let mut msg = WSAMSG {
+            Control: control.buffer(V6),
+            ..WSAMSG::default()
+        };
+        control.header = CMSGHDR {
+            cmsg_len: HEADER + V6,
+            cmsg_level: IPPROTO_IPV6,
+            cmsg_type: IPV6_PKTINFO,
+        };
+        assert!(control.local(&msg, bound).is_err());
+        let addr: std::net::Ipv6Addr = "fe80::1".parse().unwrap();
+        control.data[..16].copy_from_slice(&addr.octets());
+        assert!(control.local(&msg, bound).is_err());
+        control.data[16..20].copy_from_slice(&13u32.to_ne_bytes());
+        assert_eq!(
+            control.local(&msg, bound).unwrap(),
+            ("[fe80::1%13]:9000".parse().unwrap(), 13)
+        );
+        control.data[..16].copy_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+        assert_eq!(
+            control.local(&msg, bound).unwrap(),
+            ("[::1]:9000".parse().unwrap(), 13)
+        );
+        msg.dwFlags |= MSG_CTRUNC;
+        assert!(control.local(&msg, bound).is_err());
+        msg.dwFlags = 0;
+        control.header = CMSGHDR {
+            cmsg_len: HEADER + V4,
+            cmsg_level: IPPROTO_IP,
+            cmsg_type: IP_PKTINFO,
+        };
+        control.data[..4].copy_from_slice(&std::net::Ipv4Addr::LOCALHOST.octets());
+        control.data[4..8].copy_from_slice(&42u32.to_ne_bytes());
+        assert_eq!(
+            control
+                .local(&msg, "0.0.0.0:9000".parse().unwrap())
+                .unwrap(),
+            ("127.0.0.1:9000".parse().unwrap(), 42)
+        );
     }
 }

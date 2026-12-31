@@ -16,6 +16,10 @@ path = "src/lib.rs"
 name = "udp_stress"
 path = "tools/http-load/upgrade/udp_stress.rs"
 
+[[example]]
+name = "udp_sessions"
+path = "tools/udp_sessions.rs"
+
 [[test]]
 name = "peer_runtime"
 path = "tests/peer_runtime.rs"
@@ -24,6 +28,11 @@ harness = false
 [[test]]
 name = "udp_upgrade"
 path = "tests/udp_upgrade.rs"
+harness = false
+
+[[test]]
+name = "udp_sessions"
+path = "tests/udp_sessions.rs"
 harness = false
 
 [[test]]

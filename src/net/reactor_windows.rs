@@ -129,6 +129,7 @@ impl PollSet {
         &mut self,
         listeners: impl Iterator<Item = (u64, &'a TcpListener)>,
         udp: impl Iterator<Item = (Arc<UdpSocket>, bool)>,
+        managed: impl Iterator<Item = &'a UdpSocket>,
         timeout_ms: i32,
         accepts: &mut Vec<u64>,
     ) -> io::Result<(Vec<u64>, bool)> {
@@ -151,6 +152,9 @@ impl PollSet {
                 .iter()
                 .map(|(socket, _)| watch(&**socket, true, false)),
         );
+        // These are borrowed only while the worker waits. Never put a
+        // managed listener or wake hint in the follower/token namespace.
+        fds.extend(managed.map(|socket| watch(socket, true, false)));
         let signal = self.signal.as_ref();
         let wake_index = fds.len();
         if let Some(signal) = signal {
@@ -287,7 +291,13 @@ impl ConnectionReactor {
         }
         // Standalone connectors without a worker loop perform a zero-time probe.
         let mut poll = self.snapshot(false);
-        let (ready, _) = poll.wait(std::iter::empty(), std::iter::empty(), 0, &mut Vec::new())?;
+        let (ready, _) = poll.wait(
+            std::iter::empty(),
+            std::iter::empty(),
+            std::iter::empty(),
+            0,
+            &mut Vec::new(),
+        )?;
         poll.clear();
         self.finish_poll(poll, &ready)?;
         Ok(ready)
@@ -304,12 +314,42 @@ impl ConnectionReactor {
 }
 
 impl Connector {
-    /// Called after interest maintenance. Return TCP listener tokens in the
-    /// worker's vector. Dispatch consumes the connection tokens after
-    /// control handling. Return whether a shared UDP queue woke a follower.
+    // Reserve the ordinary in-process signal outside the configured source
+    // pools before a module can cause an implicit ephemeral allocation.
+    pub(crate) fn reserve_managed_signal(
+        &self,
+        bind: impl FnOnce() -> io::Result<UdpSocket>,
+    ) -> io::Result<()> {
+        let mut reactor = self.reactor.lock().unwrap_or_else(|p| p.into_inner());
+        let backend = reactor.backend()?;
+        if backend.signal.is_none() {
+            let socket = bind()?;
+            socket.connect(socket.local_addr()?)?;
+            backend.signal = Some(Arc::new(Signal {
+                socket,
+                pending: AtomicBool::new(false),
+            }));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn wait_windows_into<'a>(
         &self,
         listeners: impl Iterator<Item = (u64, &'a TcpListener)>,
+        timeout_ms: i32,
+        accepts: &mut Vec<u64>,
+    ) -> io::Result<bool> {
+        self.wait_windows_managed(listeners, std::iter::empty(), timeout_ms, accepts)
+    }
+
+    /// Called after interest maintenance. Return TCP listener tokens in the
+    /// worker's vector. Dispatch consumes the connection tokens after
+    /// control handling. Return whether a shared UDP queue woke a follower.
+    pub(crate) fn wait_windows_managed<'a>(
+        &self,
+        listeners: impl Iterator<Item = (u64, &'a TcpListener)>,
+        managed: impl Iterator<Item = &'a UdpSocket>,
         timeout_ms: i32,
         accepts: &mut Vec<u64>,
     ) -> io::Result<bool> {
@@ -318,8 +358,13 @@ impl Connector {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .snapshot(true);
-        let (ready, follower_ready) =
-            poll.wait(listeners, self.windows_udp_receivers(), timeout_ms, accepts)?;
+        let (ready, follower_ready) = poll.wait(
+            listeners,
+            self.windows_udp_receivers(),
+            managed,
+            timeout_ms,
+            accepts,
+        )?;
         // A concurrent cancellation may have closed the last application
         // owner. Drop pins before locking. Dispatch rechecks each token.
         poll.clear();

@@ -53,6 +53,8 @@ pub(crate) struct Target {
 #[cfg(any(test, target_os = "linux", windows))]
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Handoff {
+    /// Plain UDP occupies its original control index but has no CID routes.
+    pub quic: bool,
     pub label: u64,
     /// Empty for a dedicated queue. Otherwise the same ordered list,
     /// including self, is installed in each reader of this queue.
@@ -770,6 +772,9 @@ impl super::Connector {
         #[cfg(windows)] outbox: &Arc<Outbox>,
     ) {
         for ((_, socket), plan) in self.udp.iter().zip(plans) {
+            if !plan.quic {
+                continue;
+            }
             socket.install_relay(Relay::new(
                 plan,
                 peers.clone(),
@@ -980,6 +985,7 @@ mod upgrade_tests {
     fn connector(label: u64, external: Vec<UpgradeTarget>) -> super::super::Connector {
         planned_connector(
             Handoff {
+                quic: true,
                 #[cfg(target_os = "linux")]
                 group: None,
                 label,
@@ -1017,11 +1023,29 @@ mod upgrade_tests {
     }
 
     #[test]
+    fn plain_udp_control_entry_never_creates_a_quic_relay() {
+        let worker = planned_connector(
+            Handoff {
+                quic: false,
+                #[cfg(target_os = "linux")]
+                group: None,
+                label: 7,
+                shared: vec![],
+                previous: vec![],
+                external: vec![],
+            },
+            Arc::new(LocalPeers),
+        );
+        assert!(worker.udp[0].1.relay().is_none());
+    }
+
+    #[test]
     fn only_a_shared_windows_listener_advertises_reduced_request_credit() {
         use super::super::{flows, wire_tests};
         for shared in [false, true] {
             let worker = planned_connector(
                 Handoff {
+                    quic: true,
                     #[cfg(target_os = "linux")]
                     group: None,
                     label: 7,
@@ -1063,6 +1087,7 @@ mod upgrade_tests {
         })));
         let worker = planned_connector(
             Handoff {
+                quic: true,
                 #[cfg(target_os = "linux")]
                 group: None,
                 label: 8,
@@ -1113,6 +1138,7 @@ mod upgrade_tests {
         let observer = Arc::downgrade(&tx);
         let worker = planned_connector(
             Handoff {
+                quic: true,
                 #[cfg(target_os = "linux")]
                 group: None,
                 label: 8,
@@ -1381,6 +1407,7 @@ mod upgrade_tests {
         let external_fd = Arc::downgrade(&external);
         let worker = planned_connector(
             Handoff {
+                quic: true,
                 group: None,
                 label: 9,
                 shared: vec![],

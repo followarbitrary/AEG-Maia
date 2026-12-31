@@ -114,6 +114,9 @@ impl PeerDirectory for PeerTable {
 }
 
 const CONTROL_TOKEN: u64 = 0;
+#[cfg(target_os = "linux")]
+pub(super) const MANAGED_TOKEN: u64 =
+    crate::platform::NETWORK_TAG - crate::ipc::MAX_COLLECTION_ITEMS as u64 - 1;
 
 // WSAPoll cannot watch the eight mailbox pipes. During a burst of network
 // events, avoid probing every pipe again immediately after an empty scan.
@@ -204,6 +207,7 @@ pub(super) struct Listeners {
     pub(super) tls: crate::net::tls::TlsContextManager,
     pub(super) tcp: Vec<(ListenerBinding, TcpListener)>,
     pub(super) udp: Vec<(ListenerBinding, UdpSocket)>,
+    pub(super) managed: Option<super::udp::Start>,
     pub(super) handoff: Vec<crate::net::quic::Handoff>,
     pub(super) upgrade_inbox: Option<Channel>,
 }
@@ -349,6 +353,17 @@ pub(super) fn run(
     // active generation intact. Only a later ownership grant enables EPOLLIN.
     #[cfg(target_os = "linux")]
     ctx.connector.register_udp(&poller, UDP_TOKEN)?;
+    let managed_layout = listeners.managed.as_ref().map(|s| s.layout.clone());
+    let mut udp_access = incarnation;
+    let mut dormant = None;
+    let mut managed = listeners
+        .managed
+        .map(|start| super::udp::Runtime::new(start, registry, &ctx, udp_access))
+        .transpose()?;
+    #[cfg(target_os = "linux")]
+    if let Some(runtime) = &managed {
+        runtime.watch(&poller)?;
+    }
     for (started, module) in registry.modules().iter().enumerate() {
         if let Err(error) = module.start(&ctx) {
             module.stop(&ctx);
@@ -462,6 +477,114 @@ pub(super) fn run(
                         ctx.accepting.store(true, Ordering::Release);
                         outgoing.push_back(Wire::Activated);
                     }
+                    Wire::StopManagedUdp(access) if access == udp_access => {
+                        if let (Some(runtime), Some(layout)) =
+                            (managed.take(), managed_layout.as_ref())
+                        {
+                            dormant = runtime.suspend(
+                                layout,
+                                #[cfg(target_os = "linux")]
+                                &poller,
+                            );
+                        }
+                        outgoing.push_back(Wire::ManagedUdpStopped(access));
+                    }
+                    Wire::RegistryResume {
+                        access,
+                        epoch,
+                        through,
+                        pid,
+                        token,
+                    } if !draining && access == udp_access => {
+                        let renew = (|| -> Result<()> {
+                            #[cfg(target_os = "linux")]
+                            let channel = {
+                                if !token.is_empty() {
+                                    return Err("unexpected UDP pipe name".into());
+                                }
+                                Channel::from_owned(packet.fd.ok_or("missing registry descriptor")?)
+                            };
+                            #[cfg(windows)]
+                            let channel = Channel::connect(&token, pid)?;
+                            let runtime = managed.as_mut().ok_or("missing UDP runtime")?;
+                            runtime.relink(
+                                super::udp_channel::UdpChannel::new(channel, pid),
+                                epoch,
+                                through,
+                                #[cfg(target_os = "linux")]
+                                &poller,
+                            )?;
+                            Ok(())
+                        })();
+                        if let Err(e) = renew {
+                            ctx.logger.report(
+                                Level::Warn,
+                                "worker",
+                                format_args!("registry renewal failed: {e}"),
+                            );
+                            if let (Some(runtime), Some(layout)) =
+                                (managed.take(), managed_layout.as_ref())
+                            {
+                                dormant = runtime.suspend(
+                                    layout,
+                                    #[cfg(target_os = "linux")]
+                                    &poller,
+                                );
+                            }
+                            outgoing.push_back(Wire::ManagedUdpStopped(access));
+                        }
+                    }
+                    Wire::RestoreManagedUdp {
+                        previous,
+                        access,
+                        pid,
+                        token,
+                    } if !draining
+                        && managed.is_none()
+                        && previous == udp_access
+                        && access > previous =>
+                    {
+                        udp_access = access;
+                        let restart = (|| -> Result<super::udp::Runtime> {
+                            let layout = managed_layout
+                                .clone()
+                                .ok_or("missing managed listener plan")?;
+                            let sockets = dormant.take().ok_or("missing sealed listeners")?;
+                            #[cfg(target_os = "linux")]
+                            let registry_channel = {
+                                if !token.is_empty() {
+                                    return Err("unexpected Linux UDP pipe name".into());
+                                }
+                                Channel::from_owned(
+                                    packet.fd.ok_or("missing UDP restore descriptor")?,
+                                )
+                            };
+                            #[cfg(windows)]
+                            let registry_channel = Channel::connect(&token, pid)?;
+                            let start = super::udp::Start {
+                                layout,
+                                sockets,
+                                channel: super::udp_channel::UdpChannel::new(registry_channel, pid),
+                                #[cfg(target_os = "linux")]
+                                inherited: Vec::new(),
+                            };
+                            let runtime = super::udp::Runtime::new(start, registry, &ctx, access)?;
+                            #[cfg(target_os = "linux")]
+                            runtime.watch(&poller)?;
+                            Ok(runtime)
+                        })();
+                        match restart {
+                            Ok(runtime) => managed = Some(runtime),
+                            Err(error) => {
+                                ctx.logger.report(
+                                    Level::Warn,
+                                    "worker",
+                                    format_args!("managed UDP reinstallation failed: {error}"),
+                                );
+                                outgoing.push_back(Wire::ManagedUdpStopped(access));
+                            }
+                        }
+                    }
                     Wire::UdpOwnership(true) if awaiting_udp => {
                         ctx.connector.grant_udp(
                             None,
@@ -534,6 +657,14 @@ pub(super) fn run(
                         }
                         awaiting_udp = matches!(message, Wire::QuitAwaitUdp);
                         draining = true;
+                        drop(dormant.take());
+                        // Release UDP authority before module-specific drains.
+                        if let Some(mut runtime) = managed.take() {
+                            runtime.detach(
+                                #[cfg(target_os = "linux")]
+                                &poller,
+                            );
+                        }
                         #[cfg(target_os = "linux")]
                         if let Some(inbox) = &upgrade_inbox {
                             poller.set_readable(inbox.as_raw_fd(), UPGRADE_TOKEN, true)?;
@@ -576,6 +707,51 @@ pub(super) fn run(
                 }
                 Ok(())
             })?;
+            let managed_busy = match &mut managed {
+                Some(runtime) => match runtime.step(
+                    #[cfg(target_os = "linux")]
+                    &poller,
+                ) {
+                    Ok(busy) => busy,
+                    Err(error) => {
+                        if let Some(epoch) = runtime.lost(
+                            #[cfg(target_os = "linux")]
+                            &poller,
+                        ) {
+                            outgoing.push_back(Wire::RegistryLost {
+                                access: udp_access,
+                                epoch,
+                            });
+                            ctx.logger.report(
+                                Level::Warn,
+                                "worker",
+                                format_args!(
+                                    "UDP registry disconnected access={udp_access}: {error}"
+                                ),
+                            );
+                        } else {
+                            // Protocol failures require an independent stop
+                            // proof. Never renew a malformed custody stream.
+                            ctx.logger.report(
+                                Level::Warn,
+                                "worker",
+                                format_args!("managed UDP detached access={udp_access}: {error}"),
+                            );
+                            if let (Some(runtime), Some(layout)) =
+                                (managed.take(), managed_layout.as_ref())
+                            {
+                                dormant = runtime.suspend(
+                                    layout,
+                                    #[cfg(target_os = "linux")]
+                                    &poller,
+                                );
+                            }
+                        }
+                        false
+                    }
+                },
+                None => false,
+            };
             if let Some((index, file)) = &pending_log {
                 if ctx.logger.try_replace_file(*index, file)? {
                     outgoing.push_back(Wire::LogReopened {
@@ -670,6 +846,8 @@ pub(super) fn run(
             }
             #[cfg(target_os = "linux")]
             ctx.connector.udp_readiness(UDP_TOKEN, &ready_tokens);
+            #[cfg(target_os = "linux")]
+            ready_tokens.retain(|token| *token != MANAGED_TOKEN);
             ready_tokens.retain(|token| *token < UDP_TOKEN);
             if !draining && ctx.accepting.load(Ordering::Acquire) {
                 acceptor.dispatch(
@@ -724,12 +902,18 @@ pub(super) fn run(
             }
             // epoll uses whole milliseconds. Round up, retaining the existing 10ms
             // module-tick cap; due maintenance/callback backlog must not sleep at all.
-            let timeout = if registry.modules().iter().any(|m| m.has_pending_work()) {
+            let timeout = if managed_busy || registry.modules().iter().any(|m| m.has_pending_work())
+            {
                 Duration::ZERO
             } else {
                 // Retry an in-flight log swap promptly after a busy writer
                 // releases the file, without spinning on a slow write.
-                let limit = if pending_log.is_some() { 1 } else { 10 };
+                let limit = if pending_log.is_some() || managed.as_ref().is_some_and(|m| m.prompt())
+                {
+                    1
+                } else {
+                    10
+                };
                 ctx.timers.next_timeout(Duration::from_millis(limit))
             };
             let timeout_ms = timeout.as_nanos().div_ceil(1_000_000).min(10) as i32;
@@ -747,6 +931,7 @@ pub(super) fn run(
                 // WSAPoll cannot watch a pipe. Don't let a coarse Winsock
                 // timeout delay an ownership grant or a queued burst of ACKs.
                 let timeout_ms = if timeout_ms > 0
+                    && managed.is_none()
                     && (shared_wait
                         || waiting_for_udp
                         || pending_relay
@@ -770,7 +955,26 @@ pub(super) fn run(
                 // A follower wakes on the first UDP packet even before the
                 // pipe is active. If the reader stalls, level readiness must
                 // not keep an otherwise idle follower spinning on that packet.
-                if acceptor.wait_windows(&ctx.connector, timeout_ms, &mut ready_tokens)? {
+                // A managed listener shares the wait with the per-process
+                // UDP hint socket. Publish sleep and recheck the ready sets
+                // before yielding, with a bounded timeout for lost hints.
+                let sleeping = timeout_ms > 0;
+                let timeout_ms = if sleeping && managed.as_mut().is_some_and(|m| !m.prepare_wait())
+                {
+                    0
+                } else {
+                    timeout_ms
+                };
+                let result = acceptor.wait_windows(
+                    &ctx.connector,
+                    managed.iter().flat_map(|m| m.wait_sockets()),
+                    timeout_ms,
+                    &mut ready_tokens,
+                );
+                if let Some(runtime) = managed.as_mut().filter(|_| sleeping) {
+                    runtime.finish_wait();
+                }
+                if result? {
                     last_shared = Some(Instant::now());
                 }
                 ready_tokens.extend([CONTROL_TOKEN, NETWORK_TOKEN]);

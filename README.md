@@ -132,12 +132,13 @@ SLOT   PID  GENERATION  INCARNATION  STATE   QUIESCED
 | `draining_generations` | 正在排空且仍有 worker 尚未回收的代号。优雅停止时也包含正在退出的活跃代。 |
 | `configured_workers`、`restarting_slots` | 当前配置的目标 worker 数和等待补拉的 slot 列表。 |
 | `workers` | 每个尚未回收的进程都有 `pid`、`slot`、`generation`、`incarnation`、`state`、`quiesced`。同一 slot 补拉后，`incarnation` 会改变。 |
+| `managed_udp` | 仅启用[托管 UDP](docs/udp-sessions.md)时出现。包含交接阶段 `phase`、已确认服务和已停用的 Worker 数 `serving_readers`、`parked_readers`，以及已登记会话数 `registered_sessions` 和待释放数 `pending_releases`。新增分区覆盖、原 PID 重装、停用回收、损失和超时计数，详见[观测字段](docs/udp-sessions.md#观察交接)。 |
 | `reload_in_progress` | 正在执行或等待排空名额的重载命令，无重载时为 `null`。 |
 | `last_reload` | 最近一次已完成的重载，初始为 `null`。包含完成序号 `sequence`、时间 `completed_at_unix_ms`、命令 `command`、结果 `result`、候选代 `generation` 和原因摘要 `reason`。 |
 
-worker 从 `starting` 进入 `ready`。候选 worker 已确认激活但整代尚未提交时显示 `activated`，提交后显示 `active`。进入 `draining` 后，表格中的 `QUIESCED` 为 `yes`（JSON 中为 `true`）表示已确认停止接收新连接，已有连接仍可继续。终止中、等待退出和控制通道故障分别显示 `terminating`、`exiting`、`failed`。
+worker 从 `starting` 进入 `ready`。候选 worker 已确认激活但整代尚未提交时显示 `activated`，提交并确认服务后显示 `active`。托管 UDP 暂停、恢复或已独立停用期间也可能显示 `activated`，此时结合 `managed_udp` 判断。进入 `draining` 后，表格中的 `QUIESCED` 为 `yes`（JSON 中为 `true`）表示已确认停止接收新连接，已有连接仍可继续。终止中、等待退出和控制通道故障分别显示 `terminating`、`exiting`、`failed`。
 
-**确认重载结果**　重载命令是异步的。可在发送前记下 `master_pid` 和 `last_reload.sequence`，再查询同一 master 的新完成记录。`success` 表示已提交新代，`skipped` 表示配置未变，`rejected` 表示拒绝，`rolled_back` 表示候选代回滚，`cancelled` 表示停止时取消。没有分配候选代时 `generation` 为 `null`。重复信号可能合并，并发请求也可能被拒绝，序号仅按完成顺序递增。具体错误见 master 日志。
+**确认重载结果**　重载命令是异步的。可在发送前记下 `master_pid` 和 `last_reload.sequence`，再查询同一 master 的新完成记录。`success` 表示已提交新代且托管 UDP 读者已确认服务，`degraded` 表示已提交但有托管 UDP 读者被停用，`skipped` 表示配置未变，`rejected` 表示拒绝，`rolled_back` 表示候选代回滚，`cancelled` 表示停止时取消。没有分配候选代时 `generation` 为 `null`。重复信号可能合并，并发请求也可能被拒绝，序号仅按完成顺序递增。具体错误见 master 日志。
 
 查询使用本机专用通道。Linux 上，查询端和 master 须使用相同的有效 UID，位于相同的 PID 命名空间和网络命名空间，双方 PID 均大于 1。Windows 要求同一登录会话。PID 文件未加锁、master 版本不支持查询、响应超时或查询中发生 PID 切换时，命令以非零状态退出，错误写入标准错误。热升级后只显示新 master 管理的 worker，重载记录从头开始。Rust 调用方可使用 [`aeg_maia::process::status`](src/process/status.rs)。
 
@@ -174,7 +175,9 @@ Linux 上的对应命令如下。
 2. 新 worker 完成初始化、注册监听并全部确认激活。旧 master 等待原 UDP 接收方确认停读，双方确认 PID 锁交接后更新 PID，新 worker 开始接收。以旧日志的 `binary upgrade committed`、新日志的 `active generation=1` 和 PID 变化确认成功，再检查业务健康。后续控制命令和再次升级指向新 master。
 3. 旧 worker 执行各模块的 `quiesce`，继续处理在途请求。TCP 交接瞬间两边可能短暂同时 accept。旧配置的 `drain_timeout_ms` 和 `kill_timeout_ms` 仍生效，排空期限为 0 时旧进程可能长期存在。各 master 单独计算排空代数。
 
-**UDP 与 HTTP/3**　交接间隙由原套接字的内核队列暂存数据报，提交前失败会恢复旧接收方。普通 UDP 每个地址只有一个接收方，后续数据报交给新 worker，模块私有会话状态不会迁移。自定义模块仍可用旧句柄发送最后的响应，完整重启前需等待持有该端口的旧 worker 退出。
+**普通 UDP 多 Worker 和会话连续性**　模块可选择 Linux 多队列、Windows 同代并发接收，或由 Core 托管会话。采用托管策略时，兼容的配置重载可保留上游 socket、源端口和后端，后续数据报和迟到的响应由新代处理。以上新增策略仅支持同一 master 下的 reload，启用时会拒绝二进制 upgrade。详见[接入与运维](docs/udp-sessions.md)、[R4 设计与复审](docs/udp/maia-udp-review.md#实现复审)、[Linux 十万会话压测](docs/udp/linux-performance.md)和[Windows 直收验收](docs/udp/windows-udp-feasibility.md)。
+
+**UDP 与 HTTP/3**　交接间隙由原套接字的内核队列暂存数据报，提交前失败会恢复旧接收方。默认策略 `PlainSingle` 每个地址只有一个接收方，后续数据报交给新 worker，模块私有会话状态不会迁移。自定义模块仍可用旧句柄发送最后的响应，完整重启前需等待持有该端口的旧 worker 退出。
 
 HTTP/3 可由[多个 worker 同址接收](docs/quic-workers.md#二进制热升级)。Linux 按地址和队列编号接管整组 UDP 套接字。单队列沿用原升级帧，多队列要求接管程序支持扩展帧，旧程序会拒绝接管。Windows 沿用一个共享队列。升级时可调整 worker 数量，多个 worker 可以共享同一队列。升级和配置重载都不改变已绑定的队列数。如果 `http3_receive_queues` 高于已有队列数，需完整重启。
 
@@ -309,7 +312,7 @@ Linux 和 Windows 上多个 worker 共享 TCP 监听时，每个 worker 从每�
 
 模块通过 Maia 接口使用 socket。这个约束由模块开发者遵守，Core 不提供 OS 级的插件隔离。所有注册模块默认参与生命周期，分别决定自己的业务是否已排空。
 
-普通 UDP 监听按地址轮流分配给本代 worker，每个地址同时只有一个接收方。HTTP/3 使用[多 Worker 分流](docs/quic-workers.md)。Linux 首次绑定时为每个 worker 建立独立接收队列，单地址且资源允许时会为热扩容预留队列。可用 `modules.http.http3_receive_queues` 指定初始队列数下限。扩容超出已有队列数时，多个 worker 可共享同一队列。Windows 使用共享接收和进程间转交。新连接按路径分配，已建立的连接按服务端连接 ID 返回原 worker。HTTP/3 支持[连接迁移、NAT 重绑定与可选的 0-RTT](modules/http/README.md#连接迁移nat-重绑定与-0-rtt)。模块接入方式见[生命周期契约](docs/module-assembly.md#必须遵守的-fork--生命周期契约)。
+默认策略将普通 UDP 监听按地址轮流分配给本代 worker，每个地址同时只有一个接收方。显式选择并发接收或托管会话时，多个 worker 可以直接收包。HTTP/3 使用[多 Worker 分流](docs/quic-workers.md)。Linux 首次绑定时为每个 worker 建立独立接收队列，单地址且资源允许时会为热扩容预留队列。可用 `modules.http.http3_receive_queues` 指定初始队列数下限。扩容超出已有队列数时，多个 worker 可共享同一队列。Windows 使用共享接收和进程间转交。新连接按路径分配，已建立的连接按服务端连接 ID 返回原 worker。HTTP/3 支持[连接迁移、NAT 重绑定与可选的 0-RTT](modules/http/README.md#连接迁移nat-重绑定与-0-rtt)。模块接入方式见[生命周期契约](docs/module-assembly.md#必须遵守的-fork--生命周期契约)。
 
 HTTP 可以按监听配置协议、TLS 和路由。
 
@@ -477,7 +480,7 @@ sequenceDiagram
 - [TCP 接收](src/process/acceptor.rs)使用 Winsock 的 `SOMAXCONN_HINT(4096)` 请求监听队列容量，提供程序不支持时回退到原来的 1024 参数。实际队列容量由系统决定。
 - [Windows 进程入口](src/process/windows.rs)为每次启动创建独立的本机消息管道，双方检查内核报告的对端 PID。master 把 worker 加入带 `KILL_ON_JOB_CLOSE` 的 Job Object 后才发送启动数据，master 异常退出时由系统清理已加入的进程。宿主需要允许创建子进程并加入该作业。
 - Windows worker 以相同参数重新进入程序，按传入的 v11 Init 快照构建模块变量表、打开共享映射。配置文件日志时，worker 通过 `DuplicateHandle` 复制 master 已打开的日志句柄并核对文件身份。外部改名后，补拉进程仍沿用 master 当前持有的文件。执行 `-s reopen` 可切换到原路径下的新文件。worker 不读取配置 TOML。自定义宿主需要让同一命令行再次进入 `aeg_maia::run` 或 `aeg_maia::process::upgrade` 并构造等价的注册表。环境变量 `AEG_MAIA_WORKER_BOOTSTRAP` 由核心保留。
-- [Windows 平台层](src/platform/windows.rs)在 Init 前传送该 worker 的监听声明、peer 目录、已确认退出记录及日志句柄信息。启动元数据最多 256 KiB，另有至多 4096 个目标进程专用 Winsock 记录。TCP 和 UDP 监听由 master 绑定，通过 `WSADuplicateSocketW` 交给指定 worker。TCP 共享接收，普通 UDP 每个地址只有一个接收方，HTTP/3 支持同地址多 worker。
+- [Windows 平台层](src/platform/windows.rs)在 Init 前传送该 worker 的监听声明、peer 目录、已确认退出记录及日志句柄信息。启动元数据最多 256 KiB，另有至多 4096 个目标进程专用 Winsock 记录。TCP 和 UDP 监听由 master 绑定，通过 `WSADuplicateSocketW` 交给指定 worker。TCP 共享接收，默认策略 `PlainSingle` 每个地址只有一个接收方，HTTP/3 支持同地址多 worker。
 - [网络循环](src/net/reactor_windows.rs)通过 WSAPoll 等待监听、连接和后台线程唤醒。每轮最多派发 64 条连接。全量轮询发现至少 128 条连接就绪时，最多保留后续 3 个完整批次的连接编号。随后每轮按当前订阅的读写事件复查一批，超时设为 0，同时检查监听、UDP 和后台唤醒。网络等待上限为 10 ms。
 - [worker](src/process/worker.rs) 每轮优先处理控制管道。正常接收业务时，若首次检查 [peer 邮箱](src/peer/windows.rs)未读到消息，100 微秒内可跳过重复检查，该轮网络等待上限降到 1 ms。一次用完 16 次接收机会时，下一轮零等待。启动和排空期间每轮均检查邮箱。master 通过命名事件接收控制命令，每轮检查各 worker 管道，等待上限 20 ms。这些是等待参数，实际响应时间还受系统调度和回调影响。
 - [共享区](src/memory/shared/windows.rs)由分页文件支持，master 在换代期间保留映射与互斥量。Windows 用 `WAIT_ABANDONED` 识别持锁线程异常终止，业务区仍需修复后调用 `make_consistent`。每个 worker 的直连邮箱有 8 个本机管道实例，忙时发送方收到 `WouldBlock`。

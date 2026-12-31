@@ -10,8 +10,8 @@ use std::sync::Arc;
 /// Maximum complete binary IPC frame size, including its codec header.
 pub const MAX_PACKET: usize = crate::ipc::MAX_FRAME_SIZE;
 
-// More than one descriptor is invalid. Space for several lets us explicitly
-// collect/close extras; Linux closes undisclosed descriptors on MSG_CTRUNC.
+// Control messages permit at most one descriptor. The dedicated UDP
+// registry can receive this many. Linux closes excess rights on MSG_CTRUNC.
 const CONTROL_FDS: usize = 16;
 const MANAGED_SIGNALS: [i32; 7] = [
     libc::SIGHUP,
@@ -117,6 +117,13 @@ impl Channel {
         self.send_encoded(frame.bytes(), &[])
     }
 
+    pub(crate) fn send_registry(&self, bytes: &[u8], descriptors: &[RawFd]) -> io::Result<()> {
+        if descriptors.len() > CONTROL_FDS || bytes.is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.send_encoded(bytes, descriptors)
+    }
+
     fn send_encoded(&self, bytes: &[u8], descriptors: &[RawFd]) -> io::Result<()> {
         if bytes.len() > MAX_PACKET {
             return Err(io::Error::new(
@@ -138,7 +145,12 @@ impl Channel {
         &self,
     ) -> io::Result<Option<Received<crate::ipc::ControlMessage>>> {
         self.recv_with(Some(|message| {
-            matches!(message, crate::ipc::ControlMessage::ReopenLog(_))
+            matches!(
+                message,
+                crate::ipc::ControlMessage::ReopenLog(_)
+                    | crate::ipc::ControlMessage::RestoreManagedUdp { .. }
+                    | crate::ipc::ControlMessage::RegistryResume { .. }
+            )
         }))
     }
 
@@ -146,13 +158,32 @@ impl Channel {
         &self,
         allow_lost_fd: Option<fn(&T) -> bool>,
     ) -> io::Result<Option<Received<T>>> {
+        Ok(self
+            .recv_many(allow_lost_fd, 1)?
+            .map(|(message, mut fds)| Received {
+                message,
+                fd: fds.pop(),
+            }))
+    }
+
+    pub(crate) fn recv_registry<T: crate::ipc::Packet>(
+        &self,
+    ) -> io::Result<Option<(T, Vec<OwnedFd>)>> {
+        self.recv_many(None, CONTROL_FDS)
+    }
+
+    fn recv_many<T: crate::ipc::Packet>(
+        &self,
+        allow_lost_fd: Option<fn(&T) -> bool>,
+        limit: usize,
+    ) -> io::Result<Option<(T, Vec<OwnedFd>)>> {
         // Take the buffers out while decoding: a custom Packet::decode may
         // itself receive another packet without aliasing the current frame.
         let mut buffers = RECEIVE_BUFFERS.take().unwrap_or_else(|| ReceiveBuffers {
             bytes: vec![0; MAX_PACKET],
             control: control_buffer(CONTROL_FDS),
         });
-        let result = self.recv_into(&mut buffers, allow_lost_fd);
+        let result = self.recv_into(&mut buffers, allow_lost_fd, limit);
         RECEIVE_BUFFERS.set(Some(buffers));
         result
     }
@@ -161,7 +192,8 @@ impl Channel {
         &self,
         buffers: &mut ReceiveBuffers,
         allow_lost_fd: Option<fn(&T) -> bool>,
-    ) -> io::Result<Option<Received<T>>> {
+        limit: usize,
+    ) -> io::Result<Option<(T, Vec<OwnedFd>)>> {
         let ReceiveBuffers { bytes, control } = buffers;
         loop {
             let mut iov = libc::iovec {
@@ -192,7 +224,7 @@ impl Channel {
             }
             // Adopt all installed descriptors BEFORE validating anything else.
             // Every error path then closes them, including decode and EOF errors.
-            let mut descriptors = collect_descriptors(&header)?;
+            let descriptors = collect_descriptors(&header)?;
             let truncation = header.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC);
             if truncation != 0 {
                 if let Some(allowed) = allow_lost_fd.filter(|_| {
@@ -203,12 +235,12 @@ impl Channel {
                 }) {
                     let message = T::decode(&bytes[..length as usize])?;
                     if allowed(&message) {
-                        return Ok(Some(Received { message, fd: None }));
+                        return Ok(Some((message, descriptors)));
                     }
                 }
                 return Err(invalid_data("truncated IPC packet or ancillary data"));
             }
-            if descriptors.len() > 1 {
+            if descriptors.len() > limit {
                 return Err(invalid_data("IPC packet contains more than one descriptor"));
             }
             if length == 0 {
@@ -223,10 +255,7 @@ impl Channel {
                     "IPC packet descriptor count does not match received descriptors",
                 ));
             }
-            return Ok(Some(Received {
-                message,
-                fd: descriptors.pop(),
-            }));
+            return Ok(Some((message, descriptors)));
         }
     }
 }

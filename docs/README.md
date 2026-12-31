@@ -14,6 +14,7 @@
 | [HTTP 配置](../modules/http/README.md#最小配置) | [多协议共存与 ALPN](../modules/http/README.md#多协议共存与-alpn) · [虚拟主机与独立站点](../modules/http/README.md#虚拟主机与独立站点) · [分监听配置示例](config-examples.md) · [配置与换代](../README.md#配置与换代) |
 | [PROXY protocol](proxy-protocol.md) | TCP 入站自动识别 v1 和 v2 · 地址替换与 HTTP 授信 · 上游版本与连接复用 |
 | [HTTP 九阶段执行引擎](http-phase-engine.md) | [启用和换代](http-phase-engine.md#启用和换代) · [模块初始化](http-phase-engine.md#初始化和资源所有权) · [阶段与结果](http-phase-engine.md#阶段与结果) · [HTTP/3 原流排空](http-phase-engine.md#http3-旧流如何完成) |
+| [普通 UDP 会话交接](udp-sessions.md) | 接收策略、请求关联、预发租约和故障恢复 · [R4 设计与复审](udp/maia-udp-review.md#实现复审) · [Windows 直收验收](udp/windows-udp-feasibility.md) |
 | [Worker 进程配置](worker-process.md) | CPU 亲和性、Linux 降权和资源硬限制 · [HTTP/3 多 Worker 分流](quic-workers.md) |
 | [TLS 与协议适配](tls.md) | [生成测试证书](tls.md#装配与运行) · [出站 TLS](tls.md#出站-tls) · [入站 mTLS 与 SNI](inbound-tls.md) · [HTTP/3 入站](tls.md#http3-入站-tls) |
 | [WebSocket 服务端](../modules/http/README.md#websocket-服务端) | [反向代理与连接复用](../modules/http/README.md#websocket-反向代理) · [出站 TLS](tls.md#出站-tls) · [并发流与容量](../modules/http/README.md#http-容量规划) |
@@ -24,6 +25,7 @@
 
 | 想查什么 | 报告与定位 | 数据 |
 |---|---|---|
+| 普通 UDP 十万会话连续重载 | [Linux 容量、尾延迟与调度采样](udp/linux-performance.md) | [分档记录和逐代数据](udp/linux-evidence.txt) |
 | 共享内存、分片和 HTTP 锁等待 | [Linux ARM64 微基准和真实请求](benchmarks/shared-memory/README.md) | [六轮进程对照](benchmarks/shared-memory/runs.csv) · [十二轮上游调度](benchmarks/shared-memory/upstream.csv) |
 | bj-02 上的小文件、503 和截止波动 | [静态文件](http-static.md) · [选择速率](http-static.md#http-static-bj-parameters) · [准入与 EOF](http-static.md#http-static-bj-optimized) · [sendfile](http-static.md#http-static-bj-sendfile) | [静态文件各批次](benchmarks/static/) |
 | 20 万 RPS 持续 15 秒时请求在哪里等待 | [Linux 分机反代](http-proxy-linux.md) · [逐请求链路](http-proxy-linux.md#http-proxy-chain-linux) · [worker 限批](http-proxy-linux.md#http-proxy-recovery-linux) · [Nginx](http-proxy-linux.md#http-proxy-nginx-linux) | [分段记录](benchmarks/proxy/chain/) · [配对复测](benchmarks/proxy/recovery/) |

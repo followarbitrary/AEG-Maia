@@ -8,14 +8,15 @@
 //! shared layout planning from the master's snapshot. Constructors, `name`, registration,
 //! `validate`, `validate_and_declare_tls`, `client_tls_policies`,
 //! `register_variables`, `validate_variables`, `listeners`,
-//! `udp_listeners`, `is_quic_listener`, `quic_receive_queues`, `shared_regions`
+//! `udp_listeners`, `udp_policy`, `is_quic_listener`, `quic_receive_queues`, `shared_regions`
 //! and `shared_zones` are pure declaration
 //! operations: they MUST NOT create threads or sockets, initialize threaded
 //! runtimes, or leave any lock held across fork. Validation and requirement
 //! planning must not acquire runtime resources or mutate live worker state.
 //! Names and declarations must remain stable for a given configuration.
 //!
-//! Create business state and other worker-local resources only in `start`.
+//! Create business state and other worker-local resources in [`Module::start`]
+//! or, for managed UDP listeners, in [`Module::udp_handler`].
 //! Modules declare TCP and UDP listeners through [`Module::listeners`] and
 //! [`Module::udp_listeners`]. The master manages the sockets across generations.
 //! Accepted TCP connections arrive through `on_connection`. Worker-local outbound sockets are
@@ -71,8 +72,9 @@ pub trait PeerDirectory: Send + Sync {
 ///
 /// The core owns all listener descriptors. Workers dispatch accepted TCP
 /// connections to [`Module::on_connection`] and provide assigned UDP handles
-/// through [`crate::net::Connector::udp_listener`] or a core QUIC endpoint
-/// via [`crate::net::Connector::quic_server`]. Module state and this
+/// through [`crate::net::Connector::udp_listeners`] or a core QUIC endpoint
+/// via [`crate::net::Connector::quic_server`]. Managed UDP listeners are
+/// driven by the core and call [`crate::net::udp::Handler`]. Module state and this
 /// context are process-private and must never be stored in shared mmap.
 pub struct WorkerContext {
     pub slot: usize,
@@ -110,6 +112,33 @@ pub struct WorkerContext {
     /// Bounded, nonblocking direct messages to another worker's module.
     /// Separate from the master control channel; retry WouldBlock explicitly.
     pub peer_transport: Arc<dyn crate::peer::PeerTransport>,
+}
+
+/// Receive and ownership policy of one non-QUIC UDP listener.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum UdpPolicy {
+    /// A single socket assigned to one worker.
+    #[default]
+    PlainSingle,
+    /// A fixed Linux SO_REUSEPORT group. Each queue has exactly one reader.
+    PlainGroup(usize),
+    /// Concurrent readers of one exclusively bound Windows socket.
+    SharedConcurrent,
+    /// The core drives the sockets and preserves session ownership across reloads.
+    Managed(crate::net::udp::ManagedUdp),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum UdpReceivePlan {
+    Plain(UdpPolicy),
+    Quic(QuicReceiveQueues),
+}
+
+impl UdpReceivePlan {
+    #[cfg(any(target_os = "linux", windows, test))]
+    pub(crate) fn supports_upgrade(&self) -> bool {
+        matches!(self, Self::Plain(UdpPolicy::PlainSingle) | Self::Quic(_))
+    }
 }
 
 /// Initial Linux SO_REUSEPORT group size for a module's QUIC listeners.
@@ -218,6 +247,25 @@ pub trait Module: Send + Sync {
     /// [`crate::net::Connector::quic_server`]. Poll in bounded worker ticks.
     fn udp_listeners(&self, _config: &Config) -> Result<Vec<ListenerSpec>, String> {
         Ok(vec![])
+    }
+
+    /// Select a policy by module-local listener name. With
+    /// [`UdpPolicy::PlainGroup`], consume every assigned socket through
+    /// [`crate::net::Connector::udp_listeners`]. QUIC listeners must leave
+    /// this at the default and use [`Self::quic_receive_queues`].
+    fn udp_policy(&self, _config: &Config, _name: &str) -> Result<UdpPolicy, String> {
+        Ok(UdpPolicy::PlainSingle)
+    }
+
+    /// Construct the handler without opening resources. Configuration
+    /// preflight checks its schema and drops it. Each assigned worker
+    /// constructs its own instance before module startup.
+    fn udp_handler(
+        &self,
+        _config: &Config,
+        _name: &str,
+    ) -> Result<Box<dyn crate::net::udp::Handler>, String> {
+        Err("managed UDP requires a handler".into())
     }
 
     /// Opt this UDP listener into multi-worker QUIC dispatch. Only declare
@@ -453,9 +501,15 @@ impl Registry {
         let reserved: usize = udp
             .iter()
             .filter_map(|(_, policy)| match policy {
-                Some(QuicReceiveQueues::AtLeast(count)) => {
+                UdpReceivePlan::Quic(QuicReceiveQueues::AtLeast(count))
+                | UdpReceivePlan::Plain(UdpPolicy::PlainGroup(count)) => {
                     Some(count.div_ceil(config.process.workers.max(1)))
                 }
+                UdpReceivePlan::Plain(UdpPolicy::SharedConcurrent) => Some(1),
+                UdpReceivePlan::Plain(UdpPolicy::Managed(plan)) => Some(
+                    plan.receive_queues()
+                        .div_ceil(config.process.workers.max(1)),
+                ),
                 _ => None,
             })
             .sum();
@@ -464,9 +518,19 @@ impl Registry {
                 "too many UDP queues for handoff ({reserved} reserved per worker)"
             ));
         }
+        // A single hot partition can hold all sessions for its listener.
+        // Worker zero receives every managed listener. Reserve a readiness
+        // set per listener and one custody channel across them all.
+        let managed = udp.iter().fold(0u64, |sum, (_, policy)| match policy {
+            UdpReceivePlan::Plain(UdpPolicy::Managed(plan)) => {
+                sum.saturating_add(plan.max_sessions as u64 + 1)
+            }
+            _ => sum,
+        });
         // Include the worker control channel, direct mailbox, poller and
         // one accepted connection. Actual log and inherited FDs vary.
-        let needed = (tcp + reserved + 4) as u64;
+        let needed =
+            managed.saturating_add((tcp + reserved + 4 + usize::from(managed != 0)) as u64);
         if reserved != 0
             && config
                 .process
@@ -475,7 +539,7 @@ impl Registry {
                 .is_some_and(|limit| limit < needed)
         {
             return Err(format!(
-                "process.worker_limits.nofile needs at least {needed} for the requested QUIC receive queues"
+                "process.worker_limits.nofile needs at least {needed} for the requested UDP receive queues"
             ));
         }
         Ok(())
@@ -494,34 +558,75 @@ impl Registry {
             .map_err(|error| format!("UDP {error}"))
     }
 
-    /// A missing policy denotes a plain datagram listener. Ask each QUIC
-    /// module once, even when it declares many addresses.
+    /// Preserve declaration order. Ask each QUIC module for its queue count
+    /// once, even when it declares many addresses.
     pub(crate) fn udp_receive_plan(
         &self,
         config: &Config,
-    ) -> Result<Vec<(ListenerBinding, Option<QuicReceiveQueues>)>, String> {
+    ) -> Result<Vec<(ListenerBinding, UdpReceivePlan)>, String> {
         let mut policies = Vec::new();
         let bindings = self
             .plan_listeners(|module| {
                 let specs = module.udp_listeners(config)?;
                 let mut policy = None;
                 for spec in &specs {
+                    let plain = module.udp_policy(config, &spec.name)?;
                     if !module.is_quic_listener(&spec.name) {
-                        policies.push(None);
+                        match &plain {
+                            UdpPolicy::PlainGroup(count) => {
+                                if !(1..=256).contains(count) {
+                                    return Err(
+                                        "plain UDP queue count must be between 1 and 256".into()
+                                    );
+                                }
+                                if !cfg!(target_os = "linux") {
+                                    return Err("plain UDP queue groups require Linux".into());
+                                }
+                            }
+                            UdpPolicy::SharedConcurrent if !cfg!(windows) => {
+                                return Err(
+                                    "concurrent shared UDP reception requires Windows".into()
+                                );
+                            }
+                            UdpPolicy::Managed(plan) => plan.validate(config)?,
+                            _ => {}
+                        }
+                        policies.push(UdpReceivePlan::Plain(plain));
                         continue;
                     }
-                    if policy.is_none() {
+                    if plain != UdpPolicy::PlainSingle {
+                        return Err(format!(
+                            "listener {:?} cannot combine QUIC with an ordinary UDP policy",
+                            spec.name
+                        ));
+                    }
+                    let queues = if let Some(queues) = policy {
+                        queues
+                    } else {
                         let queues = module.quic_receive_queues(config)?;
                         queues
                             .validate()
                             .map_err(|e| format!("QUIC receive queue count {e}"))?;
                         policy = Some(queues);
-                    }
-                    policies.push(policy);
+                        queues
+                    };
+                    policies.push(UdpReceivePlan::Quic(queues));
                 }
                 Ok(specs)
             })
             .map_err(|error| format!("UDP {error}"))?;
+        // Leases may be quarantined without any live socket. Check all
+        // declarations, even listeners from other modules and protocols.
+        for policy in &policies {
+            if let UdpReceivePlan::Plain(UdpPolicy::Managed(plan)) = policy {
+                if let Some(binding) = bindings.iter().find(|b| plan.conflicts(b.address)) {
+                    return Err(format!(
+                        "UDP listener {}::{} ({}) overlaps a managed UDP source pool",
+                        binding.module, binding.name, binding.address
+                    ));
+                }
+            }
+        }
         Ok(bindings.into_iter().zip(policies).collect())
     }
 
@@ -639,6 +744,7 @@ impl Registry {
                 });
             }
         }
+        crate::net::udp::zones(self, config, &mut plan)?;
         Ok(plan)
     }
 
@@ -1295,6 +1401,110 @@ mod tests {
                 .contains("worker_limits.nofile")
         );
         check(2, 4, Some(200)).unwrap();
+    }
+
+    #[test]
+    fn udp_policy_checks_platform_purpose_and_cross_module_source_leases() {
+        struct Declared(&'static str, &'static str, UdpPolicy, bool);
+        impl Module for Declared {
+            fn name(&self) -> &str {
+                self.0
+            }
+            fn udp_listeners(&self, _: &Config) -> Result<Vec<ListenerSpec>, String> {
+                Ok(vec![listener("rx", self.1)])
+            }
+            fn udp_policy(&self, _: &Config, name: &str) -> Result<UdpPolicy, String> {
+                assert_eq!(name, "rx");
+                Ok(self.2.clone())
+            }
+            fn is_quic_listener(&self, _: &str) -> bool {
+                self.3
+            }
+        }
+        let check = |policy, quic| {
+            let mut registry = Registry::new();
+            registry
+                .register(Arc::new(Declared("plain", "127.0.0.1:9000", policy, quic)))
+                .unwrap();
+            registry.udp_receive_plan(&Config::default())
+        };
+        assert!(
+            check(UdpPolicy::PlainSingle, false).unwrap()[0]
+                .1
+                .supports_upgrade()
+        );
+        assert!(
+            check(UdpPolicy::PlainSingle, true).unwrap()[0]
+                .1
+                .supports_upgrade()
+        );
+        assert!(
+            check(UdpPolicy::PlainGroup(4), true)
+                .unwrap_err()
+                .contains("QUIC")
+        );
+        for count in [0, 257, usize::MAX] {
+            assert!(check(UdpPolicy::PlainGroup(count), false).is_err());
+        }
+        assert_eq!(
+            check(UdpPolicy::PlainGroup(4), false).is_ok(),
+            cfg!(target_os = "linux")
+        );
+        assert_eq!(
+            check(UdpPolicy::SharedConcurrent, false).is_ok(),
+            cfg!(windows)
+        );
+        let mut registry = Registry::new();
+        let plan = crate::net::udp::ManagedUdp::default();
+        let mut cfg = Config::default();
+        cfg.process.workers = 1;
+        let needed = (plan.max_sessions + plan.receive_queues + 6) as u64;
+        registry
+            .register(Arc::new(Declared(
+                "proxy",
+                "127.0.0.1:9000",
+                UdpPolicy::Managed(plan),
+                false,
+            )))
+            .unwrap();
+        cfg.process.worker_limits.nofile = Some(needed - 1);
+        assert!(
+            registry
+                .validate_listener_plan(&cfg)
+                .unwrap_err()
+                .contains("nofile")
+        );
+        cfg.process.worker_limits.nofile = Some(needed);
+        registry.validate_listener_plan(&cfg).unwrap();
+        for (address, valid) in [
+            ("127.0.0.1:20000", false),
+            ("0.0.0.0:20000", false),
+            ("127.0.0.2:20000", true),
+            ("127.0.0.1:9001", true),
+        ] {
+            let mut registry = Registry::new();
+            registry
+                .register(Arc::new(Declared(
+                    "other",
+                    address,
+                    UdpPolicy::PlainSingle,
+                    true,
+                )))
+                .unwrap();
+            registry
+                .register(Arc::new(Declared(
+                    "proxy",
+                    "127.0.0.1:9000",
+                    UdpPolicy::Managed(Default::default()),
+                    false,
+                )))
+                .unwrap();
+            let plan = registry.udp_receive_plan(&Config::default());
+            assert_eq!(plan.is_ok(), valid, "{address}");
+            if let Ok(plan) = plan {
+                assert!(!plan[1].1.supports_upgrade());
+            }
+        }
     }
 
     #[test]

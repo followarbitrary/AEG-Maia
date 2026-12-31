@@ -79,12 +79,37 @@ fn check(rc: libc::c_int, operation: &str) -> Result<()> {
     Ok(())
 }
 
+// Both preflights run single-threaded. Linux 6.2+ reports the open-FD
+// bitmap population as the directory size. This is not an atomic snapshot
+// against concurrent open/close. Always resample before the next fork.
+pub(super) fn descriptor_budget_used() -> io::Result<usize> {
+    const FDS: &str = "/proc/self/fd";
+    let size = std::fs::metadata(FDS)
+        .ok()
+        .filter(|m| m.is_dir())
+        .map(|m| m.len());
+    count_with_reserve(size, || {
+        // The directory is itself open throughout enumeration.
+        std::fs::read_dir(FDS)?.try_fold(0, |n, entry| entry.map(|_| n + 1))
+    })
+}
+
+fn count_with_reserve(
+    size: Option<u64>,
+    scan: impl FnOnce() -> io::Result<usize>,
+) -> io::Result<usize> {
+    match size {
+        Some(n) if n > 0 => Ok(usize::try_from(n).unwrap_or(usize::MAX).saturating_add(1)),
+        _ => scan(),
+    }
+}
+
 fn set_limits(limits: WorkerLimits) -> Result<()> {
     if let Some(nofile) = limits.nofile {
         // The inherited listeners and mailbox are already open. Reserve at
         // least an epoll descriptor and room to accept a connection. Include
         // the temporary directory descriptor as a conservative extra slot.
-        let needed = std::fs::read_dir("/proc/self/fd")?.count() as u64 + 2;
+        let needed = (descriptor_budget_used()? as u64).saturating_add(2);
         if nofile < needed {
             return Err(format!(
                 "process.worker_limits.nofile needs at least {needed}, got {nofile}"
@@ -150,6 +175,21 @@ fn drop_credentials(WorkerCredentials { uid, gid }: WorkerCredentials) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fd_budget_keeps_directory_reserve_and_falls_back_on_old_procfs() {
+        assert_eq!(
+            count_with_reserve(Some(100_000), || panic!("unexpected FD walk")).unwrap(),
+            100_001
+        );
+        for missing in [Some(0), None] {
+            assert_eq!(count_with_reserve(missing, || Ok(8)).unwrap(), 8);
+            assert!(
+                count_with_reserve(missing, || Err(io::ErrorKind::PermissionDenied.into()))
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn only_cross_uid_supervision_requires_effective_kill_capability() {

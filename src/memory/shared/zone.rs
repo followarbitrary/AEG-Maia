@@ -305,26 +305,63 @@ impl Region {
     }
     /// Only atomics can ever borrow this interval. The region retains the map.
     pub fn atomic(&self, shard: usize, offset: usize) -> io::Result<&AtomicU64> {
-        let layout = &self.memory.inner.layout.regions[self.index];
-        if self.spec().kind != LayoutKind::Atomic
-            || shard >= layout.shards
-            || offset % align_of::<AtomicU64>() != 0
-            || offset > layout.bytes - size_of::<AtomicU64>()
-        {
+        if offset % size_of::<AtomicU64>() != 0 {
             return Err(invalid("invalid shared atomic offset"));
         }
-        // SAFETY: checked aligned word in a permanently atomic-only, zeroed
-        // payload. No mutable byte access is possible, even via legacy paths.
+        self.atomic_words(shard)?
+            .get(offset / size_of::<AtomicU64>())
+            .ok_or_else(|| invalid("invalid shared atomic offset"))
+    }
+
+    /// Borrow exactly one atomic payload. The caller supplies publication
+    /// ordering for compound values. No header or neighbouring shard is exposed.
+    #[inline]
+    pub(crate) fn atomic_words(&self, shard: usize) -> io::Result<&[AtomicU64]> {
+        let layout = &self.memory.inner.layout.regions[self.index];
+        if self.spec().kind != LayoutKind::Atomic || shard >= layout.shards {
+            return Err(invalid("invalid shared atomic offset"));
+        }
+        // SAFETY: Layout::zones reserves each aligned shard inside this
+        // mapping, with a nonzero whole number of u64 words. Offsets and
+        // capacity come only from that private layout. Atomic zones never
+        // permit mutable byte access. The Region keeps the mapping alive.
         Ok(unsafe {
-            &*self
-                .memory
-                .inner
-                .mapping
-                .as_ptr()
-                .add(layout.data + shard * layout.stride + offset)
-                .cast()
+            std::slice::from_raw_parts(
+                self.memory
+                    .inner
+                    .mapping
+                    .as_ptr()
+                    .add(layout.data + shard * layout.stride)
+                    .cast(),
+                layout.bytes / size_of::<AtomicU64>(),
+            )
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn atomic_words_are_limited_to_the_selected_shard() {
+    let zones = [
+        ZoneSpec::atomic("words", 24).sharded(2),
+        ZoneSpec::raw("raw", 24),
+    ];
+    let bytes = SharedMemory::minimum_zone_bytes(&zones).unwrap();
+    let shared = Arc::new(SharedMemory::create_with_zones(bytes, &zones).unwrap());
+    let region = shared.region("words").unwrap();
+    assert!(shared.region("raw").unwrap().atomic_words(0).is_err());
+    drop(shared);
+    let words = region.atomic_words(1).unwrap();
+    assert_eq!(words.len(), 3);
+    words[2].store(42, Ordering::Release);
+    assert_eq!(region.atomic(1, 16).unwrap().load(Ordering::Acquire), 42);
+    assert_eq!(
+        region.atomic_words(0).unwrap()[2].load(Ordering::Relaxed),
+        0
+    );
+    assert!(region.atomic(1, 17).is_err());
+    assert!(region.atomic(1, 24).is_err());
+    assert!(region.atomic_words(2).is_err());
 }
 
 impl RegionGuard<'_> {

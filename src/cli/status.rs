@@ -70,11 +70,33 @@ fn summary(out: &mut impl Write, snapshot: &RuntimeStatus) -> io::Result<()> {
         snapshot.reload_in_progress.map_or("-", command)
     )?;
 
+    if let Some(udp) = &snapshot.managed_udp {
+        writeln!(
+            out,
+            "Managed UDP           {:?}, serving={}, parked={}, registered={}, releasing={}, partitions={}/{}, reinstalled={}, expired_parked={}, losses={}, loss_rollbacks={}, duplicates={}, stop_timeouts={}, registry_reconnects={}, partition_repairs={}",
+            udp.phase,
+            udp.serving_readers,
+            udp.parked_readers,
+            udp.registered_sessions,
+            udp.pending_releases,
+            udp.serving_partitions,
+            udp.expected_partitions,
+            udp.reinstalled_readers,
+            udp.expired_parked_sessions,
+            udp.detected_losses,
+            udp.loss_rollbacks,
+            udp.duplicate_registrations,
+            udp.stop_timeouts,
+            udp.registry_reconnects,
+            udp.partition_repairs
+        )?;
+    }
     let Some(last) = &snapshot.last_reload else {
         return writeln!(out, "Last reload           -");
     };
     let result = match last.result {
         ReloadResult::Success => "success",
+        ReloadResult::Degraded => "degraded",
         ReloadResult::Skipped => "skipped",
         ReloadResult::Rejected => "rejected",
         ReloadResult::RolledBack => "rolled_back",

@@ -138,9 +138,10 @@ impl Acceptor {
         })
     }
     #[cfg(windows)]
-    pub(super) fn wait_windows(
-        &self,
+    pub(super) fn wait_windows<'a>(
+        &'a self,
         connector: &crate::net::Connector,
+        managed: impl Iterator<Item = &'a std::net::UdpSocket>,
         timeout_ms: i32,
         ready_tokens: &mut Vec<u64>,
     ) -> io::Result<bool> {
@@ -150,7 +151,7 @@ impl Acceptor {
             .enumerate()
             .filter(|(_, l)| l.registered)
             .map(|(i, l)| (i as u64 + 1, l.socket.as_ref().unwrap()));
-        connector.wait_windows_into(listeners, timeout_ms, ready_tokens)
+        connector.wait_windows_managed(listeners, managed, timeout_ms, ready_tokens)
     }
 
     pub(super) fn activate(&mut self, #[cfg(target_os = "linux")] poller: &Poller) -> Result<()> {

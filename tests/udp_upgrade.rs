@@ -12,7 +12,7 @@ fn main() {
 mod runtime {
     use aeg_maia::{
         config::Config,
-        module::{Module, Registry, WorkerContext},
+        module::{Module, Registry, UdpPolicy, WorkerContext},
         net::{DatagramSocket, ListenerSpec},
         process::{self, Control},
     };
@@ -38,6 +38,60 @@ mod runtime {
         address: SocketAddr,
         secondary: Option<SocketAddr>,
         socket: OnceLock<DatagramSocket>,
+    }
+
+    // Exercise the actual declaration, supervisor and worker bootstrap paths.
+    // Include the receiving process in each reply, without a peer relay.
+    struct GroupProbe {
+        address: SocketAddr,
+        sockets: OnceLock<Vec<DatagramSocket>>,
+    }
+
+    impl Module for GroupProbe {
+        fn name(&self) -> &str {
+            "probe"
+        }
+
+        fn udp_listeners(&self, _: &Config) -> Result<Vec<ListenerSpec>, String> {
+            Ok(vec![ListenerSpec {
+                name: "echo".into(),
+                address: self.address,
+            }])
+        }
+
+        fn udp_policy(&self, _: &Config, _: &str) -> Result<UdpPolicy, String> {
+            #[cfg(target_os = "linux")]
+            return Ok(UdpPolicy::PlainGroup(8));
+            #[cfg(windows)]
+            return Ok(UdpPolicy::SharedConcurrent);
+        }
+
+        fn start(&self, ctx: &WorkerContext) -> Result<(), String> {
+            let local: Vec<_> = ctx.connector.udp_listeners(self.name(), "echo").collect();
+            assert!(local.iter().all(|s| !s.is_receiving()));
+            #[cfg(target_os = "linux")]
+            assert_eq!(local.len(), 8 / ctx.config.process.workers);
+            #[cfg(windows)]
+            assert_eq!(local.len(), 1);
+            self.sockets.set(local).unwrap();
+            Ok(())
+        }
+
+        fn tick(&self, ctx: &WorkerContext) -> Result<(), String> {
+            for socket in self.sockets.get().unwrap() {
+                for _ in 0..8 {
+                    match socket.recv_from(&mut [0; 1]) {
+                        Ok((_, peer)) => {
+                            let reply = format!("{} {}", ctx.generation, std::process::id());
+                            socket.send_to(reply.as_bytes(), peer).unwrap();
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+            }
+            Ok(())
+        }
     }
 
     impl Module for Probe {
@@ -183,7 +237,10 @@ mod runtime {
             secondary: Option<SocketAddr>,
         ) -> Self {
             let mut command = Command::new(std::env::current_exe().unwrap());
-            if matches!(version, "broken" | "renamed") {
+            if matches!(
+                version,
+                "broken" | "renamed" | "group-upgrade" | "from-group"
+            ) {
                 command.stderr(fs::File::create(dir.join("rejection.log")).unwrap());
             }
             #[cfg(target_os = "linux")]
@@ -237,20 +294,115 @@ mod runtime {
         }
     }
 
+    fn check_plain_group(dir: &Path, address: SocketAddr) {
+        let pid = dir.join("aeg-maia.pid");
+        let configure = |workers| {
+            fs::write(
+                dir.join("maia.toml"),
+                format!("[process]\nworkers={workers}\n"),
+            )
+            .unwrap();
+        };
+        configure(2);
+        // Keep ephemeral client ports disjoint from the listener until spawn.
+        let reservation = UdpSocket::bind(address).unwrap();
+        let clients: Vec<_> = (0..192)
+            .map(|_| {
+                let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+                client.set_nonblocking(true).unwrap();
+                client
+            })
+            .collect();
+        drop(reservation);
+        let mut master = Master::spawn(dir, "group", address, None);
+        wait("plain UDP group master", || {
+            assert!(master.0.try_wait().unwrap().is_none());
+            process::is_master_running(&pid).then_some(())
+        });
+        for (generation, workers) in [(1, 2), (2, 1), (3, 2), (4, 4), (5, 8)] {
+            if generation > 1 {
+                configure(workers);
+                process::control(&pid, Control::Reload).unwrap();
+            }
+            let mut readers = std::collections::BTreeSet::new();
+            let mut replies = vec![(None, 0usize); clients.len()];
+            let prefix = format!("{generation} ");
+            wait("all plain UDP readers", || {
+                assert!(master.0.try_wait().unwrap().is_none());
+                for client in &clients {
+                    client.send_to(b"?", address).unwrap();
+                }
+                for (i, client) in clients.iter().enumerate() {
+                    let mut bytes = [0; 64];
+                    while let Ok((n, peer)) = client.recv_from(&mut bytes) {
+                        assert_eq!(peer, address);
+                        if let Some(pid) = std::str::from_utf8(&bytes[..n])
+                            .unwrap()
+                            .strip_prefix(&prefix)
+                        {
+                            let reader = pid.parse::<u32>().unwrap();
+                            readers.insert(reader);
+                            let (owner, count) = &mut replies[i];
+                            let first = *owner.get_or_insert(reader);
+                            // The Linux queue remains fixed for this flow.
+                            // Windows readers may all receive the same flow.
+                            if cfg!(target_os = "linux") {
+                                assert_eq!(reader, first);
+                            }
+                            *count += 1;
+                        }
+                    }
+                }
+                (readers.len() == workers && replies.iter().all(|(_, n)| *n >= 2)).then_some(())
+            });
+            let active = process::status(&pid)
+                .unwrap()
+                .workers
+                .into_iter()
+                .filter(|w| {
+                    w.identity.generation == generation && w.state == process::WorkerState::Active
+                })
+                .map(|w| w.identity.pid as u32)
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(readers, active);
+            if generation == 1 {
+                assert!(!Master::spawn(dir, "from-group", address, None).exited_successfully());
+                let log = fs::read_to_string(dir.join("rejection.log")).unwrap();
+                assert!(log.contains("cannot transfer UDP"), "{log}");
+                assert_eq!(
+                    fs::read_to_string(&pid).unwrap().trim(),
+                    master.0.id().to_string()
+                );
+            }
+        }
+        process::control(&pid, Control::Stop).unwrap();
+        assert!(master.exited_successfully());
+        UdpSocket::bind(address).unwrap();
+    }
+
     pub fn run() {
         let mut args = std::env::args().skip(1);
         if args.next().as_deref() == Some("--master") {
             let version = args.next().unwrap();
-            let initial = version == "old";
+            let initial = matches!(version.as_str(), "old" | "group");
             let mut registry = Registry::new();
-            registry
-                .register(Arc::new(Probe {
-                    version,
-                    address: args.next().unwrap().parse().unwrap(),
-                    secondary: args.next().map(|arg| arg.parse().unwrap()),
-                    socket: OnceLock::new(),
-                }))
-                .unwrap();
+            if matches!(version.as_str(), "group" | "group-upgrade") {
+                registry
+                    .register(Arc::new(GroupProbe {
+                        address: args.next().unwrap().parse().unwrap(),
+                        sockets: OnceLock::new(),
+                    }))
+                    .unwrap();
+            } else {
+                registry
+                    .register(Arc::new(Probe {
+                        version,
+                        address: args.next().unwrap().parse().unwrap(),
+                        secondary: args.next().map(|arg| arg.parse().unwrap()),
+                        socket: OnceLock::new(),
+                    }))
+                    .unwrap();
+            }
             let config = Path::new("maia.toml");
             let result = if initial {
                 process::run(config, registry)
@@ -310,6 +462,10 @@ mod runtime {
         });
         let first = wait("initial UDP response", request);
         assert!(first.starts_with("old 1 "));
+        assert!(!Master::spawn(&dir.0, "group-upgrade", address, None).exited_successfully());
+        let rejection = fs::read_to_string(dir.0.join("rejection.log")).unwrap();
+        assert!(rejection.contains("grouped plain UDP"), "{rejection}");
+        assert_eq!(request().unwrap(), first);
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -404,5 +560,6 @@ mod runtime {
         if let Some(secondary) = secondary {
             UdpSocket::bind(secondary).unwrap();
         }
+        check_plain_group(&dir.0, address);
     }
 }

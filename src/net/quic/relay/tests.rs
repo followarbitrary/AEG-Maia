@@ -92,6 +92,7 @@ fn shared_queues_route_rebound_short_headers_by_cid_and_early_data_by_path() {
     let relay = |label| {
         Relay::new(
             Handoff {
+                quic: true,
                 #[cfg(target_os = "linux")]
                 group: None,
                 #[cfg(any(target_os = "linux", windows))]
@@ -156,7 +157,7 @@ fn shared_queues_route_rebound_short_headers_by_cid_and_early_data_by_path() {
 #[test]
 fn dedicated_queues_forward_by_cid_and_drain_inboxes_without_kernel_readiness() {
     let mailbox = Arc::new(Mailbox::default());
-    let sockets = crate::net::bind_quic_group("127.0.0.1:0".parse().unwrap(), 2).unwrap();
+    let sockets = crate::net::bind_udp_group("127.0.0.1:0".parse().unwrap(), 2).unwrap();
     let address = sockets[0].local_addr().unwrap();
     let binding = ListenerBinding {
         address,
@@ -167,6 +168,7 @@ fn dedicated_queues_forward_by_cid_and_drain_inboxes_without_kernel_readiness() 
         .with_udp_listeners(sockets.into_iter().map(|s| (binding.clone(), s)).collect());
     let mut plans: Vec<_> = (7..=8)
         .map(|label| Handoff {
+            quic: true,
             group: None,
             label,
             external: vec![],
@@ -240,7 +242,7 @@ fn dedicated_queues_forward_by_cid_and_drain_inboxes_without_kernel_readiness() 
 #[cfg(target_os = "linux")]
 #[test]
 fn drained_queue_still_relays_migrated_packets_until_its_sibling_drains() {
-    let sockets = crate::net::bind_quic_group("127.0.0.1:0".parse().unwrap(), 2).unwrap();
+    let sockets = crate::net::bind_udp_group("127.0.0.1:0".parse().unwrap(), 2).unwrap();
     let address = sockets[0].local_addr().unwrap();
     let activity =
         Arc::new(SharedMemory::create(SharedMemory::minimum_bytes(&[]).unwrap() + 8).unwrap());
@@ -257,6 +259,7 @@ fn drained_queue_still_relays_migrated_packets_until_its_sibling_drains() {
         let worker =
             Connector::new().with_udp_listeners(vec![(binding, socket.try_clone().unwrap())]);
         let mut plans = vec![Handoff {
+            quic: true,
             label: 11 + i as u64,
             group: None,
             shared: vec![],
@@ -310,6 +313,7 @@ fn previous_labels_precede_shared_routes_and_cannot_target_reused_slots() {
     let mailbox = Arc::new(Mailbox::default());
     let relay = Relay::new(
         Handoff {
+            quic: true,
             #[cfg(target_os = "linux")]
             group: None,
             #[cfg(any(target_os = "linux", windows))]
@@ -357,6 +361,7 @@ fn shared_reader_keeps_peer_and_upgrade_datagrams_on_their_own_channels() {
     let (tx, rx) = super::upgrade_tests::pair();
     let relay = Relay::new(
         Handoff {
+            quic: true,
             #[cfg(target_os = "linux")]
             group: None,
             label: 77,
@@ -452,6 +457,7 @@ fn shared_messages_group_by_peer_and_preserve_packet_boundaries() {
     let mailbox = Arc::new(Mailbox::default());
     let relay = Relay::new(
         Handoff {
+            quic: true,
             #[cfg(target_os = "linux")]
             group: None,
             #[cfg(any(target_os = "linux", windows))]
@@ -506,6 +512,7 @@ fn last_detach_releases_queued_packets_and_blocks_delayed_deliveries() {
     let mailbox = Arc::new(Mailbox::default());
     let relay = Relay::new(
         Handoff {
+            quic: true,
             #[cfg(target_os = "linux")]
             group: None,
             #[cfg(any(target_os = "linux", windows))]
@@ -570,6 +577,7 @@ fn shared_connector(queues: u64, mailbox: Arc<Mailbox>) -> Connector {
     connector.install_quic_handoff(
         (0..queues)
             .map(|i| Handoff {
+                quic: true,
                 #[cfg(target_os = "linux")]
                 group: None,
                 #[cfg(any(target_os = "linux", windows))]

@@ -304,14 +304,16 @@ impl DatagramSocket {
 
 impl Connector {
     /// Look up a plain UDP listener by module and local name. Returns None
-    /// for listeners assigned to another worker. For multi-worker QUIC, use
+    /// for listeners assigned to another worker and for core-managed sockets.
+    /// This returns only the first local queue. For a plain group, use
     /// [Self::udp_listeners] to include every receive queue.
     pub fn udp_listener(&self, module: &str, name: &str) -> Option<DatagramSocket> {
         self.udp_listeners(module, name).next()
     }
 
     /// All receive queues assigned to this worker for one declared UDP
-    /// listener. A shrink can place several QUIC queues on the same worker.
+    /// listener. A shrink can place several plain or QUIC queues on the same
+    /// worker. Poll each in bounded turns, in particular after a reload.
     pub fn udp_listeners(&self, module: &str, name: &str) -> impl Iterator<Item = DatagramSocket> {
         self.udp
             .iter()

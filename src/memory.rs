@@ -1695,6 +1695,10 @@ mod shared {
         pub fn atomic(&self, _shard: usize, _offset: usize) -> io::Result<&AtomicU64> {
             Err(unsupported())
         }
+        #[cfg(test)]
+        pub(crate) fn atomic_words(&self, _shard: usize) -> io::Result<&[AtomicU64]> {
+            Err(unsupported())
+        }
     }
     impl SharedMemory {
         pub fn accept_owner_pid(&self) -> Option<u32> {

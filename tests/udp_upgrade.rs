@@ -366,13 +366,17 @@ mod runtime {
                 .collect::<std::collections::BTreeSet<_>>();
             assert_eq!(readers, active);
             if generation == 1 {
-                assert!(!Master::spawn(dir, "from-group", address, None).exited_successfully());
-                let log = fs::read_to_string(dir.join("rejection.log")).unwrap();
-                assert!(log.contains("cannot transfer UDP"), "{log}");
-                assert_eq!(
-                    fs::read_to_string(&pid).unwrap().trim(),
-                    master.0.id().to_string()
-                );
+                // Repeat immediately to verify that the single Windows pipe
+                // delivers the refusal and becomes available for reuse.
+                for _ in 0..2 {
+                    assert!(!Master::spawn(dir, "from-group", address, None).exited_successfully());
+                    let log = fs::read_to_string(dir.join("rejection.log")).unwrap();
+                    assert!(log.contains("cannot transfer UDP"), "{log}");
+                    assert_eq!(
+                        fs::read_to_string(&pid).unwrap().trim(),
+                        master.0.id().to_string()
+                    );
+                }
             }
         }
         process::control(&pid, Control::Stop).unwrap();

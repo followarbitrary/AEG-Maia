@@ -303,6 +303,6 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 
 ### 平台验收范围
 
-Linux ARM64 已完成进程级交接与故障恢复回归。Windows 已经实现多进程从公共监听直接收包。共享转交测试和交叉编译无法替代 [Windows 原生验收](udp/windows-udp-feasibility.md#windows-原生测试)。目前没有 Windows 原生容量和吞吐结论。
+Linux ARM64 已完成进程级交接与故障恢复回归。Windows Server 2025 已通过[多进程直收、唤醒、分区重装和登记重连测试](udp/windows-udp-feasibility.md#windows-原生测试)。Windows 的十万会话容量、吞吐和尾延迟仍待实测。
 
 在 4 vCPU、10 GiB 的 Linux ARM64 虚拟机上，新旧版本各重载 24 次。分批退出与候选让出 CPU 后，64 包闭环窗口 P99 从 1393 降至 1355.5 µs，P99.9 从 2170.5 降至 1994.5 µs。含旧代退出的重载中位耗时增加 19.889 ms。完整的[容量预检](udp/linux-performance.md#容量预检)、[正式对照](udp/linux-performance.md#正式对照)和[复测步骤](udp/linux-performance.md#复测)在同一份 Linux 报告中。

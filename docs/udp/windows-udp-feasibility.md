@@ -6,7 +6,7 @@
 
 ## 实现与验证范围
 
-**验证状态。** 本轮 macOS 上的 38 个共享转交算法测试全部通过，其中并发收包与换权核账用例独立重复 100 轮。下列用例尚待 Windows 原生验证。生产吞吐和最坏饥饿时间需另行压测。
+**验证状态。** Windows Server 2025 已通过下列四项原生专项和托管会话进程回归。macOS 上的 38 个共享转交算法测试全部通过，其中并发收包与换权核账用例独立重复 100 轮。生产吞吐和最坏饥饿时间需另行压测。
 
 ### Managed 监听的接收和等待
 
@@ -28,7 +28,11 @@
 
 ### Windows 原生测试
 
-在安装了 Rust stable 和本机链接工具链的 Windows 主机上，从仓库根目录执行。运行账户需要能启动子进程、创建本地命名共享映射、按进程复制 Winsock socket 并使用 IPv4 回环 UDP。以下命令分别检查共享算法、内核直收、跨进程唤醒、单分区重装和组装进程回归。四个带 `--exact` 的原生用例各应显示一个顶层测试通过，不能把平台过滤后的零用例计作成功。最后一项是独立进程可执行程序，检查其退出码。
+[首次 Windows CI 日志](https://github.com/followarbitrary/AEG-Maia/actions/runs/52963337080/job/163981309287)记录了 `025a0fd` 在 Windows Server 2025、Rust 1.101.0 MSVC 上的结果。四项专项和 `udp_sessions` 通过。随后 `udp_upgrade` 检出拒绝原因丢失，旧 Master 发送拒绝帧后立即断开命名管道，未读数据可能被丢弃。
+
+[升级通道](../../src/process/upgrade/windows.rs)现将拒绝会话保留到客户端退出、出现异常输入或一秒期限届满。Master 在监督循环中非阻塞检查，期间不转移监听或更改接收权。[升级回归](../../tests/udp_upgrade.rs)连续两次发起不兼容升级，要求每次都收到明确的 UDP 拒绝原因，原 Master PID 保持不变，后续 reload 仍能完成。
+
+在安装了 Rust stable 和本机链接工具链的 Windows 主机上，从仓库根目录执行。运行账户需要能启动子进程、创建本地命名共享映射、按进程复制 Winsock socket 并使用 IPv4 回环 UDP。以下命令分别检查共享算法、内核直收、跨进程唤醒、单分区重装和组装进程回归。四个带 `--exact` 的原生用例各应显示一个顶层测试通过，不能把平台过滤后的零用例计作成功。最后两项为独立进程测试，分别检查其退出码。
 
 ```powershell
 cargo test --locked --lib net::udp::forward::tests::
@@ -37,6 +41,7 @@ cargo test --locked --lib net::udp::forward::windows::last_packet_and_returned_c
 cargo test --locked --lib net::udp::forward::windows::partition_repair_keeps_sibling_live_across_processes -- --exact --nocapture
 cargo test --locked --lib process::udp::journal::transport_tests::fresh_transfer_preserves_one_queued_reply_across_broken_transport -- --exact --nocapture
 cargo test --locked --test udp_sessions
+cargo test --locked --test udp_upgrade
 ```
 
 | [原生用例](../../src/net/udp/forward/windows.rs) | 检查内容与判据 |
@@ -57,7 +62,7 @@ cargo test --locked --test udp_sessions
 
 **接收模式和交接粒度分别配置。** 公共监听的收包单位始终是数据报。纯四层默认 Datagram，转交序号仅标识一次投递。Request 模式下由业务模块在 Owner 端解析边界、保存关联并恢复迟到响应。Session 传统排空不属于此处的同会话接管验证。
 
-每物理队列唯一读者继续约束 Linux。Windows 的互斥边界是接收代际和会话执行权。单一公共监听允许同代多读者，旧代和新代不得同时读取。多进程直收的公平性、吞吐和停读行为尚未在原生 Windows 验证。
+每物理队列唯一读者继续约束 Linux。Windows 的互斥边界是接收代际和会话执行权。单一公共监听允许同代多读者，旧代和新代不得同时读取。基础直收和交接已有原生回归，持续负载下的公平性、吞吐和停读窗口仍需单独测量。
 
 **R4 重点。** 旧代暂停只挡新读。交接中的读者、执行者和每条方向分别证明进度。每个 PID 安装本监听时取得独立 access_epoch，即使 PID、slot 和 incarnation 没有变化，重装也更换访问期。每个读者仍亲自调用 Winsock。一个会话只有一个能向上游发送、接收并回复客户端的 Owner。
 

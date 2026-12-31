@@ -165,10 +165,32 @@ impl Endpoint {
         };
         Ok(Self {
             listener,
+            refusal: None,
             source,
             offer: None,
             routes: Default::default(),
         })
+    }
+
+    pub(super) fn refuse(&mut self, session: Session, reason: Frame) {
+        // Session::drop disconnects the pipe and discards unread messages.
+        // Keep only this pipe alive until the client closes it or times out.
+        // There is no offer, so reload and normal service can still proceed.
+        if session.send(&reason, None).is_ok() {
+            self.refusal = Some((session, Instant::now() + Duration::from_secs(1)));
+        }
+    }
+
+    pub(super) fn accept_session(&mut self) -> Option<(Session, i32)> {
+        if self
+            .refusal
+            .as_ref()
+            .is_some_and(|(session, deadline)| Instant::now() < *deadline && session.is_idle())
+        {
+            return None;
+        }
+        self.refusal = None;
+        Session::accept(&self.listener)
     }
 }
 
@@ -510,8 +532,7 @@ impl Source {
                 return Err("binary upgrade timed out during listener transfer".into());
             }
             match self.channel.recv::<Transfer>() {
-                // DisconnectNamedPipe may discard a queued Busy before this
-                // client can read it. Report the refusal, not a bare EOF.
+                // The server may stop or expire a stalled greeting.
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
                     return Err(
                         "running master is busy, stopping, or cancelled binary upgrade".into(),

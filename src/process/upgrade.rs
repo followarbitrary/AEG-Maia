@@ -233,6 +233,8 @@ pub(super) struct Endpoint {
     pub(super) listener: Socket,
     #[cfg(windows)]
     listener: Rc<Channel>,
+    #[cfg(windows)]
+    refusal: Option<(windows::Session, Instant)>,
     pub(super) source: Option<Source>,
     offer: Option<Offer>,
     pub(super) routes: udp::Routes,
@@ -286,6 +288,11 @@ impl Endpoint {
 
     pub(super) fn busy(&self) -> bool {
         self.offer.is_some() || self.source.is_some()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn refuse(&mut self, channel: Channel, reason: Frame) {
+        let _ = channel.send(&reason, None);
     }
 }
 
@@ -789,7 +796,7 @@ impl Master {
             (Channel::from_owned(socket.into()), pid)
         };
         #[cfg(windows)]
-        let Some((channel, pid)) = windows::Session::accept(&self.upgrade.listener) else {
+        let Some((channel, pid)) = self.upgrade.accept_session() else {
             return;
         };
         let deadline =
@@ -800,7 +807,7 @@ impl Master {
             || self.deferred_reload.is_some()
             || self.upgrade.busy()
         {
-            let _ = channel.send(&Frame::Busy, None);
+            self.upgrade.refuse(channel, Frame::Busy);
             return;
         }
         if !self.bindings.supports_udp_upgrade()
@@ -811,7 +818,7 @@ impl Master {
         {
             // A draining or cancelled generation may still own references.
             // Never snapshot or revoke UDP ownership in this case.
-            let _ = channel.send(&Frame::UdpUnsupported, None);
+            self.upgrade.refuse(channel, Frame::UdpUnsupported);
             return;
         }
         self.settle_log_deadline();
@@ -827,7 +834,7 @@ impl Master {
                     "master",
                     format_args!("master: upgrade rejected: {error}"),
                 );
-                let _ = channel.send(&Frame::Busy, None);
+                self.upgrade.refuse(channel, Frame::Busy);
                 return;
             }
         };

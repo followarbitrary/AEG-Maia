@@ -1,6 +1,6 @@
 # 配置示例
 
-[examples/](../examples/) 只存放 TOML 配置。推荐用一个主文件声明监听，每个监听单独导入路由。复制时保留以下三个文件的相对目录结构。
+[examples/](../examples/) 只存放 TOML 配置。[Stream 四层代理](../modules/stream/README.md)使用独立的 [stream.toml](../examples/stream.toml)。HTTP 推荐用一个主文件声明监听，每个监听单独导入路由。复制时保留以下三个文件的相对目录结构。
 
 | 文件 | 配置内容 |
 | --- | --- |

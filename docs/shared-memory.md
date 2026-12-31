@@ -117,8 +117,11 @@ cargo test --locked --lib
 cargo test --locked --features runtime-tests --test shared_memory
 cargo test --locked --manifest-path modules/echo/Cargo.toml
 cargo test --locked --manifest-path modules/http/Cargo.toml
+cargo test --locked --manifest-path modules/stream/Cargo.toml
 cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default
 cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/https.toml --output-dir target/assembled/https
+cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/stream.toml --output-dir target/assembled/stream
+export AEG_MAIA_STREAM_TEST_BIN="$PWD/target/assembled/stream/target/debug/aeg-maia"
 export AEG_MAIA_TEST_BIN="$PWD/target/assembled/default/target/debug/aeg-maia"
 export AEG_MAIA_TLS_TEST_BIN="$PWD/target/assembled/https/target/debug/aeg-maia"
 cargo test --locked --features runtime-tests --all-targets

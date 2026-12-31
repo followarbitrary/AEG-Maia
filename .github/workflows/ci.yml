@@ -17,7 +17,7 @@ jobs:
         env:
           RUSTFLAGS: -Dwarnings
         run: |
-          for manifest in Cargo.toml modules/http/Cargo.toml modules/echo/Cargo.toml tools/maia-build/Cargo.toml; do
+          for manifest in Cargo.toml modules/http/Cargo.toml modules/echo/Cargo.toml modules/stream/Cargo.toml tools/maia-build/Cargo.toml; do
             cargo +1.85.0 check --locked --manifest-path "$manifest" --all-features
           done
       - uses: dtolnay/rust-toolchain@1.88.0
@@ -25,7 +25,7 @@ jobs:
         env:
           RUSTFLAGS: -Dwarnings
         run: |
-          for manifest in Cargo.toml modules/http/Cargo.toml modules/echo/Cargo.toml tools/maia-build/Cargo.toml; do
+          for manifest in Cargo.toml modules/http/Cargo.toml modules/echo/Cargo.toml modules/stream/Cargo.toml tools/maia-build/Cargo.toml; do
             cargo +1.88.0 check --locked --manifest-path "$manifest" --all-targets --all-features
           done
   test:
@@ -42,7 +42,7 @@ jobs:
       - name: Check independent packages
         shell: pwsh
         run: |
-          $manifests = @("Cargo.toml", "modules/http/Cargo.toml", "modules/echo/Cargo.toml", "tools/maia-build/Cargo.toml")
+          $manifests = @("Cargo.toml", "modules/http/Cargo.toml", "modules/echo/Cargo.toml", "modules/stream/Cargo.toml", "tools/maia-build/Cargo.toml")
           foreach ($manifest in $manifests) {
             cargo fmt --manifest-path $manifest -- --check
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -53,16 +53,21 @@ jobs:
             cargo clippy --locked --manifest-path $manifest --all-targets -- -D warnings
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-      - name: Build default assembly and run application regressions
+      - name: Build assemblies and run application regressions
         shell: pwsh
         run: |
           cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/https.toml --output-dir target/assembled/http-tls
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/stream.toml --output-dir target/assembled/stream
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $suffix = if ($IsWindows) { ".exe" } else { "" }
           $env:AEG_MAIA_TEST_BIN = Join-Path $PWD "target/assembled/default/target/debug/aeg-maia$suffix"
           $env:AEG_MAIA_TLS_TEST_BIN = Join-Path $PWD "target/assembled/http-tls/target/debug/aeg-maia$suffix"
+          $env:AEG_MAIA_STREAM_TEST_BIN = Join-Path $PWD "target/assembled/stream/target/debug/aeg-maia$suffix"
+          & $env:AEG_MAIA_STREAM_TEST_BIN check -c examples/stream.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --all-features --all-targets
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --locked --all-features --all-targets -- -D warnings

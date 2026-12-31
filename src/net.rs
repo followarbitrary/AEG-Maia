@@ -282,6 +282,7 @@ pub(super) struct ConnectionState {
     watch: Option<Arc<IoWatch>>,
     plain_interest: (bool, bool),
     plain_once: bool,
+    write_shutdown: bool,
     #[cfg(target_os = "linux")]
     read_drained: bool,
     #[cfg(target_os = "linux")]
@@ -322,7 +323,7 @@ impl ConnectionState {
         if self.terminal_edge {
             return false;
         }
-        if self.cancelled || self.failure.is_some() {
+        if self.cancelled || self.write_shutdown || self.failure.is_some() {
             return false;
         }
         let socket = match &mut self.transport {
@@ -450,6 +451,7 @@ impl Connection {
                 watch: None,
                 plain_interest: (false, false),
                 plain_once: false,
+                write_shutdown: false,
                 #[cfg(target_os = "linux")]
                 read_drained: false,
                 #[cfg(target_os = "linux")]
@@ -544,7 +546,7 @@ impl Connection {
             return;
         }
         state.plain_once = once;
-        let interest = (readable, writable);
+        let interest = (readable, writable && !state.write_shutdown);
         if state.plain_interest != interest {
             state.plain_interest = interest;
             state.changed();
@@ -578,6 +580,26 @@ impl Connection {
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?
             .tcp_socket()?
             .set_tcp_nodelay(enabled)
+    }
+    /// Finish the write half of a plain stream, keeping reads and their
+    /// readiness notifications active. Drain application buffers first.
+    /// Repeated calls are harmless. TLS streams require [`Self::send_close_notify`].
+    pub fn shutdown_write(&self) -> io::Result<()> {
+        let mut state = self.lock();
+        if state.write_shutdown {
+            return Ok(());
+        }
+        match &state.transport {
+            Some(Transport::Plain(socket)) => socket.shutdown(std::net::Shutdown::Write)?,
+            Some(Transport::Tls(_)) => return Err(io::ErrorKind::Unsupported.into()),
+            None => return Err(io::ErrorKind::NotConnected.into()),
+        }
+        state.write_shutdown = true;
+        if state.plain_interest.1 {
+            state.plain_interest.1 = false;
+            state.changed();
+        }
+        Ok(())
     }
     /// Create the per-connection TLS engine after admission using the
     /// worker's prepared server policy. No file access or registry lookup.
@@ -634,7 +656,7 @@ impl Connection {
         build: impl FnOnce(TransportSocket) -> io::Result<tls::TlsStream<TransportSocket>>,
     ) -> io::Result<()> {
         let mut state = self.lock();
-        if !matches!(state.transport, Some(Transport::Plain(_))) {
+        if state.write_shutdown || !matches!(state.transport, Some(Transport::Plain(_))) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "connection already upgraded or closed",
@@ -744,7 +766,9 @@ impl Connection {
         if tls {
             matches!(state.transport, Some(Transport::Tls(_))) && state.idle_transport()
         } else {
-            state.failure.is_none() && matches!(state.transport, Some(Transport::Plain(_)))
+            !state.write_shutdown
+                && state.failure.is_none()
+                && matches!(state.transport, Some(Transport::Plain(_)))
         }
     }
 

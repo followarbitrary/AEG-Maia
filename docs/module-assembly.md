@@ -7,7 +7,7 @@
 ## 1. 三层职责
 
 - **core**：根 [Cargo 清单](<../Cargo.toml>) 只提供 `aeg_maia` library，以及公共 `cli::main(make_registry: fn() -> Result<Registry, String>) -> std::process::ExitCode`；不反向依赖业务 crate，不内置 HTTP/Echo。Logging 是 core 内置服务，不需要注册。
-- **业务 crate**：[HTTP](<../modules/http/Cargo.toml>)（package `maia-module-http`）和 [Echo](<../modules/echo/Cargo.toml>)（package `maia-module-echo`）各自拥有 Cargo 清单、模块元数据和依赖；第三方模块也按相同协议接入。TLS 是核心通用网络能力，各协议模块在内部封装自己的配置与适配，不注册独立 TLS 业务模块。
+- **业务 crate**：[HTTP](<../modules/http/Cargo.toml>)（package `maia-module-http`）、[Stream](../modules/stream/README.md)（package `maia-module-stream`）和 [Echo](<../modules/echo/Cargo.toml>)（package `maia-module-echo`）各自拥有 Cargo 清单、模块元数据和依赖；第三方模块也按相同协议接入。TLS 是核心通用网络能力，各协议模块在内部封装自己的配置与适配，不注册独立 TLS 业务模块。
 - **前置工具**：[maia-build](<../tools/maia-build/Cargo.toml>) 是独立 crate。先读取显式选择，再在输出目录生成独立 workspace、应用 `Cargo.toml`、`src/main.rs` 和有序 `assembly.toml`，然后才让 Cargo 解析应用依赖图。它不修改根清单，不通过 `build.rs` 事后补业务依赖。
 
 生成的入口按选择顺序调用业务注册函数，再把 registry factory 交给公共 CLI。core 只处理 Registry 和生命周期；新增业务不需要在 core 写特殊分支、业务白名单或 feature 开关。
@@ -30,6 +30,7 @@ manifest = "../modules/echo/module.toml"
 - `manifest` 相对**计划文件所在目录**解析；`[[modules]]` 的出现顺序就是业务注册组顺序。
 - 工具不按名字排序、不做拓扑排序、不自动补业务模块。模块自己的 Rust 依赖仍由其 Cargo 清单声明、由 Cargo 解析；这不会自动把另一个 crate 的注册入口加入应用。
 - [HTTP-only 计划](<../builds/http-only.toml>) 只选择 HTTP；[core-only 计划](<../builds/core-only.toml>) 显式使用 `modules = []`。Logging 不出现在任何业务计划中。
+- [Stream 计划](../builds/stream.toml) 只注册 TCP/UDP 四层代理，可直接使用[独立配置示例](../examples/stream.toml)。
 - [HTTPS 计划](<../builds/https.toml>) 与 HTTP-only 一样只注册 HTTP。所有包含 HTTP 的构建均可在运行时[按监听配置协议和 TLS](../modules/http/README.md#按监听配置协议和-tls)。`[[modules.http.listeners]]` 和 `listen` 内联表中的 `versions` 数组可同时选择 `"v1"`、[`"v2"`](../modules/http/README.md#启用-http2) 和 [`"v3"`](../modules/http/README.md#启用-http3)。HTTP/3 使用核心的 QUIC v1 服务端和独立 UDP 监听，必须启用 TLS，无需新增注册组或依赖。[主配置](../examples/maia.toml)的 `OPTIONAL TLS` 段通过 `tls = true` 引用 `[modules.http.tls]`。需要独立证书的监听也可直接配置 `[modules.http.listeners.tls]`。证书配置见 [TLS 说明](tls.md)。
 - 必须给 `--plan` 或至少一个 `--module`；两种选择方式互斥。**没有参数不等于默认计划，也不自动启用全部模块。** 空业务应用使用 core-only 计划。
 - 一个注册入口可加入多个实例。Echo 的 `echo` / `echo_secondary` 是同一注册组；编译者只控制组与组的顺序，不承诺可拆开选择或重排组内实例。组内一致性由模块作者维护。
@@ -245,7 +246,7 @@ HTTP 可以通过 `phase_modules` 增删已编入的子模块实例、修改参�
 
 使用 DatagramSocket 的 UDP 监听由 master 控制接收权。`is_receiving()` 为 `false` 时读取返回 `WouldBlock`，仍可发送最后的数据报。重载提交后，master 收回冲突地址和普通 UDP 的旧代接收权。旧 QUIC 地址无人接手时，原 worker 继续接收在途数据，直至排空或新一代重新启用该地址。同一队列的所有旧接收方确认释放或退出后，新 worker 即可接收该队列，无需等其他队列交接。相同地址和模块的旧连接数据报经核心保留的 `core::quic` peer 目标直接交回所属 worker。正常退出时保留接收权，由模块在 `quiesce` 中停止接纳新业务，继续处理在途数据。
 
-新增普通 UDP 多读者和托管策略只支持配置重载。对支持二进制热升级的默认 UDP 和 QUIC 监听，升级会在提交前暂停 UDP 读取，回滚时恢复。模块应将 `WouldBlock` 视为暂时无数据，只有 `quiesce` 才表示进入排空。两端须保持每个 UDP 地址的模块名、协议用途和接收队列数一致。单队列升级帧只携带模块名，模块开发者须保证同一地址的协议用途不变。Linux 按地址和队列编号交接原有套接字。[多个 worker 共享接收队列](quic-workers.md#二进制热升级)时，仍按原连接的服务端 CID 选择转交目标。使用 Core QUIC 的模块通过专用通道接收原连接的数据报。普通 UDP 模块需自行处理跨进程的会话连续性。
+新增普通 UDP 多读者和托管策略只支持配置重载。对支持二进制热升级的默认 UDP 和 QUIC 监听，升级会在提交前暂停 UDP 读取，回滚时恢复。模块应将 `WouldBlock` 视为暂时无数据，只有 `quiesce` 才表示进入排空。两端须保持每个 UDP 地址的模块名、协议用途和接收队列数一致。单队列升级帧只携带模块名，模块开发者须保证同一地址的协议用途不变。Linux 按地址和队列编号交接原有套接字。[多个 worker 共享接收队列](quic-workers.md#二进制热升级)时，仍按原连接的服务端 CID 选择转交目标。使用 Core QUIC 的模块通过专用通道接收原连接的数据报。[Stream](../modules/stream/README.md) 通过托管 UDP 在兼容的配置重载中保留原上游套接字。
 
 模块通过 `Module::shared_zones` 或兼容的 `Module::shared_regions` 声明[跨代共享区](shared-memory.md#模块接入)，所有 worker 通过 `ctx.shared` 读写同一块映射。补拉和 reload 会继承原有数据。请为可热更新的配置预留固定容量，避免根据当前 worker 数或路由数改变区域布局。所有模块的具名区域、区域头、分片锁、状态和对齐开销共用 `memory.region_bytes` 预算。更改区域名称、大小、顺序、布局、业务键语义、分片数、`memory.shared_bytes` 或 `memory.region_bytes` 均需启动新 master，热升级会新建独立映射。
 
@@ -260,15 +261,18 @@ cargo test --locked --all-targets
 cargo test --locked --doc
 cargo test --locked --manifest-path modules/http/Cargo.toml
 cargo test --locked --manifest-path modules/echo/Cargo.toml
+cargo test --locked --manifest-path modules/stream/Cargo.toml
 cargo test --locked --manifest-path tools/maia-build/Cargo.toml
 ```
 
-业务装配的 CLI / HTTP / Echo 回归使用默认装配，HTTPS 回归使用独立的 HTTPS 装配并依赖 `openssl` 和 `curl`。`runtime-tests` 只控制测试目标。
+业务装配的 CLI / HTTP / Echo 回归使用默认装配，Stream 回归使用独立的 Stream 装配，HTTPS 回归使用独立的 HTTPS 装配并依赖 `openssl` 和 `curl`。`runtime-tests` 只控制测试目标。
 
 ```sh
 # Linux，先准备与运行平台匹配的应用
 cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default --release
 cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/https.toml --output-dir target/assembled/http-tls --release
+cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/stream.toml --output-dir target/assembled/stream --release
+export AEG_MAIA_STREAM_TEST_BIN="$PWD/target/assembled/stream/target/release/aeg-maia"
 export AEG_MAIA_TEST_BIN="$PWD/target/assembled/default/target/release/aeg-maia"
 export AEG_MAIA_TLS_TEST_BIN="$PWD/target/assembled/http-tls/target/release/aeg-maia"
 cargo test --locked --features runtime-tests --all-targets
@@ -278,7 +282,7 @@ cargo test --locked --features runtime-tests,quic-client --test https_runtime ht
 cargo test --locked --features runtime-tests --test https_runtime http3_verified_reload -- --ignored
 ```
 
-`AEG_MAIA_TEST_BIN` 必须是被测环境中的绝对路径；不要依赖根工程不存在的 Cargo binary。Windows 上将 PowerShell 的 `$env:AEG_MAIA_TEST_BIN` 指向默认装配的 `.exe`，运行 `cargo test --locked --features runtime-tests --all-targets` 即可验证 CLI、真实多进程、IPC、网络和重载。额外的 MsQuic 验证见 [README](<../README.md#验证>)。交叉目标构建、目标程序 `check`、实际多进程集成是不同验证层级，应分别记录。
+`AEG_MAIA_TEST_BIN` 必须是被测环境中的绝对路径；不要依赖根工程不存在的 Cargo binary。Windows 上将 PowerShell 的 `$env:AEG_MAIA_TEST_BIN` 指向默认装配的 `.exe`，将 `$env:AEG_MAIA_STREAM_TEST_BIN` 指向 Stream 装配的 `.exe`，运行 `cargo test --locked --features runtime-tests --all-targets` 即可验证 CLI、真实多进程、IPC、网络和重载。额外的 MsQuic 验证见 [README](<../README.md#验证>)。交叉目标构建、目标程序 `check`、实际多进程集成是不同验证层级，应分别记录。
 
 跨宿主执行便携 `assembled_cli` 回归时，还可设置 `AEG_MAIA_TEST_ROOT` 为**运行环境的仓库根目录**，用于定位示例配置；通常本机执行无需设置。此变量不替代被测程序路径，也不会把宿主路径自动映射到容器/WSL。
 

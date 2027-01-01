@@ -20,6 +20,8 @@ AEG Maia 是面向 Linux 和 Windows 的 Rust 多进程运行时。单线程 mas
 
 使用 Rust 2024，生产构建要求 Rust 1.85+，Core 和 HTTP 的测试证书依赖要求 Rust 1.88+。下面的命令都在仓库根目录执行。根包 `aeg-maia` 只提供库 `aeg_maia`，`cargo build` 只编译 Core。要得到可执行程序，用 `maia-build` 选择业务模块并生成独立应用。
 
+为减小 `target` 占用，[Cargo 配置](.cargo/config.toml) 默认关闭开发构建和测试的增量编译与调试信息，保留调试断言和溢出检查。`release` 构建不受影响。修改代码后重新编译可能更慢，可临时设置环境变量 `CARGO_INCREMENTAL=1` 恢复增量编译。需要源码级调试时，运行 `cargo --config profile.dev.debug=2 test`。
+
 Linux 和 Windows 都用 [examples/maia.toml](examples/maia.toml) 作为主配置，默认在 `127.0.0.1:8080` 提供明文 HTTP/1。主配置声明运行时选项和监听地址，每个监听通过 [`include`](#用-include-拆分配置) 加载自己的路由。默认启用 [HTTP 路由](examples/listeners/http.toml)，按 [TLS 说明](docs/tls.md#装配与运行)启用 8443 后，还可访问 [HTTPS 站点](examples/listeners/https.toml)。
 
 ### Linux 快速开始

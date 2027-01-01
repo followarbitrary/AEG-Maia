@@ -1,0 +1,4 @@
+# Keep dev and test builds small across the independent Cargo workspaces.
+[profile.dev]
+incremental = false
+debug = 0

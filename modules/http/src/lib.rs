@@ -217,6 +217,8 @@ struct WorkerState {
     #[cfg(windows)]
     rejected: Vec<(Instant, AcceptedConnection)>,
     quic: Vec<v3::Server>,
+    #[cfg(target_os = "linux")]
+    quic_batch: quic::ReceiveBatch,
     // Stop after draining/dropping requests and before dropping worker services.
     _phase_modules: phase::Started,
     exchanges: Arc<ExchangeContext>,
@@ -707,6 +709,8 @@ impl Module for HttpModule {
             #[cfg(target_os = "linux")]
             balance_proxy_connections,
             quic: Vec::with_capacity(quic.len()),
+            #[cfg(target_os = "linux")]
+            quic_batch: quic::ReceiveBatch::default(),
             admission,
             access_fields: types::AccessFields::for_logger(&ctx.logger),
             exchanges: Arc::new(exchanges),
@@ -916,7 +920,11 @@ impl Module for HttpModule {
             let mut udp_logs = Vec::new();
             let mut rejected = 0u64;
             for quic in &mut state.quic {
-                let logs = quic.tick(|peer| state.admission.acquire_quic(peer, &state.config))?;
+                let admit = |peer| state.admission.acquire_quic(peer, &state.config);
+                #[cfg(target_os = "linux")]
+                let logs = quic.tick_with_batch(&mut state.quic_batch, admit)?;
+                #[cfg(not(target_os = "linux"))]
+                let logs = quic.tick(admit)?;
                 rejected = rejected.saturating_add(quic.take_capacity_rejections());
                 if udp_logs.is_empty() {
                     udp_logs = logs;

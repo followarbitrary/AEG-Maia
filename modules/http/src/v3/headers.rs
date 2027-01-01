@@ -57,8 +57,9 @@ pub(super) fn response<T>(
     max_field_section_size: u64,
     encode: impl FnOnce(&[(&[u8], &[u8])]) -> T,
 ) -> Result<(T, bool), ResponseError> {
-    let (headers, send_body) =
+    let (mut headers, send_body) =
         fields::response(status, headers, mode, metadata).map_err(|_| ResponseError::Invalid)?;
+    headers.prefer_qpack_static_type();
     let status_text = crate::response::Decimal::new(u64::from(status));
     let status = (b":status".as_slice(), status_text.as_str().as_bytes());
     // Keep the common short field list on the stack. Allocate a spill
@@ -370,6 +371,29 @@ mod tests {
             assert!(send);
             assert_eq!(decode(&encoded).len(), n + 5);
         }
+    }
+
+    #[test]
+    fn only_generated_content_type_uses_the_exact_qpack_static_value() {
+        let literal = "text/plain; charset=utf-8";
+        let compact = "text/plain;charset=utf-8";
+        for (headers, expected) in [
+            (vec![], compact),
+            (vec![custom("Content-Type", literal)], literal),
+        ] {
+            let (head, _) = response(200, headers, Some(2), false, "id", u64::MAX).unwrap();
+            let fields = decode(&head);
+            let values: Vec<_> = fields
+                .iter()
+                .filter(|h| h.name == "content-type")
+                .map(|h| h.value.as_str())
+                .collect();
+            assert_eq!(values, [expected]);
+        }
+        assert_eq!(
+            qpack::encode(&[(b"content-type", compact.as_bytes())]),
+            [0, 0, 0xf6]
+        );
     }
 
     #[test]

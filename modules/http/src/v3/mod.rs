@@ -277,7 +277,16 @@ impl quic::Application for Http3 {
         stream: &mut Self::Bidi,
         limit: usize,
     ) -> Option<std::collections::VecDeque<u8>> {
-        stream.take_buffered_fin(limit)
+        let mut data = std::collections::VecDeque::new();
+        stream.append_buffered_fin(&mut data, limit).then_some(data)
+    }
+
+    fn append_buffered_fin(
+        stream: &mut Self::Bidi,
+        data: &mut std::collections::VecDeque<u8>,
+        limit: usize,
+    ) -> Result<bool, u64> {
+        Ok(stream.append_buffered_fin(data, limit))
     }
 
     fn poll(

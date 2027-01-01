@@ -125,7 +125,23 @@ fn reset_tolerates_incomplete_or_unknown_types_and_rejects_illegal_streams() {
 
 #[test]
 fn response_table_uses_peer_settings_and_acknowledgments() {
-    let mut s = Session::new(Default::default(), Echo);
+    // Keep a non-static application value so this test still requires
+    // encoder instructions for content-type.
+    struct ExplicitType;
+    impl Handler for ExplicitType {
+        fn respond(&self, _: &HttpContext) -> Reply {
+            Response {
+                status: 200,
+                headers: vec![crate::Header {
+                    name: "Content-Type".into(),
+                    value: "text/plain; charset=utf-8".into(),
+                }],
+                body: Vec::new().into(),
+            }
+            .into()
+        }
+    }
+    let mut s = Session::new(Default::default(), ExplicitType);
     s.app.start(&mut s.control).unwrap();
     assert_eq!(Http3::take_uni(&mut s.control, 7), [2]);
     assert_eq!(Http3::take_uni(&mut s.control, 11), [3]);

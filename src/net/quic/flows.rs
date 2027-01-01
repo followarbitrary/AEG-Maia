@@ -44,6 +44,8 @@ enum ControlPhase {
 pub(super) struct PathLimits {
     pub send: usize,
     pub rtt: Duration,
+    #[cfg(target_os = "linux")]
+    pub defer_uploads: bool,
 }
 
 // Advertised offsets never decrease. Only bytes actually consumed by the
@@ -357,7 +359,7 @@ struct PendingCredit {
 // Under contention this makes a request more likely to span two long gaps.
 // Use the existing dispatch clock, without a per-stream clock or a timer.
 #[derive(Default)]
-struct UploadPacing {
+pub(super) struct UploadPacing {
     previous: Option<Instant>,
     delayed: Option<Instant>,
 }
@@ -369,7 +371,17 @@ impl UploadPacing {
     const GAP: Duration = Duration::from_millis(1);
     const WINDOW: Duration = Duration::from_millis(16);
 
-    fn on_turn(&mut self, now: Instant) -> bool {
+    // Linux dispatches many connections per endpoint. Only measure a
+    // gap across receive turns if the last receive budget was exhausted.
+    // Otherwise a quiet poll (or a periodic client) looks like CPU contention.
+    #[cfg(target_os = "linux")]
+    pub(super) fn begin_batch(&mut self, backlogged: bool) {
+        if !backlogged {
+            self.previous = None;
+        }
+    }
+
+    pub(super) fn on_turn(&mut self, now: Instant) -> bool {
         if let Some(previous) = self.previous.replace(now) {
             let gap = now.saturating_duration_since(previous);
             if (Self::GAP..Self::WINDOW).contains(&gap) {
@@ -403,6 +415,7 @@ pub(super) struct Flows<A: Application> {
     bidi_count: usize,
     next_bidi: u64,
     next_send: u64,
+    #[cfg(not(target_os = "linux"))]
     upload_pacing: UploadPacing,
     // Connection-owned stream storage only. The application owns its own reservations.
     buffered: usize,
@@ -430,6 +443,7 @@ impl<A: Application> Flows<A> {
             bidi_count: 0,
             next_bidi: 0,
             next_send: 0,
+            #[cfg(not(target_os = "linux"))]
             upload_pacing: UploadPacing::default(),
             buffered: 0,
             draining: false,
@@ -522,6 +536,14 @@ impl<A: Application> Flows<A> {
 
     pub fn idle(&self) -> bool {
         self.bidi_count > 0 && self.open.keys().all(|id| id % 4 != 0)
+    }
+
+    // A transport heuristic based on stream offset, including any headers.
+    pub(super) fn completed_upload(&self, id: u64) -> bool {
+        cfg!(target_os = "linux")
+            && self.open.get(&id).is_some_and(|flow| {
+                flow.tx.fin_queued && flow.rx.finished() && flow.rx.high() > FRAME_BYTES as u64
+            })
     }
 
     pub(super) fn short_reply_pending(&self, space: &Space) -> bool {
@@ -691,6 +713,19 @@ impl<A: Application> Flows<A> {
         put(0x12, &mut frame);
         put(self.max_bidi, &mut frame);
         space.queue.push_back(frame.into());
+    }
+
+    // Spend earned credit only. Neither create a new slot nor hold a
+    // response to wait for a matching credit.
+    pub(super) fn trail_credit(&mut self, space: &mut Space) {
+        if !self.draining
+            && self
+                .pending_bidi
+                .as_ref()
+                .is_some_and(|c| c.limit - self.max_bidi >= 4)
+        {
+            self.send_credit(space, 0);
+        }
     }
 
     fn publish_credit(&mut self, space: &mut Space, ctx: &mut Context<'_, A>, initial_write: bool) {
@@ -943,6 +978,9 @@ impl<A: Application> Flows<A> {
         let mut reset = Vec::new();
         let mut admitting = Vec::new();
         let mut ready = self.ready.take(ctx.now);
+        #[cfg(target_os = "linux")]
+        let mut ready_requests = 0;
+        let mut short_requests = 0;
         // Deliver control before request callbacks in the same turn.
         for &id in &ready {
             let Some(flow) = self.open.get_mut(&id) else {
@@ -979,10 +1017,22 @@ impl<A: Application> Flows<A> {
                 }
                 Role::Discard if flow.rx.has_final_size() => finished.push(id),
                 Role::Admitting(_) => admitting.push(id),
-                Role::Bidi(stream) if A::wants_write(stream) => {
+                Role::Bidi(stream) => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        ready_requests += 1;
+                    }
+                    if flow.rx.has_final_size()
+                        && flow.rx.high() <= FRAME_BYTES as u64
+                        && flow.tx.offset == 0
+                    {
+                        short_requests += 1;
+                    }
                     // Count resumed readers in the same turn, before sharing
                     // the congestion window among eligible senders.
-                    self.ready.writers.insert(id);
+                    if A::wants_write(stream) {
+                        self.ready.writers.insert(id);
+                    }
                 }
                 _ => {}
             }
@@ -992,13 +1042,21 @@ impl<A: Application> Flows<A> {
             }
         }
         let initial_write = ctx.app.wants_initial_write();
+        // An isolated upload often finishes between bursts. Give the peer
+        // its earned slot now and avoid a timer turn just for MAX_STREAMS.
+        // Keep cumulative updates for bursts and the separate feedback
+        // timer for applications that opt into a single initial write.
+        let draining = A::draining(&self.session);
+        let immediate_credit = cfg!(target_os = "linux")
+            && !initial_write
+            && !draining
+            && self.pending_bidi.is_none()
+            && matches!(finished.as_slice(), [id] if id % 4 == 0 && self.completed_upload(*id));
         for id in finished.drain(..) {
             ready.remove(&id);
-            // MAX_STREAMS is cumulative. Batch earned credit even for
-            // applications that send headers and body on separate turns.
-            self.retire(space, id, Some(ctx.now));
+            self.retire(space, id, (!immediate_credit).then_some(ctx.now));
         }
-        if A::draining(&self.session) {
+        if draining {
             self.drain();
         }
         // Honor GOAWAY and local drain before dispatching parked requests.
@@ -1011,24 +1069,32 @@ impl<A: Application> Flows<A> {
         // Round-robin starts *after the last stream actually served*. A turn
         // with no credit must not advance the cursor. Always drive deadlines
         // and receive-side work, including on streams without send credit.
-        let mut candidates: Vec<_> = ready.iter().copied().collect();
+        // Most turns only visit streams already in the ordered ready set.
+        // Keep the original notification set intact when an additional
+        // writer has credit but did not receive a read or timer wakeup.
+        let mut candidates = std::borrow::Cow::Borrowed(&ready);
         let mut writers = 0;
         for &id in &self.ready.writers {
             let tx = &self.open[&id].tx;
             if tx.offset < tx.limit || (tx.output.finish && tx.output.data.is_empty()) {
                 writers += 1;
                 if !ready.contains(&id) {
-                    candidates.push(id);
+                    candidates.to_mut().insert(id);
                 }
             }
         }
         let share = path.send.div_ceil(writers.max(1)).max(FRAME_BYTES);
-        candidates.sort_unstable();
-        let start = candidates.partition_point(|id| *id < self.next_send);
+        let start = self.next_send;
         let transport_base = base;
+        #[cfg(target_os = "linux")]
+        // A lone multi-frame upload has no sibling reply to provide
+        // feedback. Send its prefix now and let the ordinary writer wake
+        // finish the response without waiting for another datagram.
+        let defer_uploads = path.defer_uploads || (!initial_write && ready_requests == 1);
+        #[cfg(not(target_os = "linux"))]
         let defer_uploads = self.upload_pacing.on_turn(ctx.now);
         let initial = self.initial_bidi_window();
-        for &id in candidates[start..].iter().chain(&candidates[..start]) {
+        for &id in candidates.range(start..).chain(candidates.range(..start)) {
             let base = transport_base + A::session_buffered(&self.session);
             for sid in Self::extra_ids().filter(|&sid| !A::batch_uni(sid)) {
                 let credit = self
@@ -1203,41 +1269,58 @@ impl<A: Application> Flows<A> {
                 let queued = if slots != 0 && tx.pending() {
                     let used = base + self.buffered + space.buffered() + flow.rx.buffered_bytes();
                     let available = lease.buffer_limit().saturating_sub(used);
-                    let queued = tx.queue(id, space, &mut self.tx_total, peer, slots, available);
-                    // Queue two reliable frames. Only use the spare slot
-                    // after a complete first write, with the entire reply inside
-                    // one scheduling unit. Recheck memory after queuing the prefix.
-                    // After a long dispatch gap, let the normal writer finish
-                    // replies to multi-frame requests. The prefix is already
-                    // queued and the writer will be rearmed below.
-                    if first_write
-                        && (!defer_uploads || flow.rx.high() <= FRAME_BYTES as u64)
+                    // A complete short reply must fit the original two slots,
+                    // both flow-control limits and both frame allocations.
+                    // Never pull a streaming reader to fill a packet.
+                    let prefix = tx.output.data.len();
+                    let short_request = flow.rx.high() <= FRAME_BYTES as u64;
+                    let mut combine = false;
+                    let separate = if first_write
+                        && (!defer_uploads || short_request)
                         && slots > 1
-                        && queued.progress
-                        && !tx.fin_queued
-                        && !tx.pending()
-                        && tx.offset < FRAME_BYTES as u64
+                        && !tx.output.finish
+                        && prefix < FRAME_BYTES
                         && flow.rx.finished()
                         && A::wants_write(stream)
                     {
-                        let used =
-                            base + self.buffered + space.buffered() + flow.rx.buffered_bytes();
-                        let free = lease.buffer_limit().saturating_sub(used);
-                        let limit = tx
-                            .credit(peer, self.tx_total)
-                            .min(FRAME_BYTES as u64 - tx.offset)
-                            as usize;
-                        let limit = limit.min(free.saturating_sub(FRAME_OVERHEAD));
-                        if limit != 0 {
-                            if let Some(data) = A::take_buffered_fin(stream, limit) {
-                                if data.len() > limit {
-                                    return Err(Close::Application(A::OVERLOADED));
-                                }
-                                tx.output = Output { data, finish: true };
-                                tx.queue(id, space, &mut self.tx_total, peer, 1, free);
-                                debug_assert!(tx.fin_queued);
+                        let limit = tx.credit(peer, self.tx_total).min(FRAME_BYTES as u64) as usize;
+                        let limit = limit
+                            .min(available.saturating_sub(2 * FRAME_OVERHEAD))
+                            .saturating_sub(prefix);
+                        if limit == 0 {
+                            None
+                        } else if cfg!(target_os = "linux") && short_request && short_requests > 1 {
+                            // Preserve independent feedback for a single request.
+                            // Multiplexed short replies can finish in the first
+                            // write without allocating a temporary suffix.
+                            combine = A::append_buffered_fin(stream, &mut tx.output.data, limit)
+                                .map_err(Close::Application)?;
+                            let allowed = if combine { limit } else { 0 };
+                            if !(prefix..=prefix + allowed).contains(&tx.output.data.len()) {
+                                return Err(Close::Application(A::OVERLOADED));
                             }
+                            tx.output.finish = combine;
+                            None
+                        } else {
+                            let suffix = A::take_buffered_fin(stream, limit);
+                            if suffix.as_ref().is_some_and(|data| data.len() > limit) {
+                                return Err(Close::Application(A::OVERLOADED));
+                            }
+                            suffix
                         }
+                    } else {
+                        None
+                    };
+                    let queued = tx.queue(id, space, &mut self.tx_total, peer, slots, available);
+                    if combine {
+                        space.queue.mark_reply(id);
+                    }
+                    if let Some(data) = separate {
+                        debug_assert!(queued.progress && !tx.pending());
+                        tx.output = Output { data, finish: true };
+                        let free = available - prefix - FRAME_OVERHEAD;
+                        tx.queue(id, space, &mut self.tx_total, peer, 1, free);
+                        debug_assert!(tx.fin_queued);
                     }
                     queued
                 } else {

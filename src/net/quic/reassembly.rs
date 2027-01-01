@@ -170,6 +170,14 @@ impl Recv {
     }
 
     fn merge(&mut self, start: u64, end: u64, data: &[u8]) -> Result<(), u64> {
+        // Most streams only ever hold one run. Do not pay Vec's initial
+        // growth factor for each fragment consumed before the next arrives.
+        if self.runs.is_empty() {
+            let bytes = VecDeque::from(data.to_vec());
+            self.byte_capacity = bytes.capacity();
+            self.runs = vec![Run { start, bytes }];
+            return Ok(());
+        }
         // Include immediately adjacent runs so a gap disappears as soon as
         // the final missing byte arrives. Check every overlap before mutation.
         let lo = self.runs.partition_point(|run| run.end() < start);
@@ -252,6 +260,30 @@ mod tests {
             rx.buffered_bytes(),
             bytes + rx.runs.capacity() * size_of::<Run>()
         );
+    }
+
+    #[test]
+    fn in_order_fragments_charge_one_run_and_stay_contiguous_after_partial_reads() {
+        let mut rx = Recv::default();
+        rx.insert(0, b"abcd", false).unwrap();
+        assert_eq!(rx.buffered_bytes(), size_of::<Run>() + 4);
+        rx.consume(2);
+        rx.insert(4, b"ef", false).unwrap();
+        assert_eq!(rx.available(), b"cdef");
+        assert_eq!(rx.runs.capacity(), 1);
+        check_capacity(&rx);
+        rx.consume(4);
+        assert_eq!(rx.buffered_bytes(), 0);
+
+        rx.insert(8, b"ij", true).unwrap();
+        assert_eq!(rx.buffered_bytes(), size_of::<Run>() + 2);
+        assert!(rx.available().is_empty());
+        rx.insert(6, b"gh", false).unwrap();
+        assert_eq!(rx.available(), b"ghij");
+        check_capacity(&rx);
+        rx.consume(4);
+        assert!(rx.finished());
+        assert_eq!(rx.buffered_bytes(), 0);
     }
 
     #[test]

@@ -128,35 +128,37 @@ impl Stream {
                 .is_some_and(|socket| socket.wants_write())
     }
 
-    // The transport has already queued HEADERS separately. This path must
+    // The transport has reserved space for HEADERS. This path must
     // never resume an exchange or pull a reader outside the normal poll.
-    pub(super) fn take_buffered_fin(
+    pub(super) fn append_buffered_fin(
         &mut self,
+        data: &mut std::collections::VecDeque<u8>,
         limit: usize,
-    ) -> Option<std::collections::VecDeque<u8>> {
+    ) -> bool {
         if !self.complete || self.info.asynchronous || self.sent != 0 {
-            return None;
+            return false;
         }
-        let source = self.source.as_ref()?;
+        let Some(source) = self.source.as_ref() else {
+            return false;
+        };
         let Body::Bytes(bytes) = &source.body else {
-            return None;
+            return false;
         };
         if source.length != Some(bytes.len() as u64)
             || bytes.len() > BODY_CHUNK
             || frame::data_size(bytes.len()) > limit
         {
-            return None;
+            return false;
         }
-        // The transport has granted both the complete DATA and its STREAM
-        // envelope. Give it one allocation to keep through retransmission.
-        let mut data = std::collections::VecDeque::with_capacity(Output::queued_capacity(
-            frame::data_size(bytes.len()),
-        ));
-        frame::append_data(&mut data, bytes);
+        // Include the STREAM envelope so the transport can retain this
+        // allocation through retransmission, with or without a HEADERS prefix.
+        let total = data.len() + frame::data_size(bytes.len());
+        data.reserve_exact(Output::queued_capacity(total) - data.len());
+        frame::append_data(data, bytes);
         self.sent = bytes.len() as u64;
         self.source = None;
         self.lease.retain(0);
-        Some(data)
+        true
     }
 
     /// A zero allowance still advances the upload, response head and deadlines.

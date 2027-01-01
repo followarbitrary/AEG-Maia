@@ -43,6 +43,8 @@
 # Worker process count: 1..256; default 2.
 workers = 2
 # Linux/Windows: [] inherits the CPU mask. "auto" cycles through allowed CPUs.
+# Linux: "auto_avoid_rx" prefers allowed CPUs with lower cumulative NET_RX
+# counts at generation startup. Falls back to "auto" if /proc/softirqs is unavailable.
 # Use [0, 1] to pin two workers to specific CPUs in generation-local order.
 # worker_cpu_affinity = "auto"
 # Linux only. Supply a dedicated non-root UID and GID together. The privileged

@@ -103,6 +103,9 @@ impl DatagramSocket {
             {
                 use std::os::fd::AsRawFd;
                 poller.set_readable(self.socket(&receiver)?.as_raw_fd(), token, enabled)?;
+                // Level-triggered epoll will publish any backlog on grant.
+                // Never carry a previous owner's readiness into this epoch.
+                self.0.readable.store(false, Ordering::Relaxed);
             }
             receiver.enabled = enabled;
         }
@@ -234,7 +237,8 @@ impl DatagramSocket {
 
     #[cfg(target_os = "linux")]
     pub(super) fn take_readable(&self) -> bool {
-        self.0.readable.swap(false, Ordering::Relaxed)
+        // Avoid a write to each idle queue on every unrelated wakeup.
+        self.readable() && self.0.readable.swap(false, Ordering::Relaxed)
     }
 
     #[cfg(target_os = "linux")]
@@ -485,7 +489,7 @@ impl Connector {
     // events for queues we haven't visited yet, even across partial waits.
     #[cfg(target_os = "linux")]
     pub(crate) fn udp_readiness(&self, base: u64, tokens: &[u64]) {
-        if self.udp.len() < 2 {
+        if self.udp.is_empty() {
             return;
         }
         for &token in tokens {

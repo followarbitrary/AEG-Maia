@@ -28,6 +28,43 @@ fn affinity(text: String, value: &str) -> String {
 }
 
 #[test]
+fn auto_avoid_rx_pins_within_the_inherited_mask_and_reuses_assignments() {
+    let inherited = allowed(0);
+    let mut runtime = Runtime::start_configured(
+        "worker-affinity-rx",
+        2,
+        |text| affinity(text, r#""auto_avoid_rx""#),
+        None,
+    );
+    let initial = runtime.wait_generation(1);
+    let other = runtime
+        .children()
+        .into_iter()
+        .find(|&pid| pid != initial.pid)
+        .unwrap();
+    let cpu = allowed(initial.pid)[0];
+    let second = allowed(other)[0];
+    assert!(inherited.contains(&cpu) && inherited.contains(&second));
+    assert_eq!(cpu == second, inherited.len() == 1);
+    pinned(initial.pid, cpu);
+    pinned(other, second);
+
+    send_signal(initial.pid, libc::SIGKILL);
+    runtime.wait_reaped(initial.pid);
+    let replacement = poll("replacement worker RX affinity", || {
+        runtime.master.assert_running();
+        let reply = Client::connect(runtime.address)
+            .ok()?
+            .request("replacement")
+            .ok()?;
+        (reply.slot == initial.slot && reply.pid != initial.pid).then_some(reply.pid)
+    });
+    pinned(replacement, cpu);
+    assert_eq!(allowed(runtime.master.id()), inherited);
+    runtime.stop();
+}
+
+#[test]
 fn affinity_tracks_generation_order_and_preserves_the_master_mask() {
     let inherited = allowed(0);
     let first = inherited[0];

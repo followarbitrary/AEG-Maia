@@ -428,6 +428,10 @@ pub(super) fn run(
         loop {
             #[cfg(windows)]
             let mut received_shared = false;
+            // Publish hints before processing a release or grant from the
+            // same wait. An ownership change invalidates those old hints.
+            #[cfg(target_os = "linux")]
+            ctx.connector.udp_readiness(UDP_TOKEN, &ready_tokens);
             drain_control(channel, &ready_tokens, |packet| {
                 let message = packet.message;
                 match message {
@@ -844,8 +848,6 @@ pub(super) fn run(
             if ready_tokens.contains(&NETWORK_TOKEN) {
                 ctx.connector.dispatch_into(&mut notifications)?;
             }
-            #[cfg(target_os = "linux")]
-            ctx.connector.udp_readiness(UDP_TOKEN, &ready_tokens);
             #[cfg(target_os = "linux")]
             ready_tokens.retain(|token| *token != MANAGED_TOKEN);
             ready_tokens.retain(|token| *token < UDP_TOKEN);

@@ -457,75 +457,66 @@ impl Bindings {
             // Never add or remove a group member on reload. Even an uncommitted
             // candidate would immediately divert packets from the active readers.
             let bound = existing(binding.address);
-            let policy = match policy {
-                UdpReceivePlan::Quic(policy) => policy,
-                UdpReceivePlan::Plain(plain) => {
-                    let (assignments, queues, readers, base) = match plain {
-                        UdpPolicy::PlainSingle => (&mut udp, 1, 1, index),
-                        UdpPolicy::PlainGroup(count) => {
-                            plain_groups.insert(binding.address);
-                            (&mut udp, count, count, 0)
+            let quic = matches!(&policy, UdpReceivePlan::Quic(_));
+            let (assignments, queues, readers, base) = match policy {
+                UdpReceivePlan::Plain(UdpPolicy::PlainSingle) => (&mut udp, 1, 1, index),
+                UdpReceivePlan::Plain(UdpPolicy::PlainGroup(count)) => {
+                    plain_groups.insert(binding.address);
+                    (&mut udp, count, count, 0)
+                }
+                UdpReceivePlan::Plain(UdpPolicy::SharedConcurrent) => {
+                    plain_groups.insert(binding.address);
+                    (&mut udp, 1, slots.len(), 0)
+                }
+                UdpReceivePlan::Plain(UdpPolicy::Managed(options)) => {
+                    let count = options.receive_queues();
+                    let readers = if cfg!(windows) { slots.len() } else { count };
+                    managed.insert(binding.address, options);
+                    (&mut managed_udp, count, readers, 0)
+                }
+                UdpReceivePlan::Quic(policy) => {
+                    let queues = match (bound, policy) {
+                        (Some(bound), QuicReceiveQueues::AtLeast(minimum)) if minimum > bound => {
+                            return Err(format!(
+                                "UDP {} has {bound} QUIC receive queues; increasing to {minimum} \
+                                 requires a master restart",
+                                binding.address,
+                            )
+                            .into());
                         }
-                        UdpPolicy::SharedConcurrent => {
-                            plain_groups.insert(binding.address);
-                            (&mut udp, 1, slots.len(), 0)
+                        (Some(bound), _) => bound,
+                        #[cfg(target_os = "linux")]
+                        (None, QuicReceiveQueues::AtLeast(minimum)) => slots.len().max(minimum),
+                        #[cfg(target_os = "linux")]
+                        (None, QuicReceiveQueues::Auto) if single_quic => {
+                            automatic_quic_queues(config, slots.len(), tcp.len(), other_listeners)
                         }
-                        UdpPolicy::Managed(options) => {
-                            let count = options.receive_queues();
-                            let readers = if cfg!(windows) { slots.len() } else { count };
-                            managed.insert(binding.address, options);
-                            (&mut managed_udp, count, readers, 0)
-                        }
+                        (None, _) if cfg!(target_os = "linux") => slots.len(),
+                        _ => 1,
                     };
-                    if bound.is_some_and(|width| width != queues) {
-                        return Err(format!(
-                            "changing the UDP queue count at {} requires a master restart",
-                            binding.address
-                        )
-                        .into());
-                    }
-                    udp_queues.insert(binding.address, queues);
-                    for i in 0..readers {
-                        assignments
-                            .entry(slots[(base + i) % slots.len()])
-                            .or_default()
-                            .push(UdpAssignment {
-                                binding: binding.clone(),
-                                queue: i % queues,
-                                quic: false,
-                            });
-                    }
-                    continue;
+                    // Keep every existing queue live on shrink. On growth
+                    // beyond that width, QUIC can dispatch by CID between readers.
+                    (&mut udp, queues, slots.len().max(queues), 0)
                 }
             };
-            let queues = match (bound, policy) {
-                (Some(bound), QuicReceiveQueues::AtLeast(minimum)) if minimum > bound => {
-                    return Err(format!(
-                        "UDP {} has {bound} QUIC receive queues; increasing to {minimum} requires a master restart",
-                        binding.address,
-                    ).into());
-                }
-                (Some(bound), _) => bound,
-                #[cfg(target_os = "linux")]
-                (None, QuicReceiveQueues::AtLeast(minimum)) => slots.len().max(minimum),
-                #[cfg(target_os = "linux")]
-                (None, QuicReceiveQueues::Auto) if single_quic => {
-                    automatic_quic_queues(config, slots.len(), tcp.len(), other_listeners)
-                }
-                (None, _) if cfg!(target_os = "linux") => slots.len(),
-                _ => 1,
-            };
+            if bound.is_some_and(|width| width != queues) {
+                return Err(format!(
+                    "changing the UDP queue count at {} requires a master restart",
+                    binding.address
+                )
+                .into());
+            }
             udp_queues.insert(binding.address, queues);
-            // Shrink: a worker can drive multiple queues. Growth beyond the
-            // original group (or Winsock): multiple readers share a queue,
-            // using the authenticated peer channel for off-worker packets.
-            for i in 0..slots.len().max(queues) {
-                udp.entry(slots[i % slots.len()])
+            // Queue numbers are stable across generations. Worker slots need
+            // not be contiguous and can change on every reload.
+            for i in 0..readers {
+                assignments
+                    .entry(slots[(base + i) % slots.len()])
                     .or_default()
                     .push(UdpAssignment {
                         binding: binding.clone(),
                         queue: i % queues,
-                        quic: true,
+                        quic,
                     });
             }
         }
@@ -3297,16 +3288,21 @@ mod udp_binding_tests {
     fn mixed_udp_plans_preserve_legacy_indices_and_generation_local_readers() {
         let mut registry = Registry::new();
         registry.register(Arc::new(Mixed)).unwrap();
-        let build = |slots: &[usize]| {
+        let build = |slots: &[usize], active: &Bindings| {
             let mut config = Config::default();
             config.process.workers = slots.len();
-            Bindings::plan(&registry, &config, slots, |_| None).unwrap()
+            Bindings::plan(&registry, &config, slots, |addr| {
+                active.udp_queues.get(&addr).copied()
+            })
+            .unwrap()
         };
-        let full = build(&[8, 2, 9, 11]);
+        let full = build(&[8, 2, 9, 11], &Bindings::default());
         assert!(!full.supports_udp_upgrade());
-        let mut shrunk = build(&[1, 13]);
+        let mut shrunk = build(&[1, 13], &full);
+        let grown = build(&[3, 5, 6, 12, 14, 16], &shrunk);
         full.check_managed_reload(&shrunk).unwrap();
-        for plan in [&full, &shrunk] {
+        shrunk.check_managed_reload(&grown).unwrap();
+        for plan in [&full, &shrunk, &grown] {
             for (reader, &slot) in plan.slots.iter().enumerate() {
                 let layout = plan.managed_layout(slot, 1).unwrap();
                 assert_eq!(
@@ -3335,6 +3331,19 @@ mod udp_binding_tests {
                     };
                     assert_eq!(plain, queues(3));
                     assert_eq!(managed, queues(8));
+                    // Retain the four original QUIC queues. Two workers each
+                    // drive two queues after shrink, then six share four.
+                    let quic: Vec<_> = assigned
+                        .iter()
+                        .filter(|a| a.quic)
+                        .map(|a| a.queue)
+                        .collect();
+                    let width = full.slots.len();
+                    let expected: Vec<_> = queues(width.max(plan.slots.len()))
+                        .into_iter()
+                        .map(|i| i % width)
+                        .collect();
+                    assert_eq!(quic, expected);
                 }
                 #[cfg(windows)]
                 {

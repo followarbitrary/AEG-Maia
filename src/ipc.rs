@@ -4,6 +4,8 @@
 //! 20-byte header is `magic[4]`, version:u16, kind:u16, payload_len:u32, fd_count:u16,
 //! flags:u16, reserved:u32. Version 11 removes the process address list from
 //! Init. The PID path follows worker limits. Module settings still carry listeners.
+//! Affinity tags 0 (explicit) and 1 (auto) retain their encodings. Opt-in
+//! auto_avoid_rx uses tag 2; older decoders reject this setting.
 //! Version 10 added rotation.daily_at and rotation.cron
 //! after rotation.daily in Init. Each has a u8 presence flag (0 or 1) followed
 //! by a length-prefixed UTF-8 string when present.
@@ -622,6 +624,7 @@ impl Encoder {
                 }
             }
             WorkerCpuAffinity::Auto => self.u8(1)?,
+            WorkerCpuAffinity::AutoAvoidRx => self.u8(2)?,
         }
         self.u8(u8::from(p.worker_identity.is_some()))?;
         if let Some(identity) = p.worker_identity {
@@ -930,6 +933,7 @@ impl<'a> Decoder<'a> {
                 )
             }
             1 => WorkerCpuAffinity::Auto,
+            2 => WorkerCpuAffinity::AutoAvoidRx,
             _ => return Err(invalid("unknown worker CPU affinity tag")),
         };
         let worker_identity = if self.present()? {
@@ -1455,16 +1459,26 @@ mod tests {
     fn worker_policy_round_trips_and_rejects_unknown_tags() {
         let mut config = custom_config();
         config.process.worker_cpu_affinity = WorkerCpuAffinity::Explicit(vec![7, 3, 7]);
-        roundtrip(&init(config.clone()));
+        let explicit = roundtrip(&init(config.clone())).encode().unwrap();
         config.process.worker_cpu_affinity = WorkerCpuAffinity::Auto;
         let bytes = roundtrip(&init(config.clone())).encode().unwrap();
         // Five u64s precede the auto tag, then the identity and six limit tags.
         let start = HEADER_SIZE + 5 * 8;
+        assert_eq!(explicit[start], 0);
+        assert_eq!(bytes[start], 1);
+        #[cfg(not(windows))]
+        {
+            let mut rx = config.clone();
+            rx.process.worker_cpu_affinity = WorkerCpuAffinity::AutoAvoidRx;
+            let mut expected = bytes.clone();
+            expected[start] = 2;
+            assert_eq!(roundtrip(&init(rx)).encode().unwrap(), expected);
+        }
         // The PID path follows worker policy directly, without a global address list.
         assert!(bytes[start + 8..].starts_with(b"\0\x0e\0\0\0run/custom.pid"));
         for position in start..start + 8 {
             let mut malformed = bytes.clone();
-            malformed[position] = 2;
+            malformed[position] = if position == start { 3 } else { 2 };
             invalid_frame(&malformed);
         }
         #[cfg(not(windows))]

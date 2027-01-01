@@ -86,6 +86,8 @@ impl History {
 enum Delivery {
     Control,
     One(u64),
+    // Both writes of a short response share one complete STREAM frame.
+    Reply(u64),
     // Consecutive client bidirectional stream IDs are four apart. Empty
     // entries represent an unused slot or a stream cancelled after packing.
     Run { first: u64, lengths: [u16; 4] },
@@ -116,7 +118,7 @@ impl Frame {
 
     pub(super) fn single(&self) -> Option<u64> {
         match self.delivery {
-            Delivery::One(id) => Some(id),
+            Delivery::One(id) | Delivery::Reply(id) => Some(id),
             _ => None,
         }
     }
@@ -128,7 +130,7 @@ impl Frame {
                 .iter()
                 .enumerate()
                 .any(|(i, &n)| n != 0 && first + 4 * i as u64 == id),
-            Delivery::One(stream) => id == stream,
+            Delivery::One(stream) | Delivery::Reply(stream) => id == stream,
             Delivery::Pair { first, second, .. } => first == id || second == id,
         }
     }
@@ -167,7 +169,7 @@ impl Frame {
                     Delivery::One(first)
                 }
             }
-            Delivery::One(_) | Delivery::Control => return true,
+            Delivery::One(_) | Delivery::Reply(_) | Delivery::Control => return true,
         };
         self.data.shrink_to_fit();
         *bytes += self.data.capacity();
@@ -184,7 +186,7 @@ impl Frame {
                     }
                 }
             }
-            Delivery::One(id) => report(id, self.data.len()),
+            Delivery::One(id) | Delivery::Reply(id) => report(id, self.data.len()),
             Delivery::Pair {
                 first,
                 second,
@@ -237,6 +239,52 @@ impl Queue {
         self.recovered = self.recovered.saturating_sub(1);
         self.bytes -= frame.data.capacity();
         Some(frame)
+    }
+
+    fn combine_replies(
+        &mut self,
+        first: u64,
+        second: u64,
+        lengths: [u16; 4],
+        size: usize,
+        frames: usize,
+    ) {
+        // A blocked send leaves the combined frame at the front of the queue.
+        let mut packet = self.pop_front().unwrap();
+        packet.data.reserve_exact(size - packet.data.len());
+        for _ in 1..frames {
+            packet
+                .data
+                .extend_from_slice(&self.pop_front().unwrap().data);
+        }
+        packet.delivery = if lengths[2] != 0 {
+            Delivery::Run { first, lengths }
+        } else {
+            Delivery::Pair {
+                first,
+                second,
+                split: lengths[0],
+            }
+        };
+        self.bytes += packet.data.capacity();
+        self.frames.push_front(packet);
+    }
+
+    pub(super) fn mark_reply(&mut self, id: u64) {
+        let frame = self
+            .frames
+            .back_mut()
+            .expect("just queued a complete reply");
+        debug_assert_eq!(frame.single(), Some(id));
+        debug_assert_eq!(frame.data.first(), Some(&0x0f));
+        frame.delivery = Delivery::Reply(id);
+    }
+
+    pub(super) fn complete_reply(&self, index: usize) -> Option<u64> {
+        match self.frames.get(index)?.delivery {
+            Delivery::Reply(id) => Some(id),
+            _ => None,
+        }
     }
 
     // Only match the two length-delimited STREAM frames emitted by
@@ -331,10 +379,40 @@ pub(super) struct Space {
 }
 
 impl Space {
-    // A lone response packet can delay ACK feedback. Keep two packets
-    // for an isolated reply. With other replies queued or in flight,
-    // finish the head of the queue without waiting or reordering.
-    pub(super) fn pack_replies(&mut self, limit: usize, path: &Path) {
+    #[cfg(test)]
+    fn pack_replies(&mut self, limit: usize, path: &Path) {
+        self.pack_replies_with(limit, path, true, None, |_| false);
+    }
+
+    // A trailing credit packet can replace the second STREAM packet only
+    // if this complete run fits beside the ACK in the first datagram.
+    pub(super) fn can_trail_credit(&self, limit: usize, path: &Path) -> bool {
+        let q = &self.queue;
+        q.len() == 4
+            && self.ack
+            && !self.probe_pending
+            && q.recovered == 0
+            // If a prior run is still in flight it can already provide feedback.
+            && self.sent.is_empty()
+            && path.in_flight + 2 * MSS <= path.window()
+            && q.complete_reply(0).is_some_and(|first| {
+                (1..4).all(|i| q.complete_reply(i) == Some(first + 4 * i as u64))
+            })
+            && q.iter().map(|f| f.data.len()).sum::<usize>() <= limit
+    }
+
+    // A lone response packet can delay ACK feedback. Preserve two packets
+    // for isolated small requests. If this packet number space owes an
+    // ACK, a completed upload can also finish in one datagram. The ACK
+    // need not be for this stream. Both frames share one recovery record.
+    pub(super) fn pack_replies_with(
+        &mut self,
+        limit: usize,
+        path: &Path,
+        allow_lead: bool,
+        fresh_ack: Option<u64>,
+        completed_upload: impl FnOnce(u64) -> bool,
+    ) {
         let q = &mut self.queue;
         if q.len() < 2
             || q.recovered != 0
@@ -342,6 +420,78 @@ impl Space {
             || self.sent.len() + 2 > MAX_IN_FLIGHT_PACKETS
             || path.in_flight + 2 * MSS > path.window()
         {
+            return;
+        }
+        if q.complete_reply(0).is_some() {
+            let (Some(first), Some(second)) = (q.complete_reply(0), q.complete_reply(1)) else {
+                return;
+            };
+            // Let the peer start processing one reply while the next
+            // three are being packed. Only split a complete, adjacent
+            // flight when the remaining packet fits. A missing packet
+            // number or a cancelled lead cannot provide feedback.
+            let tail = q.len() <= 4
+                && self.sent.last_key_value().is_some_and(|(&pn, packet)| {
+                    let Payload::Frame(frame) = &packet.payload else {
+                        return false;
+                    };
+                    pn + 1 == self.next
+                        && match frame.delivery {
+                            Delivery::Run { .. } => true,
+                            Delivery::Reply(id) => q.len() == 3 && id + 4 == first,
+                            // A separate MAX_STREAMS_BIDI already supplied a
+                            // second ACK-eliciting packet. Keep it independently
+                            // recoverable and require all remaining replies to fit.
+                            Delivery::Control => {
+                                fresh_ack == Some(pn)
+                                    && !self.ack
+                                    && frame.data.first() == Some(&0x12)
+                                    && (1..q.len())
+                                        .all(|i| q.complete_reply(i) == Some(first + 4 * i as u64))
+                                    && q.iter().map(|f| f.data.len()).sum::<usize>() <= limit
+                            }
+                            Delivery::One(_) | Delivery::Pair { .. } => false,
+                        }
+                });
+            // Packing the tail rechecks the two-packet grants after
+            // sending the lead. Otherwise keep three replies in front.
+            if !tail
+                && q.len() == 4
+                && allow_lead
+                && self.sent.len() + 3 <= MAX_IN_FLIGHT_PACKETS
+                && path.in_flight + 3 * MSS <= path.window()
+                && second == first + 4
+                && q.complete_reply(2) == Some(first + 8)
+                && q.complete_reply(3) == Some(first + 12)
+                && q[1].data.len() + q[2].data.len() + q[3].data.len() <= limit
+            {
+                return;
+            }
+            if q.len() == 2 && !tail {
+                return;
+            }
+            let mut size = q[0].data.len() + q[1].data.len();
+            if first == second || size > limit {
+                return;
+            }
+            let mut lengths = [q[0].data.len() as u16, q[1].data.len() as u16, 0, 0];
+            let mut count = 2;
+            // Keep one more packet for feedback on a longer flight. A
+            // nonconsecutive pair still has independent delivery records.
+            if second == first + 4 {
+                while count < lengths.len() && count + usize::from(!tail) < q.len() {
+                    let extra = q[count].data.len();
+                    if size + extra > limit
+                        || q.complete_reply(count) != Some(first + 4 * count as u64)
+                    {
+                        break;
+                    }
+                    lengths[count] = extra as u16;
+                    size += extra;
+                    count += 1;
+                }
+            }
+            q.combine_replies(first, second, lengths, size, count);
             return;
         }
         let Some(first) = q.reply_at(0) else {
@@ -356,7 +506,8 @@ impl Space {
                 matches!(&packet.payload, Payload::Frame(frame)
                     if matches!(frame.delivery, Delivery::Pair { .. } | Delivery::Run { .. })
                     || frame.single().is_some_and(|id| id != first && id % 4 == 0))
-            }) {
+            }) || (self.ack && completed_upload(first))
+            {
                 q.finish_reply();
             }
             return;
@@ -410,23 +561,7 @@ impl Space {
                 count += 1;
             }
         }
-        // A blocked send leaves the combined frame at the front of the queue.
-        let mut packet = q.pop_front().unwrap();
-        packet.data.reserve_exact(size - packet.data.len());
-        for _ in 1..2 * count {
-            packet.data.extend_from_slice(&q.pop_front().unwrap().data);
-        }
-        packet.delivery = if count > 2 {
-            Delivery::Run { first, lengths }
-        } else {
-            Delivery::Pair {
-                first,
-                second,
-                split: split as u16,
-            }
-        };
-        q.bytes += packet.data.capacity();
-        q.frames.push_front(packet);
+        q.combine_replies(first, second, lengths, size, 2 * count);
     }
 
     // A FIN followed directly by another stream's first write can also
@@ -1077,6 +1212,173 @@ mod tests {
             ack(&mut space, &mut path, now, &[2, 0, 0, 2]),
             [(0, 5), (4, 4)]
         );
+        assert_eq!(space.buffered(), 0);
+    }
+
+    #[test]
+    fn upload_reply_can_share_a_packet_with_its_ack_without_a_companion() {
+        let (mut space, mut path) = two_replies();
+        space.queue.pop_front();
+        space.queue.pop_front();
+        let before = space.buffered();
+        space.pack_replies_with(9, &path, true, None, |_| true);
+        assert_eq!(space.queue.len(), 2, "no pending ACK");
+        space.ack = true;
+        space.pack_replies_with(9, &path, true, None, |_| false);
+        assert_eq!(space.queue.len(), 2, "isolated short request");
+        space.pack_replies_with(8, &path, true, None, |_| true);
+        assert_eq!(space.queue.len(), 2, "insufficient room after ACK");
+        space.pack_replies_with(9, &path, true, None, |id| id == 4);
+        assert_eq!(space.queue.len(), 1);
+        assert!(space.buffered() <= before);
+        assert_accounting(&space);
+        let now = Instant::now();
+        send(&mut space, &mut path, now);
+        assert_eq!(ack(&mut space, &mut path, now, &[0, 0, 0, 0]), [(4, 9)]);
+        assert_eq!(space.buffered(), 0);
+    }
+
+    fn four_complete_replies() -> Space {
+        let mut space = Space::default();
+        for id in [0, 4, 8, 12] {
+            space.queue.push_back(frame(id));
+            space.queue.mark_reply(id);
+        }
+        space
+    }
+
+    #[test]
+    fn stream_credit_feedback_requires_a_fresh_ack_packet_and_a_complete_run() {
+        let now = Instant::now();
+        for case in 0..9 {
+            let mut space = Space::default();
+            let mut path = Path::default();
+            let kind = if case == 0 { 0x13 } else { 0x12 };
+            space.queue.push_back(vec![kind, 1].into());
+            send(&mut space, &mut path, now);
+            space.queue = four_complete_replies().queue;
+            let mut ack = Some(0);
+            let mut limit = 16;
+            match case {
+                0 => {} // MAX_STREAMS_UNI is unrelated.
+                1 => ack = None,
+                2 => space.next += 1,
+                3 => space.ack = true,
+                4 => limit -= 1,
+                5 => space.queue.frames[3].delivery = Delivery::One(12),
+                6 => space.queue.frames[3].delivery = Delivery::Reply(16),
+                7 => path.in_flight = path.window() - 2 * MSS + 1,
+                _ => space.probe_pending = true,
+            }
+            space.pack_replies_with(limit, &path, false, ack, |_| false);
+            assert_eq!(
+                space.queue.len(),
+                if case < 7 { 2 } else { 4 },
+                "case {case}"
+            );
+            assert_accounting(&space);
+        }
+    }
+
+    #[test]
+    fn complete_replies_keep_three_in_front_without_spare_send_credit() {
+        let now = Instant::now();
+        for (budget, slots, bytes, lead) in [
+            (2, MAX_IN_FLIGHT_PACKETS, 3 * MSS, false),
+            (3, 2, 3 * MSS, false),
+            (3, MAX_IN_FLIGHT_PACKETS, 2 * MSS, false),
+            (3, MAX_IN_FLIGHT_PACKETS, 3 * MSS - 1, false),
+            (3, 3, 3 * MSS, true),
+        ] {
+            let mut space = four_complete_replies();
+            let mut path = Path::default();
+            path.in_flight = path.window() - bytes;
+            for _ in slots..MAX_IN_FLIGHT_PACKETS {
+                space.sent.insert(
+                    space.next,
+                    Sent {
+                        at: now,
+                        size: 0,
+                        payload: Payload::Empty,
+                    },
+                );
+                space.next += 1;
+            }
+            space.pack_replies_with(12, &path, budget >= 3, None, |_| false);
+            if lead {
+                assert_eq!(space.queue.len(), 4);
+                assert_eq!(space.queue.complete_reply(0), Some(0));
+                send(&mut space, &mut path, now);
+                space.pack_replies_with(12, &path, false, None, |_| false);
+                assert_eq!(space.queue.len(), 1);
+                assert_eq!(space.queue[0].data.len(), 12);
+            } else {
+                assert_eq!(
+                    space.queue.len(),
+                    2,
+                    "budget={budget}, slots={slots}, bytes={bytes}"
+                );
+                assert_eq!(space.queue[0].data.len(), 12);
+                assert_eq!(space.queue.complete_reply(1), Some(12));
+                send(&mut space, &mut path, now);
+            }
+            assert!(space.writable(&path));
+            send(&mut space, &mut path, now);
+            assert!(space.queue.is_empty());
+        }
+    }
+
+    #[test]
+    fn complete_reply_tail_needs_an_adjacent_live_lead() {
+        let now = Instant::now();
+        for case in 0..4 {
+            let mut space = four_complete_replies();
+            let mut path = Path::default();
+            space.pack_replies(12, &path);
+            send(&mut space, &mut path, now);
+            match case {
+                0 => space.next += 1, // A blocked send consumed the intervening packet number.
+                1 => space.cancel(0),
+                2 => assert_eq!(ack(&mut space, &mut path, now, &[0, 0, 0, 0]), [(0, 4)]),
+                _ => {} // The new ACK leaves insufficient room for the third reply.
+            }
+            space.pack_replies(if case == 3 { 11 } else { 12 }, &path);
+            assert_eq!(space.queue.len(), 2, "case {case}");
+            assert_eq!(space.queue[0].data.len(), 8);
+            assert_eq!(space.queue.complete_reply(1), Some(12));
+            assert_accounting(&space);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn complete_replies_preserve_feedback_and_survive_cancellation() {
+        let now = Instant::now();
+        let mut space = four_complete_replies();
+        let mut path = Path::default();
+        space.probe_pending = true;
+        space.pack_replies(64, &path);
+        assert_eq!(space.queue.len(), 4);
+        space.probe_pending = false;
+        space.queue.frames[0].delivery = Delivery::One(0);
+        space.pack_replies(64, &path);
+        assert_eq!(space.queue.len(), 4, "a partial response is not a reply");
+        space.queue.frames[0].delivery = Delivery::Reply(0);
+        space.pack_replies(64, &path);
+        assert_eq!(space.queue.len(), 4);
+        assert_eq!(space.queue[0].single(), Some(0));
+        send(&mut space, &mut path, now);
+        space.pack_replies(64, &path);
+        assert_eq!(space.queue.len(), 1);
+        assert_eq!(space.queue[0].data.len(), 12);
+        send(&mut space, &mut path, now);
+        space.cancel(8);
+        assert_accounting(&space);
+        assert_eq!(
+            ack(&mut space, &mut path, now, &[1, 0, 0, 0]),
+            [(4, 4), (12, 4)]
+        );
+        assert_eq!(ack(&mut space, &mut path, now, &[0, 0, 0, 0]), [(0, 4)]);
         assert_eq!(space.buffered(), 0);
     }
 

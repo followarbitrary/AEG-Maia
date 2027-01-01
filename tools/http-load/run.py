@@ -451,7 +451,7 @@ def parse_args(argv=None):
     parser.add_argument("--rate", type=int, default=0, help="scheduled requests/s, 0 for closed loop")
     parser.add_argument(
         "--stall-probe", action="store_true",
-        help="record per-CPU late wakeups and request timelines for fixed-rate Go runs",
+        help="record per-CPU late wakeups, slow requests and fixed-rate timelines for Go runs",
     )
     parser.add_argument("--pool", type=int, default=1024, help="idle upstreams per worker (h1)")
     parser.add_argument("--workers", type=int, default=1)
@@ -491,8 +491,8 @@ def parse_args(argv=None):
         parser.error("--h1-head-bytes only supports GET")
     if args.pipeline > 1 and (set(args.modes) != {"inline"} or args.rate):
         parser.error("--pipeline requires --modes inline and closed loop")
-    if args.stall_probe and (args.rate <= 0 or args.curl_requests):
-        parser.error("--stall-probe requires a positive --rate with the Go client")
+    if args.stall_probe and args.curl_requests:
+        parser.error("--stall-probe requires the Go client")
     if (args.h1_parser != "auto" or args.h1_head_bytes) and not {"inline", "h1"}.intersection(args.modes):
         parser.error("HTTP/1 options require a plain inline or h1 mode")
     if args.client_procs is None:

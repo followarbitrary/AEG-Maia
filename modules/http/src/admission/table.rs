@@ -19,6 +19,9 @@ const HEADER: usize = HASH_SEED + 8;
 const UNVERIFIED: usize = 2;
 const FREE: usize = 4;
 const FREE_IP: usize = 8;
+// Free-list links only. A region holds at most 131,072 records. This
+// sentinel identifies the first of a contiguous run of untouched slots.
+const UNUSED_TAIL: usize = u32::MAX as usize;
 const ACTIVE: usize = 12;
 const USED: usize = 16;
 const REJECTED: usize = 24;
@@ -126,17 +129,52 @@ impl<'a> Table<'a> {
             hash,
         };
         if recover || table.bytes[0] != 1 {
-            table.recover()?;
+            table.initialize_or_recover(recover)?;
         }
         Some(table)
     }
 
     #[cold]
     #[inline(never)]
-    fn recover(&mut self) -> Option<()> {
+    fn initialize_or_recover(&mut self, interrupted: bool) -> Option<()> {
+        // A fresh anonymous region is zero-filled. The first worker only
+        // needs the two list heads, not a write to every page of the region.
+        // The first lease also records an incarnation outside the header.
+        // That identity is never cleared, even after its last lease closes.
+        // Interrupted updates always require a complete reconstruction.
+        if cfg!(not(windows))
+            && !interrupted
+            && self.bytes[..HEADER].iter().all(|&b| b == 0)
+            && (self.capacity == 0 || self.read(self.workers().start + INCARNATION) == 0)
+        {
+            self.set_index(OWNER_END, self.workers().start);
+            if self.capacity != 0 {
+                self.set_index(FREE, 1);
+                self.set_index(FREE_IP, 1);
+                self.set_index(self.connection(1) + IP, UNUSED_TAIL);
+                self.set_index(self.address(1) + NEXT, UNUSED_TAIL);
+            }
+            fence(Ordering::Release);
+            self.bytes[0] = 1;
+            return Some(());
+        }
         self.validate_records()?;
         self.rebuild();
         Some(())
+    }
+
+    // A released slot links directly to the old head, as do all slots
+    // reconstructed after a crash. Only first use advances the lazy tail.
+    fn pop_free(&mut self, head: usize, id: usize, link: usize, stride: usize) {
+        let next = match self.index(link) {
+            UNUSED_TAIL if id == self.capacity => 0,
+            UNUSED_TAIL => {
+                self.set_index(link + stride, UNUSED_TAIL);
+                id + 1
+            }
+            next => next,
+        };
+        self.set_index(head, next);
     }
 
     // Only committed leases, their owner identities and IP keys survive
@@ -394,7 +432,7 @@ impl<'a> Table<'a> {
         }
         let id = self.index(FREE_IP);
         let node = self.address(id);
-        self.set_index(FREE_IP, self.index(node + NEXT));
+        self.pop_free(FREE_IP, id, node + NEXT, ADDRESS);
         self.bytes[node..node + 16].copy_from_slice(&key);
         self.set_index(node + COUNT, 1);
         self.set_index(node + NEXT, self.index(bucket));
@@ -540,7 +578,7 @@ impl<'a> Table<'a> {
     fn allocate(&mut self, id: usize, owner: usize, ip: usize, stream: bool) {
         let entry = self.connection(id);
         self.begin(entry);
-        self.set_index(FREE, self.index(entry + IP));
+        self.pop_free(FREE, id, entry + IP, CONNECTION);
         self.bytes[entry + IS_STREAM] = u8::from(stream);
         self.bytes[entry + HANDSHAKE] = 0;
         let counter = if stream { STREAMS } else { ACTIVE };
@@ -672,6 +710,127 @@ impl<'a> Table<'a> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn fresh_table_leaves_unused_lease_and_address_storage_zeroed() {
+        let hash = RandomState::new();
+        let capacity = 8192;
+        let mut bytes = vec![0; size(capacity)];
+        let mut owner = Owner {
+            slot: 0,
+            incarnation: 1,
+            offset: 0,
+        };
+        let mut table = Table::open(&mut bytes, capacity, &hash, false);
+        let ip = IpAddr::from([192, 0, 2, 1]);
+        let parent = table.acquire(&mut owner, Some(ip), 1, capacity).unwrap();
+        let child = table.stream(parent, 1).unwrap();
+        assert_eq!((parent, child), (1, 2));
+        // The next available record can hold a link. None of the remaining
+        // records should have been written just to construct free lists.
+        assert!(
+            table.bytes[table.connection(4)..table.address(1)]
+                .iter()
+                .all(|&b| b == 0)
+        );
+        assert!(
+            table.bytes[table.address(3)..bucket_start(capacity)]
+                .iter()
+                .all(|&b| b == 0)
+        );
+    }
+
+    #[test]
+    fn both_free_lists_reuse_released_slots_before_the_unused_tail() {
+        for recover in [false, true] {
+            let hash = RandomState::new();
+            let mut bytes = vec![0; size(5)];
+            let mut first = Owner {
+                slot: 0,
+                incarnation: 1,
+                offset: 0,
+            };
+            let mut second = Owner {
+                slot: 1,
+                incarnation: 2,
+                offset: 0,
+            };
+            let ip = |n| IpAddr::from([192, 0, 2, n]);
+            let mut table = Table::open(&mut bytes, 5, &hash, false);
+            let freed = table.acquire(&mut first, Some(ip(1)), 1, 5).unwrap();
+            let live = table.acquire(&mut first, Some(ip(2)), 1, 5).unwrap();
+            table.release(freed, true);
+            let mut table = Table::open(&mut bytes, 5, &hash, recover);
+            assert!(table.acquire(&mut second, Some(ip(2)), 1, 5).is_none());
+            assert_eq!(table.acquire(&mut second, Some(ip(3)), 1, 5), Some(freed));
+            let stream = table.stream(live, 1).unwrap();
+            assert!(table.admit_head(stream, ip(4), 1));
+            for id in 4..=5 {
+                assert_eq!(
+                    table.acquire(&mut second, Some(ip(id as u8 + 1)), 1, 5),
+                    Some(id)
+                );
+            }
+            assert_eq!(table.index(FREE), 0);
+            assert_eq!(table.index(FREE_IP), 0);
+            assert!(table.acquire(&mut first, None, 0, 5).is_none());
+            // A released slot at full capacity must have a real end marker.
+            table.release(stream, true);
+            assert_eq!(table.acquire(&mut first, Some(ip(7)), 1, 5), Some(stream));
+            assert_eq!(table.index(FREE), 0);
+            assert_eq!(table.index(FREE_IP), 0);
+        }
+    }
+
+    #[test]
+    fn zeroed_header_still_recovers_live_records_beyond_the_first_slot() {
+        let hash = RandomState::new();
+        let mut bytes = vec![0; size(3)];
+        let mut first = Owner {
+            slot: 0,
+            incarnation: 1,
+            offset: 0,
+        };
+        let mut second = Owner {
+            slot: 1,
+            incarnation: 2,
+            offset: 0,
+        };
+        let mut table = Table::open(&mut bytes, 3, &hash, false);
+        let ip = IpAddr::from([192, 0, 2, 1]);
+        let old = table.acquire(&mut first, None, 0, 3).unwrap();
+        let live = table.acquire(&mut second, Some(ip), 1, 3).unwrap();
+        assert!(table.retain(live, 100, 30));
+        table.release(old, true);
+        for interrupted in [true, false] {
+            bytes[..HEADER].fill(0);
+            let mut copy = bytes.clone();
+            let mut table = Table::open(&mut copy, 3, &hash, interrupted);
+            assert_eq!(table.free_bytes(100), 70);
+            assert!(table.acquire(&mut first, Some(ip), 1, 3).is_none());
+            table.release(live, true);
+            assert_eq!(table.free_bytes(100), 100);
+        }
+    }
+
+    #[test]
+    fn interrupted_ip_reservation_does_not_consume_a_slot() {
+        let hash = RandomState::new();
+        let mut bytes = vec![0; size(2)];
+        let mut owner = Owner {
+            slot: 0,
+            incarnation: 1,
+            offset: 0,
+        };
+        let mut table = Table::open(&mut bytes, 2, &hash, false);
+        let ip = |n| IpAddr::from([192, 0, 2, n]);
+        assert_eq!(table.reserve_ip(table.lookup_ip(ip(1)), 1), Some(1));
+        assert_eq!(bytes[0], 1);
+        let mut table = Table::open(&mut bytes, 2, &hash, true);
+        assert!(table.acquire(&mut owner, Some(ip(1)), 1, 2).is_some());
+        assert!(table.acquire(&mut owner, Some(ip(2)), 1, 2).is_some());
+    }
 
     #[cfg(not(windows))]
     #[test]

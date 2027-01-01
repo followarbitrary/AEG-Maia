@@ -17,8 +17,11 @@ address_space_bytes = 4294967296
 ## 绑核
 
 - Linux 和 Windows 支持 `worker_cpu_affinity`。默认值 `[]` 让操作系统在原掩码范围内调度。设为 `"auto"` 时，按允许的逻辑 CPU 编号升序循环分配。例如允许 1、3 两个 CPU 时，四个 Worker 依次绑定 1、3、1、3。
+- Linux 可选 `worker_cpu_affinity = "auto_avoid_rx"`。Master 在准备每一代时读一次 `/proc/softirqs`，按允许核的 `NET_RX` 累计次数升序循环分配，次数相同时优先较小的核编号。读取失败、列缺失或格式异常时回退到 `"auto"`。`check` 只校验掩码，Windows 拒绝此选项。旧版 Worker 无法识别新选项，升级后再启用。
 - 也可指定 `worker_cpu_affinity = [1, 3, 3, 1]`。列表长度须等于 `workers`，允许重复。编号按平台的实际掩码解释。Linux 使用 `cpu_set_t`，Windows 使用主处理器组内的进程掩码。目标平台的 `check` 会检查允许范围，macOS 只做结构校验。
 - Master 保持原掩码。分配依据是本代的启动顺序，跨代复用或跳过进程槽位不会错位。同代补拉沿用原分配。重载可重新分配 CPU，排空中的 Worker 保持原设置。CPU 下线或可用掩码改变导致无法绑定时，该 Worker 启动失败。
+
+`NET_RX` 包括回环和其他设备的流量。累计次数不能代表当前收包耗时，启动后也不会跟随 IRQ 迁移。建议在典型负载下对比两次 `/proc/softirqs` 和 `/proc/interrupts`，结合 [P99.9 与吞吐实测](http3-worker-tails.md)选择。收包核固定时可显式指定其余核。绑核不改变 IRQ 路由或宿主机对 vCPU 的调度。
 
 ## 特权进程的职责
 

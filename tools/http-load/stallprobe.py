@@ -18,7 +18,7 @@ def _watch(cpu, stop, pipe):
     intervals = []
     samples = 0
     start = time.process_time_ns()
-    previous = time.monotonic_ns()
+    first = previous = time.monotonic_ns()
     pipe.send("ready")
     while not stop.value:
         time.sleep(PERIOD_NS / 1e9)
@@ -29,6 +29,7 @@ def _watch(cpu, stop, pipe):
         previous = now
         samples += 1
     pipe.send(dict(samples=samples, cpu_us=(time.process_time_ns() - start) / 1000,
+                   first_ns=first, last_ns=previous,
                    intervals=intervals))
 
 
@@ -99,6 +100,45 @@ def peak(spans):
     return best
 
 
+def _late_duration(changes, threshold):
+    """Wall time at or above a CPU count, even when CPU identities change."""
+    active = total = longest = 0
+    for at, delta in changes:
+        if active < threshold <= active + delta:
+            start = at
+        elif active >= threshold > active + delta:
+            total += at - start
+            longest = max(longest, at - start)
+        active += delta
+    return dict(total_us=total / 1000, longest_us=longest / 1000)
+
+
+def _max_request_late(cpus, start, end):
+    """Intersect the actual request with late probe intervals."""
+    if not cpus:
+        return dict(unavailable="no CPU probes")
+    incomplete = [cpu for cpu, stats in cpus.items()
+                  if not stats["samples"] or "first_ns" not in stats or "last_ns" not in stats
+                  or stats["first_ns"] > start or stats["last_ns"] < end]
+    if incomplete:
+        return dict(unavailable="incomplete probe coverage", incomplete_cpus=incomplete)
+
+    # Each pinned probe emits disjoint intervals. Group simultaneous starts
+    # and ends before testing thresholds so a handoff does not split a run.
+    deltas = {}
+    for stats in cpus.values():
+        for due, wake in stats["intervals"]:
+            left, right = max(due, start), min(wake, end)
+            if left < right:
+                deltas[left] = deltas.get(left, 0) + 1
+                deltas[right] = deltas.get(right, 0) - 1
+    changes = sorted(deltas.items())
+    result = dict(all_cpus=_late_duration(changes, len(cpus)))
+    if len(cpus) >= 2:
+        result["at_least_two"] = _late_duration(changes, 2)
+    return result
+
+
 def report(raw, sample, origin_ns=None):
     begin = sample["start_unix_ns"] - raw["offset_ns"]
     end = begin + round(sample["elapsed_s"] * 1e9)
@@ -114,9 +154,16 @@ def report(raw, sample, origin_ns=None):
     result = dict(period_us=PERIOD_NS // 1000, offset_shift_us=raw["offset_shift_us"],
                   cpus=cpus, peak_late=peak(spans),
                   events=[[cpu, a, b] for a, b, cpu in sorted(spans)])
-    if "slow_requests" in sample:
+    if "slow_requests" in sample and not sample.get("slow_requests_omitted"):
         result["peak_slow"] = peak((r["start_us"], r["end_us"], r["lane"])
                                    for r in sample["slow_requests"])
+    if "max_start_us" in sample and "max_end_us" in sample:
+        start = begin + round(sample["max_start_us"] * 1000)
+        finish = begin + round(sample["max_end_us"] * 1000)
+        if begin <= start <= finish <= end:
+            result["max_request_late"] = _max_request_late(raw["cpus"], start, finish)
+        else:
+            result["max_request_late"] = dict(unavailable="request outside measurement")
     return result
 
 

@@ -115,6 +115,10 @@ impl Application for TestApp {
         session.shutting_down = true;
     }
 
+    fn draining(session: &Self::Session) -> bool {
+        session.shutting_down
+    }
+
     fn batch_uni(id: u64) -> bool {
         id == 11
     }
@@ -287,6 +291,7 @@ impl Application for TestApp {
 
 fn service() -> Service<TestApp> {
     Service {
+        rotating_queues: false,
         config: Config {
             max_connections: 16,
             handshake_timeout_ms: 5000,
@@ -423,6 +428,8 @@ struct Session {
     uploads: Vec<(u64, usize)>,
     next_wake: Option<Instant>,
     window: usize,
+    #[cfg(target_os = "linux")]
+    pacing: UploadPacing,
     wakes: Arc<Wakes>,
 }
 
@@ -456,6 +463,8 @@ impl Session {
             uploads: vec![],
             next_wake: None,
             window: 256 * 1024,
+            #[cfg(target_os = "linux")]
+            pacing: UploadPacing::default(),
             wakes: Arc::default(),
         }
     }
@@ -523,6 +532,9 @@ impl Session {
             next: Some(now + Duration::from_secs(60)),
             waker: &Waker::from(self.wakes.clone()),
         };
+        // These flow-only turns model a continuously scheduled endpoint.
+        #[cfg(target_os = "linux")]
+        let defer_uploads = self.pacing.on_turn(ctx.now);
         self.flows
             .tick(
                 &mut self.space,
@@ -533,6 +545,8 @@ impl Session {
                 PathLimits {
                     send: self.window,
                     rtt: Duration::from_millis(50),
+                    #[cfg(target_os = "linux")]
+                    defer_uploads,
                 },
             )
             .unwrap();
@@ -1884,6 +1898,8 @@ fn delayed_uploads_keep_writer_wakes_and_finish_during_drain() {
     // The one-frame request can finish in this turn.
     // Large uploads retain their source and writer notification.
     let wakes = s.tick(1);
+    assert!(!s.flows.completed_upload(8)); // Exactly 1024 received bytes.
+    assert!(!s.flows.completed_upload(0)); // 1025 bytes, response FIN still pending.
     assert_eq!(s.delivered(), [(0, 1), (4, 1), (8, 1), (8, 4), (12, 1)]);
     assert!(wakes > 0);
     for id in [0, 4, 12] {
@@ -1898,9 +1914,116 @@ fn delayed_uploads_keep_writer_wakes_and_finish_during_drain() {
     assert!(s.flows.drained());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn isolated_upload_returns_credit_after_the_last_ack_without_a_timer() {
+    let mut s = Session::new(65536);
+    s.service.app.initial_write = false;
+    s.tick(0);
+    s.delivered();
+    let offset = s.begin(0, BRIEF);
+    s.flows.receive(0, offset, &[0; FRAME_BYTES], true).unwrap();
+    // One complete request, no dispatch delay and no other ready streams.
+    assert!(s.tick(0) > 0);
+    assert_eq!(s.delivered(), [(0, 1)]);
+    assert_eq!(s.flows.max_bidi, 100);
+    s.tick(0);
+    assert_eq!(s.delivered(), [(0, 4)]);
+    assert_eq!(s.flows.max_bidi, 100);
+    s.tick(0);
+    assert_eq!(s.flows.max_bidi, 101);
+    assert!(s.flows.pending_bidi.is_none());
+    assert_eq!(s.space.queue.len(), 1);
+    let mut frame = &s.space.queue[0].data[..];
+    assert_eq!(varint(&mut frame), Some(0x12));
+    assert_eq!(varint(&mut frame), Some(101));
+    assert!(frame.is_empty());
+    s.delivered();
+    s.tick(4);
+    assert!(s.space.queue.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn final_upload_ack_obeys_session_drain_and_pending_credit() {
+    for draining in [false, true] {
+        let mut s = Session::new(65536);
+        s.service.app.initial_write = false;
+        s.tick(0);
+        s.delivered();
+        if !draining {
+            // An earlier short reply has already earned, but not advertised, a slot.
+            let first = s.begin(0, BRIEF);
+            s.flows.receive(0, first, &[], true).unwrap();
+            s.tick(0);
+            s.delivered();
+            s.tick(0);
+            assert_eq!(s.flows.pending_bidi.as_ref().unwrap().limit, 101);
+        }
+        let offset = s.begin(4, BRIEF);
+        s.flows.receive(4, offset, &[0; FRAME_BYTES], true).unwrap();
+        s.tick(0);
+        s.delivered();
+        s.tick(0);
+        s.delivered();
+        // Model a session that consumed GOAWAY in the control pass.
+        s.flows.session.shutting_down = draining;
+        s.tick(0);
+        if draining {
+            assert!(s.flows.draining);
+            assert_eq!(s.flows.max_bidi, 100);
+            assert!(s.flows.pending_bidi.is_none());
+            assert!(
+                s.space
+                    .queue
+                    .iter()
+                    .all(|frame| frame.data.first() != Some(&0x12))
+            );
+        } else {
+            assert_eq!(s.flows.max_bidi, 100);
+            assert_eq!(s.flows.pending_bidi.as_ref().unwrap().limit, 102);
+            assert!(s.space.queue.is_empty());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn multiplexed_short_requests_keep_independent_delivery_on_one_packet() {
+    let mut s = Session::new(65536);
+    s.service.app.initial_write = false;
+    s.tick(0);
+    s.delivered();
+    for id in [0, 4, 8] {
+        let offset = s.begin(id, BRIEF);
+        s.flows.receive(id, offset, &[], true).unwrap();
+    }
+    assert_eq!(s.tick(0), 0);
+    assert_eq!(s.space.queue.len(), 3);
+    for (frame, id) in s.space.queue.iter().zip([0, 4]) {
+        assert_eq!(frame.single(), Some(id));
+        assert_eq!(frame.data, [15, id as u8, 0, 5, b'K', 7, 7, 7, 7]);
+        assert_eq!(s.flows.open[&id].tx.outstanding, frame.data.len());
+    }
+    let before = s.space.buffered();
+    s.space
+        .pack_replies_with(17, &Default::default(), true, None, |_| false);
+    assert_eq!(s.space.queue.len(), 3);
+    s.space
+        .pack_replies_with(18, &Default::default(), true, None, |_| false);
+    assert_eq!(s.space.queue.len(), 2);
+    assert!(s.space.buffered() <= before);
+    s.check_budget();
+    s.space.cancel(0);
+    assert_eq!(s.delivered(), [(4, 5), (8, 5)]);
+    assert!(s.flows.open[&4].complete());
+    assert!(!s.flows.open[&0].complete());
+}
+
 #[test]
 fn timely_upload_burst_keeps_all_short_replies_in_one_turn() {
     let mut s = Session::new(65536);
+    s.service.app.initial_write = false;
     s.tick(0);
     s.delivered();
     for id in [0, 4] {
@@ -1909,8 +2032,37 @@ fn timely_upload_burst_keeps_all_short_replies_in_one_turn() {
             .receive(id, offset, &[0; FRAME_BYTES], true)
             .unwrap();
     }
+    assert!(!s.flows.completed_upload(0)); // Receive FIN queued but not consumed.
     assert_eq!(s.tick(0), 0);
+    assert_eq!(s.flows.completed_upload(0), cfg!(target_os = "linux"));
     assert_eq!(s.delivered(), [(0, 1), (0, 4), (4, 1), (4, 4)]);
+    s.tick(0);
+    assert_eq!(s.flows.max_bidi, 100);
+    assert_eq!(s.flows.pending_bidi.as_ref().unwrap().limit, 102);
+    assert_eq!(s.next_wake, Some(s.start + STREAM_CREDIT_DELAY));
+    s.tick(1);
+    assert_eq!(s.flows.max_bidi, 102);
+    assert_eq!(s.space.queue.len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn upload_pacing_distinguishes_an_idle_poll_from_backlogged_dispatch() {
+    let mut pacing = UploadPacing::default();
+    let t = Instant::now();
+    assert!(!pacing.on_turn(t));
+    // A quiet connection can have requests 8 ms apart on an idle worker.
+    pacing.begin_batch(false);
+    assert!(!pacing.on_turn(t + Duration::from_millis(8)));
+    // A turn left work queued. The same gap now indicates a delay.
+    pacing.begin_batch(true);
+    assert!(pacing.on_turn(t + Duration::from_millis(16)));
+    // An empty poll must neither clear nor extend an existing window.
+    pacing.begin_batch(false);
+    assert!(pacing.on_turn(t + Duration::from_millis(24)));
+    pacing.begin_batch(false);
+    assert!(!pacing.on_turn(t + Duration::from_millis(32)));
+    assert!(pacing.on_turn(t + Duration::from_millis(34)));
 }
 
 #[test]

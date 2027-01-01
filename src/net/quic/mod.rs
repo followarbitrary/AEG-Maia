@@ -110,6 +110,7 @@ pub struct Config {
 }
 
 struct Service<A> {
+    rotating_queues: bool,
     config: Config,
     app: A,
     tls: Arc<rustls::ServerConfig>,
@@ -151,14 +152,19 @@ impl<A: Application> Entry<A> {
     }
 }
 
+/// Reusable packet storage for endpoints driven serially by the same worker.
+/// A batch never owns sockets, packet routing state or connection keys.
+#[derive(Default)]
+pub struct ReceiveBatch {
+    slots: Vec<Datagram>,
+}
+
 /// A worker's UDP dispatch table, connection state and deadline queue.
 pub struct Server<A: Application> {
     service: Service<A>,
     sockets: Vec<DatagramSocket>,
     datagrams: Vec<Datagram>,
     pending_queues: Vec<usize>,
-    #[cfg(target_os = "linux")]
-    batched: Vec<bool>,
     forward_datagrams: bool,
     attached_relays: Vec<usize>,
     relays_drained: bool,
@@ -241,11 +247,14 @@ impl<A: Application> Server<A> {
             }
         }
         Self {
-            service: Service { config, tls, app },
+            service: Service {
+                config,
+                tls,
+                app,
+                rotating_queues: sockets.len() > 1,
+            },
             datagrams: Vec::new(),
             pending_queues: (0..sockets.len()).collect(),
-            #[cfg(target_os = "linux")]
-            batched: vec![false; sockets.len()],
             sockets,
             forward_datagrams,
             attached_relays,
@@ -423,13 +432,18 @@ impl<A: Application> Server<A> {
                 now,
             );
             entry.conn.sync_ids(&mut self.aliases, &self.service);
-            entry.signal.wake_by_ref();
+            // Only this worker clears queued, and only after intake ends.
+            // Avoid another atomic exchange for each fragment in the batch.
+            // Cross-thread wakers must still publish through wake_by_ref.
+            if !entry.signal.queued.load(Ordering::Relaxed) {
+                entry.signal.wake_by_ref();
+            }
         }
     }
 
     fn receive_datagrams(
         &mut self,
-        slots: &mut [Datagram],
+        slots: &mut Vec<Datagram>,
         admit: &mut impl FnMut(SocketAddr) -> Option<A::Budget>,
     ) -> io::Result<()> {
         let mut budget = FEEDBACK_BATCH;
@@ -447,7 +461,7 @@ impl<A: Application> Server<A> {
         // Count only our own queues, including those that didn't fit in
         // the previous receive turn. Leave the single-socket fast path alone.
         #[cfg(target_os = "linux")]
-        let (receive_budget, per_queue) = if self.sockets.len() > 1 {
+        let (receive_budget, per_queue, rotate) = if self.sockets.len() > 1 {
             let ready = self.sockets.iter().filter(|s| s.readable()).count();
             // Let busy private queues collect more requests per connection
             // when the last turn exhausted a slice or its receive budget.
@@ -459,12 +473,18 @@ impl<A: Application> Server<A> {
                 && !self.draining
                 && !self.forward_datagrams;
             let total = if busy { 2 * BATCH } else { BATCH };
-            (total, total.div_ceil(ready.max(1)).max(FEEDBACK_BATCH))
+            (
+                total,
+                total.div_ceil(ready.max(1)).max(FEEDBACK_BATCH),
+                ready > 1 && !self.draining && !self.forward_datagrams,
+            )
         } else {
-            (BATCH, BATCH)
+            (BATCH, BATCH, false)
         };
         #[cfg(not(target_os = "linux"))]
         let receive_budget = BATCH;
+        #[cfg(target_os = "linux")]
+        let mut first_private = None;
         let start = self.cursor;
         for offset in 0..self.sockets.len() {
             let index = (start + offset) % self.sockets.len();
@@ -473,33 +493,41 @@ impl<A: Application> Server<A> {
             if shared_budget != 0 {
                 self.cursor = (index + 1) % self.sockets.len();
             }
-            // A worker can own several queues. Only prepare recvmmsg
-            // descriptors up front for a queue that was busy last turn.
-            #[cfg(target_os = "linux")]
-            let mut burst = std::mem::take(&mut self.batched[index]);
-            #[cfg(not(target_os = "linux"))]
-            let mut burst = false;
             let socket = &self.sockets[index];
             let revoked = self.draining && !socket.is_receiving();
             let relay = socket.relay();
             let shared = !revoked && relay.is_some_and(Relay::shared);
+            let pending = relay.is_some_and(Relay::pending);
+            #[cfg(windows)]
+            let read_udp = !shared || self.draining || relay.unwrap().reads_shared_queue();
+            // A peer or timer wakeup does not imply kernel input. Do not
+            // consume a shared queue's hint once its read budget is spent.
+            #[cfg(target_os = "linux")]
+            let read_udp = !revoked && (!shared || shared_budget != 0) && socket.take_readable();
+            #[cfg(not(any(windows, target_os = "linux")))]
+            let read_udp = true;
+            #[cfg(target_os = "linux")]
+            if !read_udp && !pending {
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            if rotate && read_udp && !shared && !pending && first_private.is_none() {
+                first_private = Some(self.cursor);
+            }
+            // Allocate the caller's batch only on first kernel or peer
+            // input. An idle Linux listener needs no payload storage.
+            if slots.is_empty() {
+                slots.resize_with(RECEIVE_BATCH, Datagram::default);
+            }
             let forward = !revoked
                 && relay.is_some_and(|r| {
                     r.has_siblings() || (self.forward_datagrams && r.has_routes())
                 });
-            let pending = relay.is_some_and(Relay::pending);
-            #[cfg(windows)]
-            let read_udp = !shared || self.draining || relay.unwrap().reads_shared_queue();
-            #[cfg(not(windows))]
-            let read_udp = true;
             // A reserved group can put several hot queues on one worker.
             // Share a turn between them, but keep the full budget for a
             // lone reader. Peer inboxes are independent of UDP readiness.
             #[cfg(target_os = "linux")]
             let mut slice = if !shared && !revoked && self.sockets.len() > 1 {
-                if !socket.take_readable() && !pending {
-                    continue;
-                }
                 per_queue
             } else {
                 BATCH
@@ -508,7 +536,7 @@ impl<A: Application> Server<A> {
             let mut slice = BATCH;
             let mut inbox = if revoked {
                 relay::FORWARD_BATCH
-            } else if shared || pending {
+            } else if pending || (cfg!(not(target_os = "linux")) && shared) {
                 SHARED_INBOX
             } else {
                 0
@@ -537,12 +565,11 @@ impl<A: Application> Server<A> {
                     break;
                 } else {
                     inbox = 0;
-                    if !burst {
-                        limit = 1;
-                    }
                     if shared {
                         limit = limit.min(shared_budget);
                     }
+                    // Start with the current budget, including on cold queues.
+                    // A short Linux batch ends the read without an empty probe.
                     self.sockets[index].recv_batch(&mut slots[..limit])
                 };
                 match received {
@@ -554,11 +581,6 @@ impl<A: Application> Server<A> {
                         saturated |= slice == 0;
                         if shared && !from_inbox {
                             shared_budget -= count;
-                        }
-                        burst = count == limit;
-                        #[cfg(target_os = "linux")]
-                        if !from_inbox && count > 1 {
-                            self.batched[index] = true;
                         }
                         for slot in &mut slots[..count] {
                             if slot.len >= slot.bytes.len() {
@@ -632,7 +654,20 @@ impl<A: Application> Server<A> {
                 }
                 if first && budget == 0 {
                     first = false;
-                    if shared || from_inbox || self.ready.lock().unwrap().len() != 1 {
+                    let yield_early = !shared && !from_inbox && {
+                        let peers = self.ready.lock().unwrap().len();
+                        // One private socket can yield to a small group of
+                        // ready peers without skipping another socket. Count
+                        // timer and application wakes too. Keep the larger
+                        // receive budget when more than one batch is waiting.
+                        peers == 1
+                            || (cfg!(target_os = "linux")
+                                && self.sockets.len() == 1
+                                && (FEEDBACK_BATCH / 2..=FEEDBACK_BATCH).contains(&peers)
+                                && !self.forward_datagrams
+                                && !self.draining)
+                    };
+                    if !yield_early {
                         budget = receive_budget - FEEDBACK_BATCH;
                     }
                 }
@@ -649,6 +684,15 @@ impl<A: Application> Server<A> {
                 break;
             }
         }
+        // A full sweep otherwise wraps back to its starting index on
+        // every poll. Change the first private reader only after visiting
+        // all sockets. An interrupted sweep must resume where it left off.
+        #[cfg(target_os = "linux")]
+        if budget != 0 && shared_budget == SHARED_BATCH {
+            if let Some(next) = first_private {
+                self.cursor = next;
+            }
+        }
         self.more = saturated || budget == 0 || shared_budget == 0;
         Ok(())
     }
@@ -657,6 +701,21 @@ impl<A: Application> Server<A> {
     /// request admission. Returning None silently drops that attempt.
     pub fn tick(
         &mut self,
+        admit: impl FnMut(SocketAddr) -> Option<A::Budget>,
+    ) -> Result<Vec<A::Event>, String> {
+        let mut batch = ReceiveBatch {
+            slots: std::mem::take(&mut self.datagrams),
+        };
+        let result = self.tick_with_batch(&mut batch, admit);
+        self.datagrams = batch.slots;
+        result
+    }
+
+    /// Like [Self::tick], but share the allocation across successive calls
+    /// on different endpoints. Each datagram is consumed before returning.
+    pub fn tick_with_batch(
+        &mut self,
+        batch: &mut ReceiveBatch,
         mut admit: impl FnMut(SocketAddr) -> Option<A::Budget>,
     ) -> Result<Vec<A::Event>, String> {
         // Tune each newly granted queue once. A stalled handoff on another
@@ -677,25 +736,26 @@ impl<A: Application> Server<A> {
                 false
             });
         }
-        // Borrow the same payload allocation for every listener and turn.
-        let mut slots = std::mem::take(&mut self.datagrams);
-        if slots.is_empty() && !self.sockets.is_empty() {
-            slots.resize_with(RECEIVE_BATCH, Datagram::default);
+        #[cfg(target_os = "linux")]
+        {
+            // Small tables intentionally retain capacity after the last
+            // connection. Their idle cost should match an unused listener.
+            if !self.draining
+                && !self.more
+                && self.connections.is_empty()
+                && !self
+                    .sockets
+                    .iter()
+                    .any(|s| s.readable() || s.relay().is_some_and(Relay::pending))
+            {
+                self.reclaim_tables();
+                return Ok(Vec::new());
+            }
+            self.send_scratch.upload_pacing.begin_batch(self.more);
         }
-        let received = self.receive_datagrams(&mut slots, &mut admit);
-        self.datagrams = slots;
-        received.map_err(|e| format!("QUIC UDP receive: {e}"))?;
-        // Primary and Initial indices hold one entry per connection. Their keys and
-        // queued signals stay valid when large inline connections move.
-        if let Some(target) = self.reclaim.target(
-            self.connections.len(),
-            self.connections.capacity().max(self.initial.capacity()),
-        ) {
-            self.connections.shrink_to(target);
-            self.aliases.shrink_to(target.saturating_mul(3));
-            self.initial.shrink_to(target);
-            self.ready.lock().unwrap().shrink_to(target);
-        }
+        self.receive_datagrams(&mut batch.slots, &mut admit)
+            .map_err(|e| format!("QUIC UDP receive: {e}"))?;
+        self.reclaim_tables();
         {
             let mut ready = self.ready.lock().unwrap();
             let n = ready.len().min(BATCH);
@@ -733,9 +793,23 @@ impl<A: Application> Server<A> {
                 waker.wake();
             } else {
                 let entry = self.connections.remove(&id).unwrap();
+                // Keep the latch closed permanently. A retained timer or
+                // application waker must not requeue a retired connection.
+                entry.signal.queued.store(true, Ordering::Release);
                 entry.conn.ids.remove(&mut self.aliases);
                 self.initial
                     .remove(&(entry.conn.initial_route, entry.conn.original));
+            }
+        }
+        if self.connections.is_empty() && !self.ready_ids.is_empty() {
+            // No queued ID can still be live. A racing wake may have set
+            // its latch but not acquired the lock. Detach its queue before
+            // accepting a new connection, releasing any retained storage.
+            if let Some(queue) = Arc::get_mut(&mut self.ready) {
+                queue.get_mut().unwrap().clear();
+            } else {
+                *self.ready.lock().unwrap() = VecDeque::new();
+                self.ready = Ready::default();
             }
         }
         if self.draining && self.connections.is_empty() && !self.relays_drained {
@@ -750,8 +824,24 @@ impl<A: Application> Server<A> {
         Ok(events)
     }
 
+    fn reclaim_tables(&mut self) {
+        // Primary and Initial indices hold one entry per connection. Their keys and
+        // queued signals stay valid when large inline connections move.
+        if let Some(target) = self.reclaim.target(
+            self.connections.len(),
+            self.connections.capacity().max(self.initial.capacity()),
+        ) {
+            self.connections.shrink_to(target);
+            self.aliases.shrink_to(target.saturating_mul(3));
+            self.initial.shrink_to(target);
+            self.ready.lock().unwrap().shrink_to(target);
+        }
+    }
+
     pub fn has_pending_work(&self) -> bool {
-        self.more || !self.ready.lock().unwrap().is_empty()
+        // Only a live connection can consume a signal. Packet backlog
+        // (including relays with no local connection) is tracked separately.
+        self.more || (!self.connections.is_empty() && !self.ready.lock().unwrap().is_empty())
     }
 
     /// Drain the number of Initial attempts dropped at the local cap or by

@@ -380,6 +380,14 @@ pub(crate) struct ResponseFields<'a> {
 }
 
 impl ResponseFields<'_> {
+    /// RFC 9204 Appendix A, entry 54. Only the generated default can be
+    /// respelled. Explicit application and forwarded values stay untouched.
+    pub(crate) fn prefer_qpack_static_type(&mut self) {
+        if self.content_type == Some("text/plain; charset=utf-8") {
+            self.content_type = Some("text/plain;charset=utf-8");
+        }
+    }
+
     fn generated(&self) -> impl Iterator<Item = (&str, &str)> {
         [
             self.date.as_deref().map(|value| ("date", value)),

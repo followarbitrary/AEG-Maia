@@ -355,7 +355,7 @@ fn begin(ctx: &WorkerContext, address: SocketAddr) -> std::io::Result<Connecting
 | 参数 | 默认值 | 控制范围 |
 | --- | ---: | --- |
 | `workers` | 2 | 每代 worker 数 |
-| `worker_cpu_affinity` | `[]` | 继承 CPU 掩码，可设为 `"auto"` 或按本代顺序指定 CPU 列表 |
+| `worker_cpu_affinity` | `[]` | 继承 CPU 掩码，可设为 `"auto"`、Linux 的 [`"auto_avoid_rx"`](docs/worker-process.md#绑核) 或按本代顺序指定 CPU 列表 |
 | `worker_identity` | 继承 | Linux 子进程的非 root UID 和 GID，变更需要新 master |
 | `worker_limits` | 继承 | Linux 子进程的软硬限额，重载时应用到新代 |
 | `network_event_batch` | 512 | Linux 每轮 epoll 返回的事件上限 |

@@ -7,6 +7,62 @@ import stallprobe
 
 
 class StallTests(unittest.TestCase):
+    def test_partial_intervals_cannot_establish_the_peak(self):
+        raw = dict(offset_ns=0, offset_shift_us=0, cpus={})
+        sample = dict(start_unix_ns=1, elapsed_s=1, slow_requests_omitted=1,
+                      slow_requests=[dict(lane=1, start_us=0, end_us=50000)])
+        report = stallprobe.report(raw, sample)
+        self.assertNotIn("peak_slow", report)
+        self.assertNotIn("max_request_late", report)
+
+    def test_max_request_overlap_merges_cpu_handoffs_and_clips_in_nanoseconds(self):
+        # The two-CPU threshold stays satisfied when 7 hands off to 8 at 6 ms.
+        # The second run contains the only all-CPU interval.
+        base = 3_000_000_000_000_000
+
+        def probe(*intervals):
+            return dict(samples=10, cpu_us=10, first_ns=base, last_ns=base + 20_000_000,
+                        intervals=[(base + a * 1_000_000, base + b * 1_000_000)
+                                   for a, b in intervals])
+
+        raw = dict(offset_ns=1234, offset_shift_us=0, cpus={
+            2: probe((0, 8), (11, 19)),
+            7: probe((1, 6), (10, 17)),
+            8: probe((6, 9), (12, 18)),
+        })
+        sample = dict(start_unix_ns=base + 1234, elapsed_s=0.020,
+                      max_start_us=2000.001, max_end_us=14000.002)
+        expected = dict(at_least_two=dict(total_us=9000.001, longest_us=5999.999),
+                        all_cpus=dict(total_us=2000.002, longest_us=2000.002))
+        self.assertEqual(stallprobe.report(raw, sample)["max_request_late"], expected)
+        # The maximum is independent of the origin and truncated slow detail.
+        sample.update(slow_requests=[], slow_requests_omitted=1)
+        shifted = stallprobe.report(raw, sample, origin_ns=base + 10000)
+        self.assertEqual(shifted["max_request_late"], expected)
+        self.assertNotIn("peak_slow", shifted)
+
+    def test_max_request_overlap_distinguishes_zero_from_missing_data(self):
+        raw = dict(offset_ns=0, offset_shift_us=0, cpus={})
+        sample = dict(start_unix_ns=0, elapsed_s=1, max_start_us=0, max_end_us=3000)
+
+        def late():
+            return stallprobe.report(raw, sample)["max_request_late"]
+
+        self.assertIn("unavailable", late())
+        raw["cpus"][4] = dict(samples=1, cpu_us=10, first_ns=0, last_ns=3_000_000,
+                              intervals=[(1_000_000, 3_000_000)])
+        self.assertEqual(late(), dict(all_cpus=dict(total_us=2000, longest_us=2000)))
+        raw["cpus"][9] = dict(samples=2, cpu_us=10, first_ns=0, last_ns=5_000_000,
+                              intervals=[(3_000_000, 5_000_000)])
+        zero = dict(total_us=0, longest_us=0)
+        self.assertEqual(late(), dict(at_least_two=zero, all_cpus=zero))
+        raw["cpus"][4]["last_ns"] -= 1
+        self.assertIn("unavailable", late())
+        self.assertNotIn("all_cpus", late())
+        self.assertEqual(late()["incomplete_cpus"], [4])
+        sample["elapsed_s"] = 0.002
+        self.assertEqual(late(), dict(unavailable="request outside measurement"))
+
     def test_calibration_discards_preempted_read(self):
         with (
             patch("time.monotonic_ns", side_effect=[0, 9000] + [10000, 10002] * 7),
@@ -55,4 +111,7 @@ class StallTests(unittest.TestCase):
             time.sleep(0.01)
         self.assertEqual(set(raw["cpus"]), os.sched_getaffinity(0))
         self.assertTrue(all(x["samples"] for x in raw["cpus"].values()))
-        self.assertIn("events", stallprobe.report(raw, dict(start_unix_ns=begin, elapsed_s=0.01)))
+        report = stallprobe.report(raw, dict(start_unix_ns=begin, elapsed_s=0.01,
+                                              max_start_us=0, max_end_us=5000))
+        self.assertIn("events", report)
+        self.assertIn("all_cpus", report["max_request_late"])

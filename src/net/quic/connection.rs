@@ -51,6 +51,8 @@ impl From<u64> for Close {
 // borrows the protected packet, while recovery retains its own frames.
 #[derive(Default)]
 pub(super) struct SendScratch {
+    #[cfg(target_os = "linux")]
+    pub(super) upload_pacing: super::flows::UploadPacing,
     prefix: Vec<u8>,
     datagram: Vec<u8>,
 }
@@ -156,11 +158,12 @@ impl<A: Application> Connection<A> {
     // Timer delivery can lag a receive batch. Use the very same absolute
     // deadlines before decrypting a packet and when the timer is dispatched.
     pub fn deadline(&self, config: &Config) -> Instant {
-        let mut idle = if self.flows.idle() {
-            config.keep_alive_timeout_ms
-        } else {
-            config.idle_timeout_ms
-        };
+        let mut idle =
+            if config.keep_alive_timeout_ms != config.idle_timeout_ms && self.flows.idle() {
+                config.keep_alive_timeout_ms
+            } else {
+                config.idle_timeout_ms
+            };
         if self.handshake.peer.idle_ms != 0 {
             idle = idle.min(self.handshake.peer.idle_ms);
         }
@@ -572,6 +575,9 @@ impl<A: Application> Connection<A> {
                 next = next.min(until);
             }
         }
+        // A queued credit from a previous turn may be a blocked send.
+        // Only a fresh batch can use this turn's ACK for reply feedback.
+        let fresh_batch = cfg!(target_os = "linux") && self.spaces[2].queue.is_empty();
         if self.closing.is_none() {
             if let Some(info) = &self.handshake.info {
                 let mut ctx = Context::new(&service.app, info, events, now, waker, next);
@@ -584,6 +590,8 @@ impl<A: Application> Connection<A> {
                     PathLimits {
                         send: self.path.window(),
                         rtt: self.path.measured_rtt(),
+                        #[cfg(target_os = "linux")]
+                        defer_uploads: scratch.upload_pacing.on_turn(now),
                     },
                 ) {
                     self.closing = Some(code);
@@ -643,6 +651,7 @@ impl<A: Application> Connection<A> {
         let SendScratch {
             prefix: ack,
             datagram,
+            ..
         } = scratch;
         for level in LEVELS {
             let i = level as usize;
@@ -650,6 +659,7 @@ impl<A: Application> Connection<A> {
                 continue;
             }
             self.spaces[i].recover(&mut self.path, now);
+            let mut fresh_ack = None;
             while budget > 0 {
                 let space = &mut self.spaces[i];
                 let with_frame =
@@ -664,8 +674,25 @@ impl<A: Application> Connection<A> {
                 let with_frame = with_frame && ack.len() + space.queue[0].data.len() <= FRAME_LIMIT;
                 if with_frame && level == Level::Application {
                     let limit = FRAME_LIMIT - ack.len();
-                    if budget >= 2 && self.validated && space.queue[0].data.first() == Some(&0x0e) {
-                        space.pack_replies(limit, &self.path);
+                    let first = space.queue[0].data.first();
+                    if budget >= 2
+                        && self.validated
+                        && (first == Some(&0x0e) || space.queue.complete_reply(0).is_some())
+                    {
+                        if fresh_batch
+                            && space.can_trail_credit(limit, &self.path)
+                            && !service.app.wants_initial_write()
+                        {
+                            self.flows.trail_credit(space);
+                        }
+                        // With one receive queue, start one reply early
+                        // while the following datagram is being packed.
+                        // When rotating queues, put more complete replies
+                        // in the first datagram to drain each batch sooner.
+                        let lead = !service.rotating_queues && budget >= 3;
+                        space.pack_replies_with(limit, &self.path, lead, fresh_ack, |id| {
+                            self.flows.completed_upload(id)
+                        });
                     } else {
                         space.pack_streams(limit);
                     }
@@ -685,6 +712,15 @@ impl<A: Application> Connection<A> {
                 self.sent += datagram.len();
                 budget -= 1;
                 let space = &mut self.spaces[i];
+                // Only the immediately preceding successful send counts.
+                // Never use a probe, recovered frame or bare ACK.
+                fresh_ack = (space.ack
+                    && fresh_batch
+                    && with_frame
+                    && level == Level::Application
+                    && !space.probe_pending
+                    && space.queue.pending_len() == space.queue.len())
+                .then_some(pn);
                 space.ack = false;
                 if with_frame {
                     if !self.sent_since_receive {
@@ -717,7 +753,7 @@ impl<A: Application> Connection<A> {
     fn protect(
         &mut self,
         level: Level,
-        prefix: &mut Vec<u8>,
+        prefix: &[u8],
         with_frame: bool,
         out: &mut Vec<u8>,
     ) -> Option<()> {
@@ -725,15 +761,12 @@ impl<A: Application> Connection<A> {
         let number = space.next;
         // Never reuse an AEAD nonce, including after a failed UDP send.
         space.next += 1;
-        // A data-only packet can encrypt straight from its retained frame.
-        // Only piggybacked ACKs need a contiguous scratch buffer.
-        let data = if with_frame && prefix.is_empty() {
-            space.queue[0].data.as_slice()
+        // Append the ACK and retained frame directly to the outgoing packet.
+        // Recovery still owns the original frame if the send would block.
+        let data = if with_frame {
+            (prefix, space.queue[0].data.as_slice())
         } else {
-            if with_frame {
-                prefix.extend_from_slice(&space.queue[0].data);
-            }
-            prefix.as_slice()
+            (&[][..], prefix)
         };
         let keys = self.handshake.keys[level as usize].as_mut()?;
         if level == Level::Application {
@@ -774,6 +807,7 @@ impl<A: Application> Connection<A> {
         let SendScratch {
             prefix: frame,
             datagram: packet,
+            ..
         } = scratch;
         frame.clear();
         match reason {

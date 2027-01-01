@@ -2,6 +2,8 @@
 
 [返回文档目录](README.md) · [HTTP/3 性能](http3-performance.md) · [换代与退出](#换代与退出验证) · [复测](#如何复测)
 
+> Linux 现已改用端点级调度间隔和接收预算信号，并在有待发 ACK 时合并部分已完成上传的短响应，详见[最新收包复测](quic-workers.md#linux-收包复测)。下文的逐连接调度说明对应当时的版本。
+>
 > 历史实测以 `cd09be6` 为重构前基线。文中的版本名和结果仅适用于当时的构建，见[各批次的测量范围](http-phase-engine.md#回归覆盖)。
 
 [上轮结果](http3-phase-tail.md)中，同核的 4 KiB POST 出现过 +7.24% 和 −7.46% 两批结果。本轮单独增加可运行进程，检查调度、上传和短响应之间的关系。下文用 `before` 表示重构前的 `cd09be65d9f81dbda103eb6ad8b12eaaa0e44548`，`prior` 表示上轮交付版，`after` 表示本轮，`repeat` 再启动一次 `before`。

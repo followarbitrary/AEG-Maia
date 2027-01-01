@@ -20,6 +20,7 @@ import (
 	"net/netip"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -288,7 +289,62 @@ func clientTLSConfig(proto, file string) (*tls.Config, error) {
 	return &tls.Config{RootCAs: certs, ServerName: "localhost", NextProtos: []string{"h3"}}, nil
 }
 
-func dial(proto, target string, config *tls.Config, w *workload, verify *h1Verifier) (get, func(), error) {
+// Map connection indices to stable source ports before parallel dials.
+// Zero preserves quic-go's ephemeral port selection for every connection.
+type h3PortBase int
+
+func h3Ports(proto string, count int) (h3PortBase, error) {
+	raw, set := os.LookupEnv("H3_PORT_BASE")
+	if proto != "h3" || !set {
+		return 0, nil
+	}
+	value, err := strconv.ParseUint(raw, 10, 16)
+	start := int(value)
+	serverPort := int(netip.MustParseAddrPort(server).Port())
+	if err != nil || start == 0 || count < 1 || count > 65536-start ||
+		(start <= serverPort && serverPort < start+count) {
+		return 0, fmt.Errorf("invalid H3_PORT_BASE %q for %d connections to %s", raw, count, server)
+	}
+	return h3PortBase(start), nil
+}
+
+func (base h3PortBase) port(i int) int {
+	if base == 0 {
+		return 0
+	}
+	return int(base) + i
+}
+
+func dialH3(ctx context.Context, config *tls.Config, port int) (quic.Connection, func(), error) {
+	cfg := &quic.Config{DisablePathMTUDiscovery: true, Versions: []quic.Version{quic.Version1}}
+	if port == 0 {
+		conn, err := quic.DialAddr(ctx, server, config, cfg)
+		if err != nil {
+			return nil, nil, err
+		}
+		return conn, func() { conn.CloseWithError(0, "") }, nil
+	}
+	remote, err := net.ResolveUDPAddr("udp", server)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Match DialAddr's socket family. A busy port must fail the run.
+	socket, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: port})
+	if err != nil {
+		return nil, nil, err
+	}
+	conn, err := quic.Dial(ctx, socket, remote, config, cfg)
+	if err != nil {
+		socket.Close()
+		return nil, nil, err
+	}
+	return conn, func() {
+		conn.CloseWithError(0, "")
+		socket.Close()
+	}, nil
+}
+
+func dial(proto, target string, config *tls.Config, w *workload, verify *h1Verifier, h3Port int) (get, func(), error) {
 	if proto == "h1" || proto == "tls" || proto == "h2" {
 		conn, err := net.DialTimeout("tcp4", target, timeout)
 		if err != nil {
@@ -348,11 +404,26 @@ func dial(proto, target string, config *tls.Config, w *workload, verify *h1Verif
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	conn, err := quic.DialAddr(ctx, server, config, &quic.Config{DisablePathMTUDiscovery: true, Versions: []quic.Version{quic.Version1}})
+	conn, closeConn, err := dialH3(ctx, config, h3Port)
 	if err != nil {
 		return nil, nil, err
 	}
 	client := new(http3.Transport).NewClientConn(conn)
+	if len(w.upload) == 0 {
+		// Dial and DialAddr return after the handshake. Only the read-only
+		// GET header template is shared. Each request owns a fresh stream,
+		// deadline and cancellation callback through body verification.
+		template, err := w.request(context.Background())
+		if err != nil {
+			closeConn()
+			return nil, nil, err
+		}
+		return func() error {
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			return getH3(ctx, client, template)
+		}, closeConn, nil
+	}
 	return func() error {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
@@ -360,17 +431,63 @@ func dial(proto, target string, config *tls.Config, w *workload, verify *h1Verif
 		if err != nil {
 			return err
 		}
-		if len(w.upload) != 0 {
-			defer req.Body.Close()
-			stream, err := client.OpenRequestStream(ctx)
-			if err != nil {
-				return err
-			}
-			return postH3(stream, req, w.upload)
+		defer req.Body.Close()
+		stream, err := client.OpenRequestStream(ctx)
+		if err != nil {
+			return err
 		}
-		res, err := client.RoundTrip(req)
-		return check(res, err, 3)
-	}, func() { conn.CloseWithError(0, "") }, nil
+		return postH3(stream, req, w.upload)
+	}, closeConn, nil
+}
+
+func getH3(ctx context.Context, client *http3.ClientConn, template *http.Request) (err error) {
+	s, err := client.OpenRequestStream(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+	// Interrupt a blocked write or read only on cancellation. Reset in the
+	// caller goroutine so CancelWrite never races the request FIN.
+	stop := context.AfterFunc(ctx, func() { _ = s.SetDeadline(time.Now()) })
+	received := false
+	defer func() {
+		stop()
+		// Once final headers arrive, check owns the body and closes it.
+		// Preserve status and validation errors even if the context expires
+		// during cleanup. A blocked body read can still hit our deadline.
+		if err != nil && (!received || errors.Is(err, os.ErrDeadlineExceeded)) {
+			const cancel = quic.StreamErrorCode(http3.ErrCodeRequestCanceled)
+			s.CancelRead(cancel)
+			s.CancelWrite(cancel)
+			if ctx.Err() != nil {
+				err = ctx.Err()
+			}
+		}
+	}()
+	if err := s.SendRequestHeader(template); err != nil {
+		return err
+	}
+	// As in ClientConn.doRequest, read the response even after STOP_SENDING
+	// made Close fail. The peer can still send a status or a stream error.
+	_ = s.Close()
+	// Match quic-go v0.48.2 ClientConn.doRequest for a bodyless request.
+	// SendRequestHeader and ReadResponse own gzip negotiation and decoding.
+	// A 1xx shares the stream with the next response, so don't close it.
+	for interim := 0; ; interim++ {
+		res, err := s.ReadResponse()
+		if err != nil {
+			return err
+		}
+		if res.StatusCode < 100 || res.StatusCode >= 200 || res.StatusCode == http.StatusSwitchingProtocols {
+			received = true
+			return check(res, nil, 3)
+		}
+		if interim == 5 {
+			return errors.New("http: too many 1xx informational responses")
+		}
+	}
 }
 
 // Only the fixed POST fixture owns an immutable, exact-length body. Keep the
@@ -454,6 +571,7 @@ type result struct {
 	failure                             error
 	planned, lag                        []time.Duration
 	claims                              []claim // Only populated by shared H1 dispatch.
+	probe                               *closedProbe
 }
 
 // Arrivals start at t=0 and exclude the right edge. Bound both products
@@ -504,10 +622,13 @@ func (r *result) record(scheduled, start, end, deadline time.Time, err error) {
 	if !end.After(deadline) {
 		r.within++
 	}
-	r.latency = append(r.latency, end.Sub(start))
+	latency := end.Sub(start)
+	r.latency = append(r.latency, latency)
 	if !scheduled.IsZero() {
 		r.planned = append(r.planned, end.Sub(scheduled))
 		r.lag = append(r.lag, start.Sub(scheduled))
+	} else if r.probe != nil {
+		r.probe.observe(start, latency)
 	}
 }
 
@@ -588,11 +709,15 @@ func main() {
 	if *proto != "h1" && *proto != "tls" && *proto != "h2" && *proto != "h3" {
 		log.Fatal("invalid settings")
 	}
+	count := (*lanes + *streams - 1) / *streams
+	ports, err := h3Ports(*proto, count)
+	if err != nil {
+		log.Fatal(err)
+	}
 	tlsConfig, err := clientTLSConfig(*proto, "cert.pem")
 	if err != nil {
 		log.Fatal(err)
 	}
-	count := (*lanes + *streams - 1) / *streams
 	// Writes borrow the immutable request. Each H1 connection owns its reader
 	// and verifier, including any scratch space for split bodies.
 	work := newWorkload(*h1HeadBytes, *upload, *pipeline)
@@ -611,7 +736,7 @@ func main() {
 			if *proto == "h1" || *proto == "tls" {
 				verifiers[i] = newH1Verifier(expected, *h1Parser)
 			}
-			conns[i], closeConn[i], err = dial(*proto, *target, tlsConfig, work, verifiers[i])
+			conns[i], closeConn[i], err = dial(*proto, *target, tlsConfig, work, verifiers[i], ports.port(i))
 			if err != nil {
 				log.Fatalf("dial %d [%s]: %v", i, classify(err), err)
 			}
@@ -660,6 +785,8 @@ func main() {
 			if *rate > 0 {
 				r.planned = make([]time.Duration, 0, n)
 				r.lag = make([]time.Duration, 0, n)
+			} else if *stallProbe {
+				r.probe = newClosedProbe(&begin, *duration, *lanes)
 			}
 			ready.Done()
 			<-start
@@ -704,6 +831,9 @@ func main() {
 		stop()
 	}
 	summary := summarize(results, count, *rate, scheduled, *duration, elapsed)
+	if ports != 0 {
+		summary["h3_port_base"] = int(ports)
+	}
 	if *stallProbe {
 		var window time.Duration
 		if *windowOnly {
@@ -892,12 +1022,70 @@ type requestInterval struct {
 	EndUS   float64 `json:"end_us"`
 }
 
+// Closed loops have no planned timestamps. Save only slow intervals and
+// the maximum, using the request clock reads already needed by record.
+type closedProbe struct {
+	begin             *time.Time // Published to all lanes by the start barrier.
+	longest, maxStart time.Duration
+	slow              []requestInterval
+	omitted           int
+}
+
+func newClosedProbe(begin *time.Time, duration time.Duration, lanes int) *closedProbe {
+	// A serial lane can have at most one more slow request in drain.
+	// Reserve at most 65536 intervals across all lanes before the barrier.
+	n := min(int64(duration/(slowThresholdMS*time.Millisecond))+1, int64((1<<16)/lanes))
+	return &closedProbe{begin: begin, longest: -1, slow: make([]requestInterval, 0, n)}
+}
+
+func (p *closedProbe) observe(start time.Time, latency time.Duration) {
+	if latency <= p.longest && latency < slowThresholdMS*time.Millisecond {
+		return
+	}
+	offset := start.Sub(*p.begin)
+	if latency > p.longest {
+		p.longest, p.maxStart = latency, offset
+	}
+	if latency >= slowThresholdMS*time.Millisecond {
+		if len(p.slow) == cap(p.slow) {
+			p.omitted++
+			return
+		}
+		p.slow = append(p.slow, requestInterval{StartUS: float64(offset) / 1e3, EndUS: float64(offset+latency) / 1e3})
+	}
+}
+
 // Reconstruct intervals from per-lane samples after timing. Only the origin
 // uses wall time. Offsets are monotonic, including requests completed in drain.
 // A nonzero window limits only the timeline, leaving whole-run totals intact.
 func addStallProbe(summary map[string]any, begin time.Time, results []result, rate int64, window time.Duration) {
 	summary["start_unix_ns"] = begin.UnixNano()
 	if rate == 0 {
+		slow := []requestInterval{}
+		omitted := 0
+		var peak *closedProbe
+		for lane, r := range results {
+			p := r.probe
+			if p == nil {
+				continue
+			}
+			if peak == nil || p.longest > peak.longest || (p.longest == peak.longest && p.maxStart < peak.maxStart) {
+				peak = p
+			}
+			for _, interval := range p.slow {
+				interval.Lane = lane
+				slow = append(slow, interval)
+			}
+			omitted += p.omitted
+		}
+		summary["slow_requests"] = slow
+		if omitted != 0 {
+			summary["slow_requests_omitted"] = omitted
+		}
+		if peak != nil && peak.longest >= 0 {
+			summary["max_start_us"] = float64(peak.maxStart) / 1e3
+			summary["max_end_us"] = float64(peak.maxStart+peak.longest) / 1e3
+		}
 		return
 	}
 	due := func(lane, i int) time.Duration {

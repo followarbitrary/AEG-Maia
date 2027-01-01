@@ -66,7 +66,7 @@ fn validate_loaded(
     config
         .process
         .worker_cpu_affinity
-        .resolve(config.process.workers)?;
+        .preflight(config.process.workers)?;
     for module in registry.modules() {
         if let Some(value) = config.modules.get_mut(module.name()) {
             let inputs = module

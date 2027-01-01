@@ -88,6 +88,11 @@ class LoadConfigTests(unittest.TestCase):
                     else:
                         self.assertIn(f"max_concurrent_streams = {streams}\n", text)
 
+    def test_closed_loop_probe_keeps_zero_rate(self):
+        args = run.parse_args(["--modes", "off", "--stall-probe", "--no-shaping"])
+        self.assertEqual(args.rate, 0)
+        self.assertTrue(args.stall_probe)
+
     def test_invalid_runners_rejected_before_starting(self):
         for flags in [
             ["--workers", "0"],
@@ -101,7 +106,7 @@ class LoadConfigTests(unittest.TestCase):
             ["--modes", "off", "--streams", "1025"],
             ["--pool", "1025"],
             ["--rate", "-1"],
-            ["--stall-probe"],
+            ["--stall-probe", "--modes", "on", "--curl-requests", "1"],
             ["--rate", "1", "--stall-probe", "--modes", "on", "--curl-requests", "1"],
             ["--no-shaping", "--rtt", "0", "10"],
             ["--no-shaping", "--loss", "0.1"],

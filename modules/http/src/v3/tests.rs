@@ -1240,6 +1240,9 @@ fn buffered_reply_credit_never_pulls_a_reader_or_overwrites_continue() {
     let mut s = Session::new(Default::default(), Reader);
     let mut ch = s.open(&method_head(b"GET", b"/", &[]), true);
     ch.tick(&mut s, 0).unwrap();
+    let headers = ch.tx.data.clone();
+    assert!(!Http3::append_buffered_fin(&mut ch.stream, &mut ch.tx.data, 8192).unwrap());
+    assert_eq!(ch.tx.data, headers);
     assert!(Http3::take_buffered_fin(&mut ch.stream, 8192).is_none());
     assert!(ch.stream.sending() && !ch.tx.finish);
 
@@ -1775,6 +1778,53 @@ fn run_parity(case: crate::parity::Case) {
         }
         assert!(channel.tx.finish && !channel.stream.reset);
         assert_eq!(body, frame::data(b"stale"));
+    }
+}
+
+#[test]
+fn combined_data_fin_preserves_headers_and_charges_only_the_suffix_to_credit() {
+    for n in [2, 63, 64, 512] {
+        let body = vec![7; n];
+        let mut session = Session::new(HttpConfig::default(), Buffered(body.clone().into()));
+        let mut ch = session.open(&method_head(b"GET", b"/", &[]), true);
+        ch.tick(&mut session, 0).unwrap();
+        let mut data = std::mem::take(&mut ch.tx.data);
+        let headers = Vec::from(data.clone());
+        let mut wire = headers.as_slice();
+        assert_eq!(response_fields(&mut wire)[0].1, b"200");
+        assert!(wire.is_empty());
+
+        let suffix = frame::data(&body);
+        let capacity = Output::queued_capacity(headers.len() + suffix.len());
+        // Exercise both the original QPACK buffer and a pre-reserved
+        // transport buffer. Excess encoder capacity need not be retained
+        // later when the transport constructs the reliable STREAM.
+        if n == 63 {
+            data.reserve_exact(capacity - data.len());
+        }
+        let before = data.capacity();
+        let original = data.as_slices().0.as_ptr();
+        assert!(!Http3::append_buffered_fin(&mut ch.stream, &mut data, suffix.len() - 1).unwrap());
+        assert_eq!(data, headers);
+        assert!(ch.stream.sending());
+        assert_eq!(
+            session.lease.buffer_limit(),
+            session.app.config.max_buffer_bytes - n
+        );
+
+        assert!(Http3::append_buffered_fin(&mut ch.stream, &mut data, suffix.len()).unwrap());
+        assert!(!ch.stream.sending());
+        assert_eq!(
+            session.lease.buffer_limit(),
+            session.app.config.max_buffer_bytes
+        );
+        assert!(!Http3::append_buffered_fin(&mut ch.stream, &mut data, suffix.len()).unwrap());
+        assert!(data.capacity() >= capacity);
+        if before >= capacity {
+            assert_eq!(data.capacity(), before);
+            assert_eq!(data.as_slices().0.as_ptr(), original);
+        }
+        assert_eq!(Vec::from(data), [headers, suffix].concat());
     }
 }
 

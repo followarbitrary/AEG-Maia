@@ -456,7 +456,7 @@ impl<A: Application> Connection<A> {
             self.handshake.phase.as_mut()?.seal_into(
                 peer,
                 pn,
-                frames,
+                (&[], frames),
                 keys,
                 space.acknowledged,
                 &mut scratch.datagram,

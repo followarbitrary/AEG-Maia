@@ -41,9 +41,9 @@ fn target(slot: usize, label: u64) -> Target {
 }
 
 fn payload(index: usize, datagram: &Datagram) -> Vec<u8> {
-    encode(index, datagram, &mut [0; HEADER + MAX_PAYLOAD])
-        .unwrap()
-        .to_vec()
+    let mut bytes = encode_header(index, datagram).unwrap().to_vec();
+    bytes.extend_from_slice(&datagram.bytes[..datagram.len]);
+    bytes
 }
 
 #[test]
@@ -80,10 +80,11 @@ fn handoff_preserves_full_paths_and_rejects_invalid_lengths_and_tags() {
         bytes[tag] = 9;
         assert!(Forwarded::decode(bytes).is_none());
     }
-    let mut frame = [0; HEADER + MAX_PAYLOAD];
-    assert!(encode(65536, &datagram, &mut frame).is_none());
+    assert!(encode_header(65536, &datagram).is_none());
     datagram.len += 1;
-    assert!(encode(0, &datagram, &mut frame).is_none());
+    assert!(encode_header(0, &datagram).is_none());
+    datagram.len = 0;
+    assert!(encode_header(0, &datagram).is_none());
 }
 
 #[test]
@@ -130,6 +131,8 @@ fn shared_queues_route_rebound_short_headers_by_cid_and_early_data_by_path() {
         .pop()
         .expect("route by server CID");
     assert_eq!(slot, 2);
+    assert_eq!(bytes[..2], ((HEADER + datagram.len) as u16).to_be_bytes());
+    assert_eq!(bytes[2..], payload(102, &datagram));
     let (index, packet) = Forwarded::decode(bytes[2..].to_vec()).unwrap();
     assert_eq!(index, 102);
     receiver.deliver(packet, Source::Shared, true);
@@ -286,8 +289,11 @@ fn drained_queue_still_relays_migrated_packets_until_its_sibling_drains() {
     // in the other worker, which has not finished its own drain yet.
     let client = UdpSocket::bind("127.0.0.1:0").unwrap();
     client.send_to(&[0], address).unwrap();
-    let ingress = poller.wait(1000).unwrap()[0] as usize - 10;
+    let ready = poller.wait(1000).unwrap();
+    let ingress = ready[0] as usize - 10;
     let worker = &workers[ingress];
+    let base = 10 + ingress as u64;
+    worker.udp_readiness(base, &ready);
     let server = &mut servers[ingress];
     server.quiesce();
     server.tick(|_| panic!("unexpected admission")).unwrap();
@@ -296,6 +302,7 @@ fn drained_queue_still_relays_migrated_packets_until_its_sibling_drains() {
     let mut short = [0x40; 40];
     short[9..17].copy_from_slice(&(12 - ingress as u64).to_be_bytes());
     client.send_to(&short, address).unwrap();
+    worker.udp_readiness(base, &poller.wait(1000).unwrap());
     server.tick(|_| panic!("unexpected admission")).unwrap();
     assert_eq!(mailbox.0.lock().unwrap().pop().unwrap().0, 2 - ingress);
 
@@ -475,10 +482,11 @@ fn shared_messages_group_by_peer_and_preserve_packet_boundaries() {
     let peer = mailbox.peers()[0].clone();
     let large = [0x42; HEADER + MAX_PAYLOAD];
     for _ in 0..SHARED_BATCH {
-        batch.push(peer.clone(), &large, &relay);
+        batch.push(peer.clone(), &[0x42; HEADER], &large[HEADER..], &relay);
     }
+    assert_eq!(batch.others.capacity(), 0);
     let other = mailbox.peers()[1].clone();
-    batch.push(other, &[7; HEADER + 1], &relay);
+    batch.push(other, &[7; HEADER], &[7], &relay);
     batch.flush(&relay);
     let sent = mailbox.0.lock().unwrap();
     assert_eq!(sent.len(), 3);
@@ -494,11 +502,11 @@ fn shared_messages_group_by_peer_and_preserve_packet_boundaries() {
     }
     assert_eq!(count, SHARED_BATCH);
     assert_eq!(sent[2].0, 2);
-    assert!(batch.0.is_empty());
+    assert!(batch.first.is_none() && batch.others.is_empty());
     drop(sent);
     // Dedicated Linux readers can process more than one peer batch per turn.
     for _ in 0..SHARED_BATCH + 1 {
-        batch.push(peer.clone(), &[7; HEADER + 1], &relay);
+        batch.push(peer.clone(), &[7; HEADER], &[7], &relay);
     }
     batch.flush(&relay);
     let sent = mailbox.0.lock().unwrap();
@@ -595,6 +603,106 @@ fn shared_connector(queues: u64, mailbox: Arc<Mailbox>) -> Connector {
     connector
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn shared_inbox_reuses_only_bounded_single_packet_messages() {
+    let connector = shared_connector(1, Arc::default());
+    let poller = crate::platform::Poller::new().unwrap();
+    connector.register_udp(&poller, 11).unwrap();
+    connector.grant_udp(None, false, &poller, 11).unwrap();
+    let _server = relay_server(&connector);
+    let relay = connector.udp[0].1.relay().unwrap();
+    let mut datagram = Datagram {
+        peer: "192.0.2.1:42".parse().unwrap(),
+        local: Some("192.0.2.2".parse().unwrap()),
+        len: 40,
+        ..Default::default()
+    };
+    datagram.bytes[0] = 0x40;
+    datagram.bytes[9..17].copy_from_slice(&relay.label());
+    let packet = payload(0, &datagram);
+    let mut frame = (packet.len() as u16).to_be_bytes().to_vec();
+    frame.extend_from_slice(&packet);
+    let single = frame.clone();
+    let storage = single.as_ptr();
+    connector.deliver_quic(single, true);
+    let mut oversized = Vec::with_capacity(MAX_PEER_PAYLOAD);
+    oversized.extend_from_slice(&frame);
+    connector.deliver_quic(oversized, true);
+    connector.deliver_quic(frame.repeat(2), true);
+    {
+        let inbox = relay.inbox.lock().unwrap();
+        assert_eq!(inbox.packets.len(), 4);
+        assert_eq!(inbox.packets[0].payload.as_ptr(), storage);
+        assert_eq!(inbox.packets[0].offset, HEADER + 2);
+        for entry in inbox.packets.iter().skip(1) {
+            assert_eq!(entry.payload, packet);
+            assert!(entry.payload.capacity() <= HEADER + MAX_PAYLOAD);
+        }
+    }
+    let mut slots: [Datagram; 4] = std::array::from_fn(|_| Datagram::default());
+    assert_eq!(relay.receive(&mut slots), slots.len());
+    for slot in slots {
+        assert_eq!(slot.peer, datagram.peer);
+        assert_eq!(slot.local, datagram.local);
+        assert_eq!(&slot.bytes[..slot.len], &datagram.bytes[..datagram.len]);
+    }
+    assert!(!relay.pending());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn single_shared_queue_waits_for_epoll_but_peer_delivery_does_not() {
+    let mailbox = Arc::new(Mailbox::default());
+    let connector = shared_connector(1, mailbox.clone());
+    let mut poller = crate::platform::Poller::new().unwrap();
+    connector.register_udp(&poller, 11).unwrap();
+    connector.grant_udp(None, false, &poller, 11).unwrap();
+    let mut server = relay_server(&connector);
+    let socket = &connector.udp[0].1;
+    let relay = socket.relay().unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut packet = Datagram {
+        peer: client.local_addr().unwrap(),
+        len: 40,
+        ..Default::default()
+    };
+    packet.bytes[0] = 0x40;
+    packet.bytes[9..17].copy_from_slice(&12u64.to_be_bytes());
+    client
+        .send_to(&packet.bytes[..40], socket.local_addr().unwrap())
+        .unwrap();
+
+    // Neither a timer nor a message for this CID grants a kernel read.
+    connector.udp_readiness(11, &[10, 12]);
+    server.tick(|_| panic!("unexpected admission")).unwrap();
+    assert!(mailbox.0.lock().unwrap().is_empty());
+    assert_eq!(server.datagrams.capacity(), 0);
+    packet.bytes[9..17].copy_from_slice(&relay.label());
+    let payload = payload(0, &packet);
+    let mut frame = (payload.len() as u16).to_be_bytes().to_vec();
+    frame.extend_from_slice(&payload);
+    connector.deliver_quic(frame, true);
+    assert!(relay.pending());
+    server.tick(|_| panic!("unexpected admission")).unwrap();
+    assert!(!relay.pending());
+    assert!(!server.datagrams.is_empty());
+    assert!(mailbox.0.lock().unwrap().is_empty());
+
+    // A stale hint must not carry across a pause and re-grant.
+    connector.udp_readiness(11, &poller.wait(1000).unwrap());
+    assert!(socket.readable());
+    connector.release_udp(&[0], &poller, 11).unwrap();
+    assert!(!socket.readable());
+    connector.grant_udp(None, false, &poller, 11).unwrap();
+    connector.udp_readiness(11, &poller.wait(1000).unwrap());
+    server.tick(|_| panic!("unexpected admission")).unwrap();
+    assert!(!socket.readable());
+    let sent = mailbox.0.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, 2);
+}
+
 #[cfg(windows)]
 #[test]
 fn busy_shared_reader_sends_two_separately_decodable_batches() {
@@ -689,6 +797,8 @@ fn shared_input_drains_peer_batch_and_rotates_between_hot_udp_queues() {
         super::super::SHARED_INBOX
     );
     server.ready.lock().unwrap().push_back(Cid::default());
+    #[cfg(target_os = "linux")]
+    connector.udp_readiness(11, &[11, 12]);
     for queue in 0..2 {
         server.tick(|_| panic!("unexpected admission")).unwrap();
         assert!(relay.inbox.lock().unwrap().packets.is_empty());

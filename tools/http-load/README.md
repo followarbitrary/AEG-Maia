@@ -208,6 +208,27 @@ podman run --rm --pull=never --network=none \
 
 `--no-shaping` 要求容器内只有 `lo`，附加 RTT 和丢包率均默认为零。显式传入非零 `--rtt`、`--loss` 或启用 `--curl-requests` 会报错。每轮记录 `shaping=false`，保留 `TcpActiveOpens` 等网络统计、CPU 和内存数据，省略队列报文与丢弃计数。带队列的矩阵使用 `shaping=true`，即使附加延迟和丢包均为零，也应分组比较。
 
+### HTTP/3 多队列回环对照
+
+最新的[多队列 GET 跨窗对照](../../docs/http3-get-residency.md)包含两批 12 秒窗、同端口复测和独立的上传三方对照。逐窗 CSV 另列 Worker CPU、RSS、发压晚发与积压。比较 P99.9 时请同时查看配对差值、跨窗 MAD 和最慢窗口。
+
+参见[短响应尾延迟复测](../../docs/http3-get-latency.md)。两版服务必须共用同一个客户端二进制。当前 HTTP/3 GET 在每条连接上复用只读请求头模板，每次请求独立开流、发送 FIN，并从开流到读完正文使用同一超时。仍校验最终状态、HTTP 版本、响应长度、完整内容和 EOF。POST、HTTP/1 和 HTTP/2 的发送路径不变。与旧版 `RoundTrip` 客户端比较时需另做对照。
+
+使用 Linux、至少 4 个允许的逻辑 CPU、Python 3.11 或更新版本、OpenSSL 和 iproute2。将用同一依赖锁和 `builds/https.toml` 构建的两个版本分别放在 `$out/before` 和 `$out/after`。从仓库根目录运行，`$out` 使用绝对路径。
+
+```sh
+(cd tools/http-load && CGO_ENABLED=0 go build -o "$out/client" .)
+sudo unshare -n sh -ec 'ip link set lo up
+    exec python3 -B tools/http-load/h3_workers.py --bin "$1" --ports 20000 23000 26000' \
+    load "$out" > "$out/h3-workers.jsonl"
+```
+
+可追加 `--duration-ms 6000` 将闭环和定速的单窗测量时长都改为 6 秒。省略时沿用闭环 1,950 ms、定速 2,750 ms。预热和收尾时间另计。
+
+脚本只在仅有回环接口的网络命名空间运行。每个端口组、每种负载依次测量两版，再按相反顺序各测一次，下一组交换首发版本。两名 Worker 与发压端分核。8 队列和双队列 GET 各用 128 路，双队列 4 KiB POST 用 64 路。32 监听定速组只向第一个地址以 8,000 RPS 上传。每次启动校验各监听实际队列数，遇到客户端失败、漏发或 UDP 收发错误会停止。原始记录先写入 JSONL，分析时检查命令退出状态和窗口总数。示例共 48 个窗口。另加 `--stall-probe` 可独立采集诊断数据。
+
+也可单独为 Go 客户端指定 `H3_PORT_BASE`。仅 HTTP/3 生效，连接 i 使用起点加 i 的 UDP 源端口，冲突或越界会报错。成功时输出 `h3_port_base`。默认仍由系统选择端口。固定源端口方便配对，不能保证跨网络命名空间的包哈希或 Worker 分布完全相同。
+
 ### 大文件、上传和 HTTP/1 流水线
 
 用本目录的 Go 客户端和 `run.py` 一起复测。以下三种负载互斥，均直连 Maia。保留相同客户端、轮数、CPU 配置和容器镜像，分别替换服务端程序进行对照。
@@ -374,11 +395,13 @@ maia_http_load --modes h1 --concurrency 128 --workers 2 --pool 128 --rate 72000 
   - 其余错误按 `eof`、`reset`、`timeout`、`invalid_response`、`other` 统计。
 - `TcpActiveOpens` 是隔离环境预热后至收尾的 TCP 主动打开数，可在下游不重拨时估计反代新建上游连接数。
 
-### 对齐定速积压与 vCPU 唤醒延迟
+### 对齐慢请求、定速积压与 vCPU 唤醒延迟
 
 Go 客户端默认输出 `ge_50ms` 和 `ge_100ms`。计数包含收尾阶段的成功请求，按实际发起至完整校验耗时判断，等于阈值也计入。整轮累计数可能重复计算同一连接上的多次慢请求。计划延迟可以在没有任何 50 ms 请求时超过 200 ms，见[原始样本与复现时间线](../../docs/http-proxy-baselines.md#http-proxy-stallprobe)。
 
-下面的诊断命令需要本目录新版客户端和 `stallprobe.py`。仅在需要时间线的定速轮启用 `--stall-probe`，并保留关闭该开关的对照。探针会增加调度开销。不要同时运行独立探针。
+下面的诊断命令需要本目录新版客户端和 `stallprobe.py`。闭环和定速 Go 客户端均支持 `--stall-probe`。探针会增加调度开销，请保留关闭该开关的对照，不要同时运行独立探针。
+
+闭环使用 `--rate 0`。它没有计划到达时刻，因而省略 `timeline_ms`。客户端复用发起和完成时钟，记录最长成功请求的位置和实际耗时至少 50 ms 的成功请求区间，包含截止后完成的请求。为限制占用，各并发槽平分最多 65,536 条明细的存储预算。超出时 `slow_requests_omitted` 给出未记录的条数，Python 省略 `peak_slow`。分位数、慢请求计数与最大值仍使用全部成功请求。HTTP/3 的 `lane` 是客户端串行循环编号，不能直接当作 Worker 或 QUIC 连接 ID。
 
 ```sh
 podman run --rm --pull=never --network=none \
@@ -389,9 +412,10 @@ podman run --rm --pull=never --network=none \
     --stall-probe > "$out/stalls.jsonl"
 ```
 
-- `start_unix_ns` 取 Go 实际放行各路请求的起点。发压后根据各路已有样本重建 `timeline_ms`。第 i 项为第 i 毫秒内的 [计划数、发起数、完成数]，左闭右开，从 0 到最后完成，包含收尾。累计计划减发起为桶末未发，累计发起减完成为桶末在途。请求失败时不提供时间线。末次完成达到 120 秒时省略时间线并输出 `timeline_error`。
+- `start_unix_ns` 取 Go 实际放行各路请求的起点。定速发压结束后根据各路已有样本重建 `timeline_ms`。第 i 项为第 i 毫秒内的 [计划数、发起数、完成数]，左闭右开，从 0 到最后完成，包含收尾。累计计划减发起为桶末未发，累计发起减完成为桶末在途。请求失败时不提供时间线。末次完成达到 120 秒时省略时间线并输出 `timeline_error`。
 - `max_start_us`、`max_end_us` 给出最长成功请求的起止时间。`slow_requests` 逐条记录实际耗时 ≥ 50 ms 的并发循环编号 `lane` 及相对起止微秒。`stall_probe.peak_slow` 标出同时在途的这类请求最多时的数量、区间与编号。HTTP/1 每路独占一个连接，HTTP/2、HTTP/3 可能共用连接。
 - 预热结束后，每个允许的 Linux CPU 启动一个普通优先级的绑核进程，每次睡眠 1 ms。相邻采样间隔减去 1 ms 达到 1 ms 时，`stall_probe.events` 记录 [CPU 编号、应醒微秒、实醒微秒]，裁剪至测量和收尾区间。`peak_late` 为同时迟到核数最多时的最长交集。全核迟到也可能来自虚拟机内排队，需结合宿主采样判断。
+- `stall_probe.max_request_late` 将晚醒区间裁剪到最长成功请求的实际起止时间。`at_least_two` 和 `all_cpus` 分别统计至少两核及全部采样核同时晚醒的累计墙钟时间 `total_us` 和最长连续时间 `longest_us`。核数变化但仍满足条件的区间只计一次。两项存在包含关系，不能相加或直接从请求耗时中扣除。仅有一个核时省略 `at_least_two`。采样覆盖不完整时返回 `unavailable`，没有请求时标时省略该字段。
 - 探针按单调时钟测量间隔，开始前换算到虚拟机 Unix 时间，与 Go 起点自动对齐。`offset_shift_us` 为前后两次时钟偏移量的变化，明显跳变时不宜精确对时。`cpus` 的采样数和进程 CPU 微秒数包括起止屏障附近的开销。
 - 单独采样时可用 `python3 stallprobe.py --duration-ms 6500 --origin-ms "$origin_ms"`，原点为同一虚拟机的 Unix 毫秒时间，可有小数。该参数只改变输出零点，采样立即开始。省略时以本次采样开始为零。
 

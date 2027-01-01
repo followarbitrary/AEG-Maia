@@ -360,7 +360,7 @@ pub(super) fn seal(
     keys: &DirectionalKeys,
 ) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    seal_into(level, dcid, scid, number, frames, keys, &mut out)?;
+    seal_into(level, dcid, scid, number, (&[], frames), keys, &mut out)?;
     Some(out)
 }
 
@@ -369,7 +369,7 @@ pub(super) fn seal_into(
     dcid: &[u8],
     scid: &[u8],
     number: u64,
-    frames: &[u8],
+    frames: (&[u8], &[u8]),
     keys: &DirectionalKeys,
     out: &mut Vec<u8>,
 ) -> Option<()> {
@@ -383,23 +383,24 @@ fn encrypt(
     level: Level,
     (dcid, scid): (&[u8], &[u8]),
     number: u64,
-    frames: &[u8],
+    (prefix, frames): (&[u8], &[u8]),
     keys: &DirectionalKeys,
     phase: bool,
     out: &mut Vec<u8>,
 ) -> Option<()> {
+    let len = prefix.len().checked_add(frames.len())?;
     if number >= LIMIT
         || dcid.len() > MAX_CID
         || scid.len() > MAX_CID
-        || frames.is_empty()
-        || frames.len() > MAX_PACKET
+        || len == 0
+        || len > MAX_PACKET
     {
         return None;
     }
     // Fixed-width truncated packet numbers avoid dependence on ACK state and
     // guarantee a full protection sample even for a single-byte PING.
     let tag_len = keys.packet.tag_len();
-    let mut size = 4 + frames.len() + tag_len;
+    let mut size = 4 + len + tag_len;
     out.clear();
     out.reserve((size + 52).max(if level == Level::Initial {
         MIN_INITIAL
@@ -429,6 +430,9 @@ fn encrypt(
         return None;
     }
     out.extend_from_slice(&(number as u32).to_be_bytes());
+    if !prefix.is_empty() {
+        out.extend_from_slice(prefix);
+    }
     out.extend_from_slice(frames);
     out.resize(offset + size - tag_len, 0);
     let (aad, body) = out.split_at_mut(offset + 4);
@@ -555,7 +559,7 @@ impl KeyPhase {
         acknowledged: Option<u64>,
     ) -> Option<Vec<u8>> {
         let mut out = Vec::new();
-        self.seal_into(dcid, number, frames, keys, acknowledged, &mut out)?;
+        self.seal_into(dcid, number, (&[], frames), keys, acknowledged, &mut out)?;
         Some(out)
     }
 
@@ -563,7 +567,7 @@ impl KeyPhase {
         &mut self,
         dcid: &[u8],
         number: u64,
-        frames: &[u8],
+        frames: (&[u8], &[u8]),
         keys: &mut Keys,
         acknowledged: Option<u64>,
         out: &mut Vec<u8>,
@@ -607,6 +611,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn packet_seals_ack_and_data_from_separate_slices() {
+        let (mut server, mut keys, mut client, mut peer) =
+            super::super::handshake::tests::confirmed_pair();
+        let ack = &[2, 0, 0, 0, 0][..];
+        let data = &[0x0f, 0, 0, 2, b'o', b'k'][..];
+        let mut out = Vec::new();
+        for (number, parts) in [(0, (ack, data)), (1, (ack, &[][..])), (2, (&[][..], data))] {
+            server
+                .seal_into(b"id", number, parts, &mut keys, None, &mut out)
+                .unwrap();
+            let header = parse(&out, 2).unwrap();
+            assert_eq!(
+                client.open(&header, &mut peer, number),
+                Some((number, [parts.0, parts.1].concat()))
+            );
+        }
+        assert!(
+            server
+                .seal_into(b"id", 3, (&[], &[]), &mut keys, None, &mut out)
+                .is_none()
+        );
+        assert!(
+            server
+                .seal_into(
+                    b"id",
+                    4,
+                    (ack, &vec![1; MAX_PACKET]),
+                    &mut keys,
+                    None,
+                    &mut out
+                )
+                .is_none()
+        );
+        assert_eq!(server.sent, 3);
+    }
+
+    #[test]
     fn send_buffer_reuses_initial_storage_across_keys_and_shorter_packets() {
         let mut out = Vec::new();
         let keys = initial(b"original");
@@ -615,7 +656,7 @@ mod tests {
             b"client",
             b"server",
             0,
-            &[1],
+            (&[], &[1]),
             &keys.local,
             &mut out,
         )
@@ -627,7 +668,7 @@ mod tests {
                 super::super::handshake::tests::confirmed_pair();
             for (number, frames) in [(0, [0x55; 1024].as_slice()), (1, &[1][..])] {
                 server
-                    .seal_into(id, number, frames, &mut keys, None, &mut out)
+                    .seal_into(id, number, (&[], frames), &mut keys, None, &mut out)
                     .unwrap();
                 assert_eq!((out.as_ptr(), out.capacity()), storage);
                 let header = parse(&out, id.len()).unwrap();

@@ -247,7 +247,7 @@ pub trait Application: Sized {
     /// Request a bounded first write allowance when FIN is available, before
     /// the application has indicated that a response is ready. This early
     /// write is offered only while a separate MAX_STREAMS update is pending.
-    /// Batching of earned stream credit is independent of this setting.
+    /// Enabled applications keep the timer for isolated upload credit.
     fn wants_initial_write(&self) -> bool {
         false
     }
@@ -257,12 +257,31 @@ pub trait Application: Sized {
         false
     }
     fn wants_write(stream: &Self::Bidi) -> bool;
-    /// Optionally finish a short reply with a separate reliable STREAM frame
-    /// in the same turn as the first frame. Return the entire buffered suffix
+    /// Optionally finish a short reply in the same turn as the first write.
+    /// The transport may join both writes. Return the entire buffered suffix
     /// only if it fits in `limit` bytes. Never read a source or wait for I/O.
     /// On None, keep the stream ready for its normal write callback.
     fn take_buffered_fin(_stream: &mut Self::Bidi, _limit: usize) -> Option<VecDeque<u8>> {
         None
+    }
+
+    /// Append a complete suffix to an existing first write. `limit` covers
+    /// only the additional bytes. On false leave the prefix and source intact.
+    /// Override to write directly into the prefix's allocation.
+    fn append_buffered_fin(
+        stream: &mut Self::Bidi,
+        data: &mut VecDeque<u8>,
+        limit: usize,
+    ) -> Result<bool, u64> {
+        let Some(mut suffix) = Self::take_buffered_fin(stream, limit) else {
+            return Ok(false);
+        };
+        if suffix.len() > limit {
+            return Err(Self::OVERLOADED);
+        }
+        data.reserve_exact(Output::queued_capacity(data.len() + suffix.len()) - data.len());
+        data.append(&mut suffix);
+        Ok(true)
     }
 
     fn poll(

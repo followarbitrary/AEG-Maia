@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
+	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -44,6 +47,56 @@ func TestPlainClientNeedsNoCertificate(t *testing.T) {
 			t.Errorf("%s skipped certificate verification", proto)
 		}
 	}
+}
+
+func TestH3SourcePorts(t *testing.T) {
+	t.Setenv("H3_PORT_BASE", "")
+	if err := os.Unsetenv("H3_PORT_BASE"); err != nil {
+		t.Fatal(err)
+	}
+	ports, err := h3Ports("h3", 32)
+	if err != nil || ports.port(0) != 0 || ports.port(31) != 0 {
+		t.Fatalf("unset should keep every port ephemeral: %v, %v", ports, err)
+	}
+	for _, value := range []string{"", "0", "+1", "-1", "20000 ", "65536", "9843", "9842", "65535"} {
+		t.Setenv("H3_PORT_BASE", value)
+		if _, err := h3Ports("h3", 2); err == nil {
+			t.Errorf("accepted %q for two connections", value)
+		}
+		if p, err := h3Ports("h2", 2); err != nil || p.port(1) != 0 {
+			t.Errorf("H2 affected by H3_PORT_BASE=%q", value)
+		}
+	}
+	for _, first := range []int{1, 9841, 9844, 20000, 65534} {
+		t.Setenv("H3_PORT_BASE", fmt.Sprint(first))
+		p, err := h3Ports("h3", 2)
+		if err != nil || p.port(0) != first || p.port(1) != first+1 {
+			t.Errorf("start %d: %v, %v", first, p, err)
+		}
+	}
+}
+
+func TestH3FixedPortFailsOnConflictAndClosesOnDialError(t *testing.T) {
+	busy, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := busy.LocalAddr().(*net.UDPAddr)
+	port := addr.Port
+	// A nil TLS config fails before sending any packets if the bind succeeds.
+	_, _, err = dialH3(context.Background(), nil, port)
+	busy.Close()
+	if !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("expected a bind conflict for port %d, got %v", port, err)
+	}
+	if _, _, err := dialH3(context.Background(), nil, port); err == nil || errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("expected a dial error after binding port %d, got %v", port, err)
+	}
+	reused, err := net.ListenUDP("udp", addr)
+	if err != nil {
+		t.Fatalf("source socket remained open after dial failed: %v", err)
+	}
+	reused.Close()
 }
 
 func TestStaticBinaryIntegrity(t *testing.T) {
@@ -323,6 +376,49 @@ func TestStallProbeTimelineLimits(t *testing.T) {
 	addStallProbe(got, begin, []result{long}, 1, 0)
 	if got["timeline_ms"] != nil || got["timeline_error"] == nil || got["max_end_us"] != 120000000.0 {
 		t.Fatal("expected long timeline to be skipped without losing the maximum")
+	}
+}
+
+func TestClosedProbeKeepsActualIntervalsThroughDrain(t *testing.T) {
+	begin := time.Unix(123, 0)
+	ms := time.Millisecond
+	rs := make([]result, 2)
+	for i := range rs {
+		rs[i].probe = newClosedProbe(&begin, 150*ms, len(rs))
+	}
+	record := func(lane int, start, end time.Duration, err error) {
+		rs[lane].record(time.Time{}, begin.Add(start), begin.Add(end), begin.Add(150*ms), err)
+	}
+	record(0, 0, 50*ms-time.Nanosecond, nil)
+	record(0, 50*ms, 100*ms, nil)
+	record(0, 120*ms, 258*ms, nil)
+	record(1, 1*ms, 139*ms, nil)
+	record(1, 140*ms, 350*ms, io.EOF)
+	got := map[string]any{}
+	addStallProbe(got, begin, rs, 0, 0)
+	slow := got["slow_requests"].([]requestInterval)
+	if len(slow) != 3 || slow[0] != (requestInterval{0, 50000, 100000}) ||
+		slow[1] != (requestInterval{0, 120000, 258000}) || slow[2] != (requestInterval{1, 1000, 139000}) {
+		t.Fatalf("wrong actual intervals: %v", got)
+	}
+	if got["max_start_us"] != 1000.0 || got["max_end_us"] != 139000.0 ||
+		got["timeline_ms"] != nil || got["slow_requests_omitted"] != nil {
+		t.Fatalf("unexpected timing: %v", got)
+	}
+}
+
+func TestClosedProbeBoundsDetailButKeepsTheMaximum(t *testing.T) {
+	begin := time.Now()
+	r := result{probe: newClosedProbe(&begin, time.Hour, 2048)}
+	for i := 0; i < 33; i++ {
+		start := begin.Add(time.Duration(i) * time.Second)
+		r.record(time.Time{}, start, start.Add(time.Duration(50+i)*time.Millisecond), begin.Add(time.Hour), nil)
+	}
+	got := map[string]any{}
+	addStallProbe(got, begin, []result{r}, 0, 0)
+	if len(got["slow_requests"].([]requestInterval)) != 32 || got["slow_requests_omitted"] != 1 ||
+		got["max_end_us"] != 32082000.0 || len(r.latency) != 33 {
+		t.Fatalf("unbounded or incomplete summary: %v", got)
 	}
 }
 

@@ -170,7 +170,6 @@ impl crate::ipc::Packet for UpgradeDatagram {
 // and preserve IPv6 flowinfo and scope ID through the handoff. Big endian:
 // index:u16, two family tags, port:u16, flowinfo:u32, scope:u32, two IPs.
 const HEADER: usize = 14 + 16 + 16;
-type Frame = [u8; HEADER + MAX_PAYLOAD];
 
 fn write_ip(dst: &mut [u8], ip: IpAddr) -> u8 {
     match ip {
@@ -185,12 +184,12 @@ fn write_ip(dst: &mut [u8], ip: IpAddr) -> u8 {
     }
 }
 
-fn encode<'a>(index: usize, datagram: &Datagram, out: &'a mut Frame) -> Option<&'a [u8]> {
+fn encode_header(index: usize, datagram: &Datagram) -> Option<[u8; HEADER]> {
     if !(1..=MAX_PAYLOAD).contains(&datagram.len) {
         return None;
     }
     let index = u16::try_from(index).ok()?;
-    let out = out.get_mut(..HEADER + datagram.len)?;
+    let mut out = [0; HEADER];
     out[..2].copy_from_slice(&index.to_be_bytes());
     out[2] = write_ip(&mut out[14..30], datagram.peer.ip());
     out[3] = datagram
@@ -201,40 +200,67 @@ fn encode<'a>(index: usize, datagram: &Datagram, out: &'a mut Frame) -> Option<&
         out[6..10].copy_from_slice(&addr.flowinfo().to_be_bytes());
         out[10..14].copy_from_slice(&addr.scope_id().to_be_bytes());
     }
-    out[HEADER..].copy_from_slice(&datagram.bytes[..datagram.len]);
     Some(out)
+}
+
+struct PeerBatch {
+    peer: PeerInfo,
+    bytes: Vec<u8>,
+    count: usize,
+}
+
+impl PeerBatch {
+    fn new(peer: PeerInfo, size: usize) -> Self {
+        Self {
+            peer,
+            bytes: Vec::with_capacity(size.max(512)),
+            count: 0,
+        }
+    }
 }
 
 // All readers in the same generation batch their messages. Collect at
 // most SHARED_BATCH packets at a time and send before leaving that
 // socket. On Windows only the bounded outbox can retain blocked batches.
+// Two workers need only the inline destination. No packet storage survives
+// a flush, even if the next socket happens to use the same peer.
 #[derive(Default)]
-pub(super) struct Batch(Vec<(PeerInfo, Vec<u8>, usize)>);
+pub(super) struct Batch {
+    first: Option<PeerBatch>,
+    others: Vec<PeerBatch>,
+}
 
 impl Batch {
-    fn push(&mut self, peer: PeerInfo, packet: &[u8], relay: &Relay) {
-        let size = packet.len() + 2;
-        let index = self
-            .0
-            .iter()
-            .position(|(p, _, _)| *p == peer)
-            .unwrap_or_else(|| {
-                self.0.push((peer, Vec::with_capacity(size.max(512)), 0));
-                self.0.len() - 1
-            });
-        let (peer, buf, count) = &mut self.0[index];
-        if *count == SHARED_BATCH || buf.len() + size > MAX_PEER_PAYLOAD {
-            relay.send_batch(peer, buf);
-            *count = 0;
+    fn push(&mut self, peer: PeerInfo, header: &[u8; HEADER], data: &[u8], relay: &Relay) {
+        let len = HEADER + data.len();
+        let size = len + 2;
+        let batch = if self.first.as_ref().is_none_or(|b| b.peer == peer) {
+            self.first.get_or_insert_with(|| PeerBatch::new(peer, size))
+        } else {
+            let index = self
+                .others
+                .iter()
+                .position(|b| b.peer == peer)
+                .unwrap_or_else(|| {
+                    self.others.push(PeerBatch::new(peer, size));
+                    self.others.len() - 1
+                });
+            &mut self.others[index]
+        };
+        if batch.count == SHARED_BATCH || batch.bytes.len() + size > MAX_PEER_PAYLOAD {
+            relay.send_batch(&batch.peer, &mut batch.bytes);
+            batch.count = 0;
         }
-        *count += 1;
-        buf.extend_from_slice(&(packet.len() as u16).to_be_bytes());
-        buf.extend_from_slice(packet);
+        batch.count += 1;
+        batch.bytes.reserve(size);
+        batch.bytes.extend_from_slice(&(len as u16).to_be_bytes());
+        batch.bytes.extend_from_slice(header);
+        batch.bytes.extend_from_slice(data);
     }
 
     pub(super) fn flush(&mut self, relay: &Relay) {
-        for (peer, mut buf, _) in self.0.drain(..) {
-            relay.send_batch(&peer, &mut buf);
+        for mut batch in self.first.take().into_iter().chain(self.others.drain(..)) {
+            relay.send_batch(&batch.peer, &mut batch.bytes);
         }
     }
 }
@@ -277,6 +303,11 @@ impl Forwarded {
     }
 
     fn decode(payload: Vec<u8>) -> Option<(usize, Self)> {
+        Self::decode_at(payload, 0)
+    }
+
+    fn decode_at(bytes: Vec<u8>, start: usize) -> Option<(usize, Self)> {
+        let payload = bytes.get(start..)?;
         if !(HEADER + 1..=HEADER + MAX_PAYLOAD).contains(&payload.len()) {
             return None;
         }
@@ -309,8 +340,8 @@ impl Forwarded {
             Self {
                 peer,
                 local,
-                payload,
-                offset: HEADER,
+                payload: bytes,
+                offset: start + HEADER,
             },
         ))
     }
@@ -689,13 +720,16 @@ impl Relay {
             .peer(target.slot)
             .filter(|p| p.generation == target.generation)
         {
-            let mut frame = [0; HEADER + MAX_PAYLOAD];
-            if let Some(bytes) = encode(target.index, datagram, &mut frame) {
+            if let Some(header) = encode_header(target.index, datagram) {
                 // A full or stale inbox is ordinary datagram loss. Never
                 // stall the current generation or retry in a busy loop.
                 if batchable {
-                    batch.push(peer, bytes, self);
+                    batch.push(peer, &header, data, self);
                 } else {
+                    let mut frame = [0; HEADER + MAX_PAYLOAD];
+                    let bytes = &mut frame[..HEADER + data.len()];
+                    bytes[..HEADER].copy_from_slice(&header);
+                    bytes[HEADER..].copy_from_slice(data);
                     let _ = self.transport.try_send(&peer, RELAY_MODULE, bytes);
                 }
             }
@@ -792,12 +826,21 @@ impl super::Connector {
         // The outer peer transport verifies sender, destination and size.
         // The count bound also limits the work for malformed length fields.
         let mut bytes = payload.as_slice();
-        for _ in 0..SHARED_BATCH {
+        for index in 0..SHARED_BATCH {
             let Some((length, rest)) = bytes.split_first_chunk::<2>() else {
                 return;
             };
             let len = usize::from(u16::from_be_bytes(*length));
             if !(HEADER + 1..=HEADER + MAX_PAYLOAD).contains(&len) || len > rest.len() {
+                return;
+            }
+            // The peer transport already owns this allocation. Only reuse
+            // a single bounded frame, never pin a multi-packet peer message
+            // in an inbox for the lifetime of one small datagram.
+            if index == 0 && len == rest.len() && payload.capacity() <= 2 + HEADER + MAX_PAYLOAD {
+                if let Some((index, packet)) = Forwarded::decode_at(payload, 2) {
+                    self.deliver_packet(index, packet, Source::Shared);
+                }
                 return;
             }
             self.route_quic(rest[..len].to_vec(), Source::Shared);

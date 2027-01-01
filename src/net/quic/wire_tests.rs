@@ -754,9 +754,15 @@ fn only_owned_quic_listeners_grow_their_receive_queue_within_kernel_limits() {
 
 #[cfg(target_os = "linux")]
 fn linux_receivers() -> (Connector, crate::platform::Poller, Server<Echo>) {
+    linux_receivers_with(2)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_receivers_with(count: usize) -> (Connector, crate::platform::Poller, Server<Echo>) {
     use crate::net::{ListenerBinding, bind_udp_listener};
     let listeners = ["127.0.0.1:0", "0.0.0.0:0"]
         .into_iter()
+        .take(count)
         .map(|address| {
             let socket = bind_udp_listener(address.parse().unwrap()).unwrap();
             let binding = ListenerBinding {
@@ -779,6 +785,54 @@ fn linux_receivers() -> (Connector, crate::platform::Poller, Server<Echo>) {
         TimerService::new(),
     );
     (connector, poller, server)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_batch_reuses_storage_across_endpoints_without_sharing_routes() {
+    let mut batch = ReceiveBatch::default();
+    let mut first = None;
+    let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let mut probe = b"\xd0\x6b\x33\x43\xcf\x08original\x06client".to_vec();
+    probe.resize(1200, 0);
+    let mut endpoints = [linux_receivers(), linux_receivers()];
+    let at = Instant::now();
+    let pacing = &mut endpoints[0].2.send_scratch.upload_pacing;
+    assert!(!pacing.on_turn(at));
+    assert!(pacing.on_turn(at + Duration::from_millis(2)));
+    for index in [0, 1, 0] {
+        let (connector, poller, server) = &mut endpoints[index];
+        connector.set_udp_ownership(true, poller, 11).unwrap();
+        server.tick_with_batch(&mut batch, |_| None).unwrap();
+        if first.is_none() {
+            assert!(batch.slots.is_empty());
+        }
+        let address = SocketAddr::from((
+            [127, 0, 0, 1 + index as u8],
+            server.sockets[index].local_addr().unwrap().port(),
+        ));
+        client.send_to(&probe, address).unwrap();
+        connector.udp_readiness(11, &poller.wait(1000).unwrap());
+        server.tick_with_batch(&mut batch, |_| None).unwrap();
+        assert_eq!(client.recv_from(&mut [0; 128]).unwrap().1, address);
+        // Only the packet storage follows the caller between endpoints.
+        assert_eq!(
+            server
+                .send_scratch
+                .upload_pacing
+                .on_turn(at + Duration::from_millis(3)),
+            index == 0
+        );
+        assert!(server.datagrams.is_empty());
+        assert_eq!(batch.slots.len(), RECEIVE_BATCH);
+        assert_eq!(
+            *first.get_or_insert(batch.slots.as_ptr()),
+            batch.slots.as_ptr()
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -837,32 +891,68 @@ fn batched_receive_preserves_packet_boundaries_addresses_and_handoff() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn receive_yields_early_only_for_one_ready_connection() {
+fn private_receive_starts_independent_replies_without_skipping_other_sockets() {
     use std::net::UdpSocket;
-    for queued in 0..=2 {
-        let (connector, poller, mut server) = linux_receivers();
-        connector.set_udp_ownership(true, &poller, 11).unwrap();
-        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let address = server.sockets[0].local_addr().unwrap();
-        // Synthetic readiness isolates scheduling from the packet parser.
-        for id in 0..queued {
-            server
-                .ready
-                .lock()
-                .unwrap()
-                .push_back([id; size_of::<Cid>()]);
+    for sockets in 1..=2 {
+        for queued in (0..=FEEDBACK_BATCH + 1).chain([BATCH]) {
+            let (connector, poller, mut server) = linux_receivers_with(sockets);
+            connector.set_udp_ownership(true, &poller, 11).unwrap();
+            let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let address = server.sockets[0].local_addr().unwrap();
+            // Synthetic readiness isolates scheduling from the packet parser.
+            for id in 0..queued {
+                server
+                    .ready
+                    .lock()
+                    .unwrap()
+                    .push_back([id as u8; size_of::<Cid>()]);
+            }
+            for _ in 0..=FEEDBACK_BATCH {
+                client.send_to(&[0], address).unwrap();
+            }
+            connector.udp_readiness(11, &[11]);
+            server.tick(|_| panic!("unexpected admission")).unwrap();
+            let yielded = queued == 1
+                || (sockets == 1 && (FEEDBACK_BATCH / 2..=FEEDBACK_BATCH).contains(&queued));
+            assert_eq!(server.has_pending_work(), yielded, "ready={queued}");
+            if yielded {
+                assert_eq!(server.cursor, 1 % sockets);
+            }
+            connector.udp_readiness(11, &[11]);
+            server.tick(|_| panic!("unexpected admission")).unwrap();
+            assert!(!server.has_pending_work());
         }
-        for _ in 0..=FEEDBACK_BATCH {
-            client.send_to(&[0], address).unwrap();
-        }
-        connector.udp_readiness(11, &[11]);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn full_private_sweeps_alternate_the_first_reply_across_active_queues() {
+    use std::net::UdpSocket;
+    let (connector, poller, mut server) = linux_receivers();
+    connector.set_udp_ownership(true, &poller, 11).unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let first = server.sockets[0].local_addr().unwrap();
+    let second = SocketAddr::from((
+        [127, 0, 0, 2],
+        server.sockets[1].local_addr().unwrap().port(),
+    ));
+    let mut probe = b"\xd0\x6b\x33\x43\xcf\x08original\x06client".to_vec();
+    probe.resize(1200, 0);
+    for expected in [[first, second], [second, first], [first, second]] {
+        // Empty timer turns must not change the next first responder.
         server.tick(|_| panic!("unexpected admission")).unwrap();
-        assert_eq!(server.has_pending_work(), queued == 1);
-        if queued == 1 {
-            assert_eq!(server.cursor, 1);
+        for peer in [first, second] {
+            client.send_to(&probe, peer).unwrap();
         }
-        connector.udp_readiness(11, &[11]);
+        connector.udp_readiness(11, &[11, 12]);
         server.tick(|_| panic!("unexpected admission")).unwrap();
+        for peer in expected {
+            assert_eq!(client.recv_from(&mut [0; 128]).unwrap().1, peer);
+        }
         assert!(!server.has_pending_work());
     }
 }
@@ -1035,8 +1125,10 @@ fn batched_quic_limits_floods_and_rotates_before_reading_more() {
     client.send_to(&probe, second).unwrap();
     // Only one queue was reported before this turn.
     connector.udp_readiness(11, &[11]);
-    let storage = server.datagrams.as_ptr();
+    assert_eq!(server.datagrams.capacity(), 0);
     server.tick(|_| panic!("unexpected admission")).unwrap();
+    assert_eq!(server.datagrams.len(), RECEIVE_BATCH);
+    let storage = server.datagrams.as_ptr();
     assert!(server.has_pending_work());
     assert_eq!(server.cursor, 1);
     let mut buf = [0; 128];
@@ -1235,6 +1327,7 @@ fn two_short_replies_keep_independent_packet_numbers() {
 fn four_short_replies_finish_in_two_packets_even_across_a_blocked_send() {
     for blocked in [None, Some(0), Some(1)] {
         short_reply_flight(&[4, 8, 12, 16], blocked);
+        short_reply_flight_on(&[4, 8, 12, 16], blocked, true);
     }
 }
 
@@ -1254,6 +1347,22 @@ fn blocked_packed_reply_retries_without_reordering_or_replaying_streams() {
 }
 
 fn short_reply_flight(streams: &[u64], block: Option<usize>) {
+    short_reply_flight_on(streams, block, false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fresh_stream_credit_can_supply_the_feedback_packet_for_short_replies() {
+    for n in 2..=4 {
+        for block in [None, Some(0), Some(1)] {
+            short_replies_after_credit(&[4, 8, 12, 16][..n], block);
+        }
+    }
+    short_replies_after_credit(&[4, 12], None);
+}
+
+#[cfg(target_os = "linux")]
+fn short_replies_after_credit(streams: &[u64], block: Option<usize>) {
     let Flight {
         mut server,
         route,
@@ -1261,6 +1370,99 @@ fn short_reply_flight(streams: &[u64], block: Option<usize>) {
         now,
         app,
     } = flight();
+    let open = |packet: &[u8]| {
+        let header = packet::parse(packet, CLIENT.len()).unwrap();
+        assert_eq!(header.level, Level::Application);
+        packet::open(&header, &app.remote, 0).unwrap()
+    };
+    let mut events = Vec::new();
+    server.receive(&mut |_| None, route, &datagram, now);
+    let initial = drive(&mut server, &mut events, now);
+    assert_eq!(events, [0]);
+    events.clear();
+    let id = *server.connections.keys().next().unwrap();
+    // Retiring stream 0 earns a real MAX_STREAMS_BIDI update. The next
+    // requests arrive just as the one-millisecond credit timer expires.
+    let last = open(initial.last().unwrap()).0;
+    let ack = [2, last as u8, 0, 0, last as u8];
+    let packet = packet::seal(Level::Application, &id, CLIENT, 1, &ack, &app.local).unwrap();
+    server.receive(&mut |_| None, route, &packet, now);
+    assert!(drive(&mut server, &mut events, now).is_empty());
+    let now = now + Duration::from_millis(1);
+    let mut payload = Vec::new();
+    for &stream in streams {
+        payload.push(0x0b);
+        put(stream, &mut payload);
+        put(SHORT_GET.len() as u64, &mut payload);
+        payload.extend_from_slice(SHORT_GET);
+    }
+    let request = packet::seal(Level::Application, &id, CLIENT, 2, &payload, &app.local).unwrap();
+    server.receive(&mut |_| None, route, &request, now);
+    let mut packets = Vec::new();
+    let mut blocked = None;
+    let retry = server.connections.get_mut(&id).unwrap().conn.drive(
+        &server.service,
+        |data| {
+            if block == Some(packets.len()) {
+                blocked = Some(open(data));
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            packets.push(open(data));
+            Ok(data.len())
+        },
+        now,
+        Waker::noop(),
+        &mut events,
+    );
+    if let Some(index) = block {
+        assert_eq!(packets.len(), index);
+        let (skipped, original) = blocked.unwrap();
+        let retried = drive(&mut server, &mut events, retry.unwrap());
+        packets.extend(retried.iter().map(|p| open(p)));
+        assert_eq!(packets[index], (skipped + 1, original));
+    }
+    assert_eq!(events, streams);
+    // A credit carried over from a blocked turn does not qualify. A
+    // blocked, already packed STREAM packet retains all of its bytes.
+    let combined = block != Some(0) && streams != [4, 12];
+    assert_eq!(packets.len(), if combined { 2 } else { 3 });
+    let mut credit = packets[0]
+        .1
+        .strip_prefix(&[2, 2, 0, 0, 2])
+        .expect("request ACK");
+    assert_eq!(varint(&mut credit), Some(0x12));
+    assert_eq!(varint(&mut credit), Some(129));
+    assert!(credit.is_empty());
+    let mut ids = Vec::new();
+    for (_, bytes) in &packets[1..] {
+        let mut input = bytes.as_slice();
+        while !input.is_empty() {
+            assert_eq!(varint(&mut input), Some(0x0f));
+            ids.push(varint(&mut input).unwrap());
+            assert_eq!(varint(&mut input), Some(0));
+            assert_eq!(
+                varint(&mut input),
+                Some((SHORT_HEADERS.len() + SHORT_DATA.len()) as u64)
+            );
+            input = input
+                .strip_prefix(SHORT_HEADERS)
+                .unwrap()
+                .strip_prefix(SHORT_DATA)
+                .unwrap();
+        }
+    }
+    assert_eq!(ids, streams);
+}
+
+fn short_reply_flight_on(streams: &[u64], block: Option<usize>, rotating: bool) {
+    let Flight {
+        mut server,
+        route,
+        datagram,
+        now,
+        app,
+    } = flight();
+    server.service.rotating_queues = rotating;
     server.receive(&mut |_| None, route, &datagram, now);
     let mut events = Vec::new();
     drive(&mut server, &mut events, now);
@@ -1311,24 +1513,43 @@ fn short_reply_flight(streams: &[u64], block: Option<usize>) {
     assert_eq!(events, streams);
     assert_eq!(packets.len(), 2);
 
-    let head = |id| (0x0e, id, 0, SHORT_HEADERS);
-    let fin = |id| (0x0f, id, SHORT_HEADERS.len() as u64, SHORT_DATA);
-    let expected = match streams {
-        [4, 8] => [vec![head(4), fin(4)], vec![head(8), fin(8)]],
-        [4, 8, 12, 16] => [
-            vec![head(4), fin(4), head(8), fin(8)],
-            vec![head(12), fin(12), head(16), fin(16)],
-        ],
-        [4, 8, 12] => [
-            vec![head(4), fin(4), head(8), fin(8)],
-            vec![head(12), fin(12)],
-        ],
-        ids if (5..=8).contains(&ids.len()) => {
-            let split = (ids.len() - 2).min(4);
-            [&ids[..split], &ids[split..]]
-                .map(|ids| ids.iter().flat_map(|&id| [head(id), fin(id)]).collect())
+    #[cfg(not(target_os = "linux"))]
+    let expected = {
+        let head = |id| (0x0e, id, 0, SHORT_HEADERS);
+        let fin = |id| (0x0f, id, SHORT_HEADERS.len() as u64, SHORT_DATA);
+        match streams {
+            [4, 8] => [vec![head(4), fin(4)], vec![head(8), fin(8)]],
+            [4, 8, 12, 16] => [
+                vec![head(4), fin(4), head(8), fin(8)],
+                vec![head(12), fin(12), head(16), fin(16)],
+            ],
+            [4, 8, 12] => [
+                vec![head(4), fin(4), head(8), fin(8)],
+                vec![head(12), fin(12)],
+            ],
+            ids if (5..=8).contains(&ids.len()) => {
+                let split = (ids.len() - 2).min(4);
+                [&ids[..split], &ids[split..]]
+                    .map(|ids| ids.iter().flat_map(|&id| [head(id), fin(id)]).collect())
+            }
+            _ => unreachable!(),
         }
-        _ => unreachable!(),
+    };
+    // Linux joins the two writes of each multiplexed reply. Check the
+    // decrypted bytes, packet boundaries and retry numbers in both modes.
+    #[cfg(target_os = "linux")]
+    let combined = [SHORT_HEADERS, SHORT_DATA].concat();
+    #[cfg(target_os = "linux")]
+    let expected = {
+        let split = match streams.len() {
+            4 if !rotating => 1,
+            n => (n - 1).min(4),
+        };
+        [&streams[..split], &streams[split..]].map(|ids| {
+            ids.iter()
+                .map(|&id| (0x0f, id, 0, combined.as_slice()))
+                .collect::<Vec<_>>()
+        })
     };
     let mut previous = None;
     for (i, (packet, frames)) in packets.iter().zip(expected).enumerate() {
@@ -1638,6 +1859,30 @@ fn routing_to_previous_workers_depends_on_the_plan_not_current_peer_liveness() {
 }
 
 #[test]
+fn retired_connection_cannot_requeue_a_quiet_listener() {
+    let mut server = flight().server;
+    let signal = server.connections.values().next().unwrap().signal.clone();
+    let late = Waker::from(signal.clone());
+    signal.wake_by_ref();
+    signal.wake_by_ref();
+    assert_eq!(server.ready.lock().unwrap().len(), 1);
+    // Older timer notifications can still be queued beyond this drive batch.
+    let mut retired = signal.id;
+    retired[0] ^= 1;
+    server.ready.lock().unwrap().extend([retired; BATCH]);
+    server.service.config.handshake_timeout_ms = 0;
+    server.tick(|_| None).unwrap();
+    assert!(server.connections.is_empty());
+    assert!(server.connections.capacity() > 0);
+    late.wake();
+    assert!(signal.ready.lock().unwrap().is_empty());
+    // Model a wake that set its latch before retirement and then took the lock.
+    signal.ready.lock().unwrap().push_back(signal.id);
+    assert!(server.ready.lock().unwrap().is_empty());
+    assert!(!server.has_pending_work());
+}
+
+#[test]
 fn idle_ticks_reclaim_drained_connection_tables_after_a_grace_period() {
     let (tls, _) = endpoints(ALPN, PARAMS);
     let mut server = Server::new(
@@ -1678,3 +1923,104 @@ pub(super) fn relay_server(connector: &Connector) -> Server<impl Application> {
 }
 
 mod migration;
+#[cfg(target_os = "linux")]
+#[test]
+fn full_burst_can_use_earned_stream_credit_as_trailing_feedback() {
+    for blocked_at in [None, Some(0), Some(1)] {
+        for streams in [&[20, 24, 28, 32][..], &[20, 24, 28, 36], &[20, 24, 28]] {
+            let Flight {
+                mut server,
+                route,
+                datagram,
+                now,
+                app,
+            } = flight();
+            let open = |packet: &[u8]| {
+                let header = packet::parse(packet, CLIENT.len()).unwrap();
+                assert_eq!(header.level, Level::Application);
+                packet::open(&header, &app.remote, 0).unwrap()
+            };
+            let mut events = Vec::new();
+            server.receive(&mut |_| None, route, &datagram, now);
+            drive(&mut server, &mut events, now);
+            assert_eq!(events, [0]);
+            let id = *server.connections.keys().next().unwrap();
+            let request = |pn, ack: Option<u8>, ids: &[u64]| {
+                let mut payload = Vec::new();
+                if let Some(n) = ack {
+                    payload.extend_from_slice(&[2, n, 0, 0, n]);
+                }
+                for &stream in ids {
+                    payload.push(0x0b);
+                    put(stream, &mut payload);
+                    put(SHORT_GET.len() as u64, &mut payload);
+                    payload.extend_from_slice(SHORT_GET);
+                }
+                packet::seal(Level::Application, &id, CLIENT, pn, &payload, &app.local).unwrap()
+            };
+            events.clear();
+            server.receive(
+                &mut |_| None,
+                route,
+                &request(1, None, &[4, 8, 12, 16]),
+                now,
+            );
+            let first = drive(&mut server, &mut events, now);
+            assert_eq!(first.len(), 2);
+            assert_eq!(events, [4, 8, 12, 16]);
+            let last = open(first.last().unwrap()).0;
+            events.clear();
+            server.receive(
+                &mut |_| None,
+                route,
+                &request(2, Some(last as u8), streams),
+                now,
+            );
+            let mut second = Vec::new();
+            let mut blocked = None;
+            let conn = &mut server.connections.get_mut(&id).unwrap().conn;
+            let next = conn.drive(
+                &server.service,
+                |data| {
+                    if blocked_at == Some(second.len()) {
+                        blocked = Some(open(data));
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    second.push(data.to_vec());
+                    Ok(data.len())
+                },
+                now,
+                Waker::noop(),
+                &mut events,
+            );
+            if let Some(i) = blocked_at {
+                let (pn, payload) = blocked.unwrap();
+                assert_eq!(i, second.len());
+                second.extend(drive(&mut server, &mut events, next.unwrap()));
+                assert_eq!(open(&second[i]), (pn + 1, payload));
+            }
+            assert_eq!(events, streams);
+            assert_eq!(second.len(), 2);
+            let (n, bytes) = open(&second[0]);
+            let (m, tail) = open(&second[1]);
+            assert_eq!(m, n + 1 + u64::from(blocked_at == Some(1)));
+            let mut frames = bytes.strip_prefix(&[2, 2, 0, 0, 2]).expect("request ACK");
+            if streams == [20, 24, 28, 32] {
+                for &sid in streams {
+                    assert_eq!(varint(&mut frames), Some(0x0f));
+                    assert_eq!(varint(&mut frames), Some(sid));
+                    assert_eq!(varint(&mut frames), Some(0));
+                    let size = varint(&mut frames).unwrap();
+                    frames = &frames[size as usize..];
+                }
+                assert!(frames.is_empty());
+                let mut credit = tail.as_slice();
+                assert_eq!(varint(&mut credit), Some(0x12));
+                assert_eq!(varint(&mut credit), Some(133));
+                assert!(credit.is_empty());
+            } else {
+                assert_eq!(tail[0], 0x0f);
+            }
+        }
+    }
+}

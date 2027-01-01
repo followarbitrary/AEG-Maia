@@ -56,15 +56,17 @@ pub fn resolve(
     for index in 0..count {
         let base = HEADER + RECORD * index;
         if key
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .enumerate()
-            .any(|(i, part)| word(&region, base + i * 8).load(SeqCst).to_le_bytes() != part)
+            .any(|(i, &part)| word(&region, base + i * 8).load(SeqCst).to_le_bytes() != part)
         {
             continue;
         }
         let mut thumb = [0u8; 48];
-        for (i, chunk) in thumb.chunks_exact_mut(8).enumerate() {
-            chunk.copy_from_slice(&word(&region, base + 32 + i * 8).load(SeqCst).to_le_bytes());
+        for (i, chunk) in thumb.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            *chunk = word(&region, base + 32 + i * 8).load(SeqCst).to_le_bytes();
         }
         // Concurrent appends keep existing records valid. A different order
         // may have recycled these slots, in which case discard the snapshot.
@@ -143,9 +145,8 @@ impl Proofs {
         record[..32].copy_from_slice(&fingerprint(host, token));
         record[32..75].copy_from_slice(thumbprint.as_bytes());
         let base = HEADER + RECORD * index;
-        for (i, part) in record.chunks_exact(8).enumerate() {
-            word(&self.region, base + i * 8)
-                .store(u64::from_le_bytes(part.try_into().unwrap()), SeqCst);
+        for (i, &part) in record.as_chunks::<8>().0.iter().enumerate() {
+            word(&self.region, base + i * 8).store(u64::from_le_bytes(part), SeqCst);
         }
         self.snapshot += 1;
         word(&self.region, 0).store(self.snapshot, SeqCst);

@@ -68,9 +68,9 @@ impl Mailbox {
         data.extend_from_slice(key);
         // Clear the tail, including remnants of interrupted writes.
         data.resize(SLOT, 0);
-        for (i, chunk) in data.chunks_exact(8).enumerate() {
+        for (i, &chunk) in data.as_chunks::<8>().0.iter().enumerate() {
             self.word(index, base + i * 8)
-                .store(u64::from_le_bytes(chunk.try_into().unwrap()), SeqCst);
+                .store(u64::from_le_bytes(chunk), SeqCst);
         }
         self.word(index, 0).store(next, SeqCst);
         self.erase(index, Self::base(previous));
@@ -96,12 +96,17 @@ impl Mailbox {
     fn read(&self, index: usize, identity: &[u8; 32], version: u64) -> Option<(Vec<u8>, usize)> {
         let base = Self::base(version);
         if self.word(index, base).load(SeqCst) != self.generation
-            || identity.chunks_exact(8).enumerate().any(|(i, chunk)| {
-                self.word(index, base + 8 + i * 8)
-                    .load(SeqCst)
-                    .to_le_bytes()
-                    != chunk
-            })
+            || identity
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .enumerate()
+                .any(|(i, &chunk)| {
+                    self.word(index, base + 8 + i * 8)
+                        .load(SeqCst)
+                        .to_le_bytes()
+                        != chunk
+                })
         {
             return None;
         }

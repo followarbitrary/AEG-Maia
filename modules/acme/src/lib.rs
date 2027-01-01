@@ -2,10 +2,15 @@
 mod challenge;
 mod config;
 mod distribution;
+#[cfg(feature = "http")]
+mod http01;
 mod issuer;
-pub use challenge::resolve as http_01;
 mod store;
 mod transport;
+
+pub use challenge::resolve as http_01;
+#[cfg(feature = "http")]
+pub use http01::register_http;
 
 use aeg_maia::{
     config::{Config, ConfigSource},
@@ -27,6 +32,7 @@ fn now() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
 
+/// Register just the certificate provider for a custom HTTP-01 integration.
 pub fn register(registry: &mut Registry) -> Result<(), String> {
     registry.register(Arc::new(Acme::default()))
 }

@@ -8,8 +8,13 @@ license-file = "../../LICENSE"
 
 [workspace]
 
+[features]
+default = ["http"]
+http = ["dep:maia-module-http"]
+
 [dependencies]
 aeg-maia = { path = "../.." }
+maia-module-http = { path = "../http", optional = true }
 bytes = "1"
 fs2 = "0.4"
 http = "1"

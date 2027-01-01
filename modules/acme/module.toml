@@ -2,5 +2,5 @@ schema_version = 1
 id = "acme"
 
 [registration]
-entry = "register"
-instances = ["acme"]
+entry = "register_http"
+instances = ["http", "acme"]

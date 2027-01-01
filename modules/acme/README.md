@@ -6,7 +6,7 @@
 
 ## 启用
 
-需要 Rust 1.88+。在仓库根目录装配并检查示例。Windows 可在 PowerShell 中执行同一条构建命令，可执行文件带 `.exe` 后缀。
+需要 Rust 1.88+。在仓库根目录装配并检查示例。若指定的输出目录已用于旧版独立适配器，请为本次构建选择新的 `--output-dir`，并同步调整以下可执行文件路径。Windows 可在 PowerShell 中执行同一条构建命令，可执行文件带 `.exe` 后缀。
 
 ```sh
 cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/acme.toml --output-dir target/assembled/acme --release
@@ -60,7 +60,9 @@ private_key = "provider://acme/api"
 
 ## 代码装配与生效流程
 
-[HTTP 适配器](adapters/http/src/lib.rs) 在装配时用 `HttpModule::with_early_handler` 注册验证前缀，再注册独立的 ACME 模块。使用 [builds/acme.toml](../../builds/acme.toml) 时无需额外添加 HTTP 或 ACME 清单，也无需配置 `phase_modules`、路由、反向代理或二次监听。自定义装配可以复用同一个 `register` 入口。纯 ACME 包只依赖 Core 和客户端库，单独注册时需由自己的 HTTP 接入代码调用 `http_01`。
+[ACME 模块清单](module.toml) 使用同一个 Cargo 包中的 [`register_http`](src/http01.rs) 入口。它先通过 `HttpModule::with_early_handler` 注入验证处理器并注册 HTTP，再注册 ACME。[构建计划](../../builds/acme.toml) 只需引用这份清单，无需另列 HTTP 模块，也无需在运行配置中添加 `phase_modules`、验证路由或新监听。
+
+自定义 Rust 装配可直接调用 `maia_module_acme::register_http`。若已有自己的 HTTP 接入层，可设置 `default-features = false` 去掉对 Maia HTTP 的依赖，调用 `maia_module_acme::register` 单独注册证书提供方，并在自己的处理器中调用 `maia_module_acme::http_01`。
 
 下面以签发和验证落在不同 Worker 的情况为例。首次签发和续期走同一条发布路径。
 
@@ -120,7 +122,7 @@ sequenceDiagram
 
 ```sh
 cargo test --locked --manifest-path modules/acme/Cargo.toml
-cargo test --locked --manifest-path modules/acme/adapters/http/Cargo.toml
+cargo test --locked --manifest-path modules/acme/Cargo.toml --no-default-features
 AEG_MAIA_ACME_TEST_BIN="$PWD/${maia#./}" go -C tools/http-load test -mod=readonly -v -count=1 -timeout=180s ../../modules/acme/tests/acme_test.go
 ```
 

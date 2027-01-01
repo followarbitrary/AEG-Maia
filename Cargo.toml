@@ -57,6 +57,11 @@ path = "tests/http_runtime.rs"
 required-features = ["runtime-tests"]
 
 [[test]]
+name = "stream_runtime"
+path = "tests/stream_runtime.rs"
+required-features = ["runtime-tests"]
+
+[[test]]
 name = "assembled_cli"
 path = "tests/assembled_cli.rs"
 required-features = ["runtime-tests"]

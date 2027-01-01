@@ -1,6 +1,6 @@
 # AEG Maia
 
-AEG Maia 是面向 Linux 和 Windows 的 Rust 多进程运行时。单线程 master 管理配置、监听和进程换代，worker 在各自的事件循环中处理连接。可以直接装配 [HTTP 服务](modules/http/README.md)，也可以参考 [Echo](modules/echo/src/lib.rs) 接入自己的协议。
+AEG Maia 是面向 Linux 和 Windows 的 Rust 多进程运行时。单线程 master 管理配置、监听和进程换代，worker 在各自的事件循环中处理连接。可以直接装配 [HTTP 服务](modules/http/README.md) 或 [Stream TCP/UDP 四层代理](modules/stream/README.md)，也可以参考 [Echo](modules/echo/src/lib.rs) 接入自己的协议。
 
 本项目采用 [MITNC-1.0（MIT + NO CLAUDE）](LICENSE) 许可证。第 2 条明确排除 Anthropic 及该条定义的相关方。其他用户可在遵守许可条款的前提下使用、修改、分发和商用本项目。
 
@@ -75,6 +75,7 @@ Windows 下的控制命令须与 master 处于同一登录会话，能访问 PID
 | 构建计划 | 有序业务注册组 |
 | --- | --- |
 | [default](<builds/default.toml>) | HTTP，然后 Echo（含 `echo` / `echo_secondary` 两实例） |
+| [stream](<builds/stream.toml>) | 仅 [Stream 四层代理](modules/stream/README.md)，使用 [TCP/UDP 示例](examples/stream.toml) |
 | [http-only](<builds/http-only.toml>) | 仅 HTTP |
 | [https](<builds/https.toml>) | 仅 HTTP，与 http-only 注册相同模块。启用 HTTPS 还需配置 [TLS](docs/tls.md#装配与运行) |
 | [core-only](<builds/core-only.toml>) | `modules = []`，仅 core / 内置 Logging |
@@ -210,7 +211,7 @@ flowchart TB
     Listeners --> IO
     Loop --> IO["Acceptor / Connector<br/>TCP · Unix · TLS · UDP · QUIC"]
     Loop --> Local["worker 私有服务<br/>事件总线 · 内存池 · 日志"]
-    IO --> Mods["业务模块<br/>HTTP · Echo · 自定义模块"]
+    IO --> Mods["业务模块<br/>HTTP · Stream · Echo · 自定义模块"]
     Local --> Mods
     Mods <-->|"ctx.shared"| Shared["master 创建的共享映射<br/>Accept Mutex · 模块区域"]
     Mods <-->|"peer 直连"| Other["其他 worker"]
@@ -254,7 +255,7 @@ Linux 和 Windows 支持 `run` 和进程控制，也会在 `check` 时验证原�
 | 子系统 | 代码入口和职责 |
 | --- | --- |
 | 启动与装配 | [工具](tools/maia-build/Cargo.toml)生成应用入口，[CLI](src/cli.rs) 解析参数，[库入口](src/lib.rs)调用配置检查或启动进程后端 |
-| 模块契约 | [配置](src/config.rs)校验 TOML，[Module 与 Registry](src/module.rs) 定义注册、生命周期、`WorkerContext` 和 peer 目录。业务依赖留在 [HTTP](modules/http/Cargo.toml) 和 [Echo](modules/echo/Cargo.toml) 各自的 Cargo 清单中 |
+| 模块契约 | [配置](src/config.rs)校验 TOML，[Module 与 Registry](src/module.rs) 定义注册、生命周期、`WorkerContext` 和 peer 目录。业务依赖留在 [HTTP](modules/http/Cargo.toml)、[Stream](modules/stream/Cargo.toml) 和 [Echo](modules/echo/Cargo.toml) 各自的 Cargo 清单中 |
 | 进程监督 | [master](src/process/master.rs) 管理代、进程表和补拉，[worker](src/process/worker.rs) 驱动模块，[控制协议](src/process/protocol.rs)使用[二进制帧](src/ipc.rs)传递配置和状态 |
 | 进程内调度 | [事件总线](src/event.rs)按快照同步发布，锁外回调可重入。[定时器](src/timer.rs)分别驱动 master 监督和 worker 业务任务 |
 | 资源管理 | [内存](src/memory.rs)提供私有池、共享区、原子槽和进程共享锁。[变量](src/variables.rs)由不可变注册表按上下文求值，[日志](src/logging.rs)按等级分发 |
@@ -298,7 +299,7 @@ Linux 的 [reactor](src/net/reactor.rs) 可用 `on_network_ready` 直接派发�
 
 ### 监听资源归属
 
-**Core 提供底层监听能力，不提供全局 `listen` 指令。** HTTP 和两个 Echo 实例都默认不监听端口。[主配置](examples/maia.toml)只在 `[[modules.http.listeners]]` 中声明了 `127.0.0.1:8080`。
+**Core 提供底层监听能力，不提供全局 `listen` 指令。** HTTP、Stream 和两个 Echo 实例都默认不监听端口。[主配置](examples/maia.toml)只在 `[[modules.http.listeners]]` 中声明了 `127.0.0.1:8080`。
 
 **旧配置迁移**　新版本会拒绝 `process.listen`，即使它是空数组。请删除 `[process]` 下的 `listen`，用新程序执行 `check -c PATH`。
 
@@ -825,14 +826,17 @@ cargo test --doc
 # 独立业务模块和前置工具
 cargo test --manifest-path modules/http/Cargo.toml
 cargo test --manifest-path modules/echo/Cargo.toml
+cargo test --manifest-path modules/stream/Cargo.toml
 cargo test --manifest-path tools/maia-build/Cargo.toml
 ```
 
-Linux 上的完整运行期测试需要默认装配、HTTPS 装配、`openssl` 和 `curl`。常规测试包含 HTTP/2 明文、ALPN、代理和二进制热升级回归。启用 `quic-client` 后还覆盖 [HTTP/3 多 worker 分流与换代](tests/https_runtime/quic_workers.rs)和[HTTP/3 入站 mTLS](tests/https_runtime/inbound_tls.rs)。[HTTP/3 热升级测试](tests/https_runtime/upgrade.rs) 使用 Maia 的 HTTP/3 上游客户端验证在途上传和下载。另有独立的 curl 互操作测试，需要 curl 支持 HTTP/3。
+Linux 上的完整运行期测试需要默认装配、HTTPS 装配、Stream 装配、`openssl` 和 `curl`。常规测试包含 HTTP/2 明文、ALPN、代理和二进制热升级回归。启用 `quic-client` 后还覆盖 [HTTP/3 多 worker 分流与换代](tests/https_runtime/quic_workers.rs)和[HTTP/3 入站 mTLS](tests/https_runtime/inbound_tls.rs)。[HTTP/3 热升级测试](tests/https_runtime/upgrade.rs) 使用 Maia 的 HTTP/3 上游客户端验证在途上传和下载。另有独立的 curl 互操作测试，需要 curl 支持 HTTP/3。
 
 ```sh
 cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default --release
 cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/https.toml --output-dir target/assembled/http-tls --release
+cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/stream.toml --output-dir target/assembled/stream --release
+export AEG_MAIA_STREAM_TEST_BIN="$PWD/target/assembled/stream/target/release/aeg-maia"
 export AEG_MAIA_TEST_BIN="$PWD/target/assembled/default/target/release/aeg-maia"
 export AEG_MAIA_TLS_TEST_BIN="$PWD/target/assembled/http-tls/target/release/aeg-maia"
 cargo test --locked --all-features --all-targets
@@ -861,9 +865,10 @@ cargo test --locked --features runtime-tests --test https_runtime websocket_conn
 cargo test --release --features runtime-tests --test http_runtime small_response_pipeline_latency -- --ignored --nocapture
 ```
 
-在 Windows 上完成默认 Release 装配后，可以验证进程换代、IPC、崩溃恢复、共享限额、代理、静态文件、TLS、HTTP/2 和 [TCP](tests/windows_runtime/upgrade.rs)、[UDP](tests/udp_upgrade.rs)、[HTTP/3](tests/windows_runtime/quic_upgrade.rs) 热升级。若另行构建了 HTTPS 装配，可设置 `AEG_MAIA_TLS_TEST_BIN` 指向它，以验证不同模块组合间的接管。最后一条额外测试需要 PowerShell 7.4 以上以及支持 MsQuic 的 .NET 环境，会强制使用 HTTP/3。
+在 Windows 上完成默认和 Stream Release 装配后，可以验证进程换代、IPC、崩溃恢复、共享限额、代理、静态文件、TLS、HTTP/2 和 [TCP](tests/windows_runtime/upgrade.rs)、[UDP](tests/udp_upgrade.rs)、[HTTP/3](tests/windows_runtime/quic_upgrade.rs) 热升级。若另行构建了 HTTPS 装配，可设置 `AEG_MAIA_TLS_TEST_BIN` 指向它，以验证不同模块组合间的接管。最后一条额外测试需要 PowerShell 7.4 以上以及支持 MsQuic 的 .NET 环境，会强制使用 HTTP/3。
 
 ```powershell
+$env:AEG_MAIA_STREAM_TEST_BIN = (Resolve-Path "target/assembled/stream/target/release/aeg-maia.exe").Path
 $env:AEG_MAIA_TEST_BIN = (Resolve-Path "target/assembled/default/target/release/aeg-maia.exe").Path
 cargo test --locked --features runtime-tests --all-targets
 cargo test --locked --features runtime-tests --test windows_runtime -- --ignored --exact tls::verified_http3_get_over_msquic_before_and_after_reload

@@ -1075,10 +1075,103 @@ fn outbound_pair(connector: &Connector) -> (ConnectedConnection, TcpStream) {
 fn drive_until(connector: &Connector, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !done() {
-        assert!(Instant::now() < deadline, "TLS progress stalled");
+        assert!(Instant::now() < deadline, "network progress stalled");
         connector.dispatch_network_events().unwrap();
         std::thread::yield_now();
     }
+}
+
+#[test]
+fn pending_peer_check_preserves_data_and_distinguishes_fin_from_reset() {
+    let (mut stream, mut peer) = pair();
+    peer.write_all(b"data").unwrap();
+    peer.shutdown(std::net::Shutdown::Write).unwrap();
+    stream.check_plain_error().unwrap();
+    let mut data = Vec::new();
+    drive_until(&Connector::new(), || {
+        let mut buf = [0; 8];
+        match stream.read(&mut buf) {
+            Ok(0) => true,
+            Ok(n) => {
+                data.extend_from_slice(&buf[..n]);
+                false
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
+            Err(e) => panic!("{e}"),
+        }
+    });
+    assert_eq!(data, b"data");
+    stream.check_plain_error().unwrap();
+
+    let (mut stream, peer) = pair();
+    socket2::SockRef::from(&peer)
+        .set_linger(Some(Duration::ZERO))
+        .unwrap();
+    drop(peer);
+    drive_until(&Connector::new(), || stream.check_plain_error().is_err());
+    // SO_ERROR clears on retrieval. Preserve the failure for subsequent I/O.
+    assert!(stream.check_plain_error().is_err());
+    assert!(stream.read(&mut [0]).is_err());
+}
+
+#[test]
+fn shutdown_write_delivers_eof_after_data_and_keeps_reverse_readiness() {
+    let connector = Connector::new();
+    for (mut stream, mut peer) in [pair(), outbound_pair(&connector)] {
+        let ready = Arc::new(ReadyCounter(AtomicUsize::new(0)));
+        connector.register_connection(&stream).unwrap();
+        stream.watch_io(ready.clone().into());
+        stream.set_interest(true, true);
+        connector.service_connections().unwrap();
+        stream.write_all(b"request").unwrap();
+        stream.shutdown_write().unwrap();
+        stream.shutdown_write().unwrap();
+        assert!(!stream.wants_write());
+        assert!(!stream.can_pool(false));
+        assert!(!stream.try_watch_idle(ready.clone().into()));
+        assert_eq!(
+            stream
+                .start_tls_server(config().0, Duration::from_secs(5))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        stream.set_interest(true, true);
+        assert!(!stream.wants_write());
+        assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+
+        peer.set_nonblocking(false).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut bytes = Vec::new();
+        peer.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"request");
+        peer.write_all(b"x").unwrap();
+        drive_until(&connector, || ready.0.load(Ordering::Relaxed) > 0);
+        let mut response = [0];
+        stream.read_exact(&mut response).unwrap();
+        assert_eq!(response, *b"x");
+    }
+}
+
+#[test]
+fn shutdown_write_rejects_tls_without_cutting_off_the_handshake() {
+    let connector = Connector::new();
+    let (mut client, peer) = outbound_pair(&connector);
+    let mut server = Connection::new(peer);
+    let (server_config, client_config) = configs();
+    let timeout = Duration::from_secs(5);
+    client
+        .start_tls_client(client_config, "localhost".try_into().unwrap(), timeout)
+        .unwrap();
+    server.start_tls_server(server_config, timeout).unwrap();
+    connector.register_connection(&server).unwrap();
+    assert_eq!(
+        client.shutdown_write().unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+    drive_until(&connector, || {
+        client.tls_ready().unwrap() && server.tls_ready().unwrap()
+    });
 }
 
 #[test]

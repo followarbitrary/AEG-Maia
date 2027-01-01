@@ -1,0 +1,14 @@
+[package]
+name = "maia-module-stream"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "TCP and managed UDP layer 4 proxy module for aeg-maia"
+license-file = "../../LICENSE"
+
+[workspace]
+
+[dependencies]
+aeg-maia = { path = "../.." }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

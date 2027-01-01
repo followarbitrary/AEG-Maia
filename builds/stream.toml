@@ -1,0 +1,5 @@
+schema_version = 1
+name = "stream"
+
+[[modules]]
+manifest = "../modules/stream/module.toml"

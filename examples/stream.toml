@@ -1,0 +1,40 @@
+# Build with builds/stream.toml. Start TCP backends on 9001 and 9002 and
+# a UDP backend on 9003. Both proxy listeners use 127.0.0.1:9000.
+[process]
+workers = 2
+drain_timeout_ms = 0
+
+[memory]
+# Includes the managed socket table and the Windows forwarding buffers.
+region_bytes = 33554432
+
+[[modules.stream.tcp]]
+name = "tcp-proxy"
+listen = "127.0.0.1:9000"
+backends = [
+    { address = "127.0.0.1:9001", weight = 2 },
+    "127.0.0.1:9002",
+]
+# Per listener and worker. Use "least_conn" for long-lived connections.
+balance = "round_robin"
+max_connections = 1024
+buffer_bytes = 16384
+# Cap each attempt and share the total budget among untried backends.
+connect_timeout_ms = 5000
+connect_budget_ms = 10000
+idle_timeout_ms = 60000
+
+[[modules.stream.udp]]
+name = "udp-proxy"
+listen = "127.0.0.1:9000"
+backends = ["127.0.0.1:9003"]
+
+[modules.stream.udp.session]
+# For remote backends choose routable local IPs and reserve a disjoint
+# source port range for each listener. Keep the session plan across reloads.
+source_ips = ["127.0.0.1"]
+source_port_first = 10000
+source_port_last = 19999
+max_sessions = 4096
+idle_timeout_ms = 60000
+reuse_hold_ms = 120000

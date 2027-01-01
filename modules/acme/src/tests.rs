@@ -179,6 +179,8 @@ fn renewal_scales_with_actual_lifetime() {
 fn challenge_lifetime_and_generation_are_independent() {
     let mut registry = Registry::new();
     register(&mut registry).unwrap();
+    assert_eq!(registry.modules().len(), 1);
+    assert_eq!(registry.modules()[0].name(), "acme");
     let mut config = Config::default();
     config
         .modules

@@ -25,9 +25,10 @@ jobs:
         env:
           RUSTFLAGS: -Dwarnings
         run: |
-          for manifest in Cargo.toml modules/http/Cargo.toml modules/echo/Cargo.toml modules/stream/Cargo.toml modules/acme/Cargo.toml modules/acme/adapters/http/Cargo.toml tools/maia-build/Cargo.toml; do
+          for manifest in Cargo.toml modules/http/Cargo.toml modules/echo/Cargo.toml modules/stream/Cargo.toml modules/acme/Cargo.toml tools/maia-build/Cargo.toml; do
             cargo +1.88.0 check --locked --manifest-path "$manifest" --all-targets --all-features
           done
+          cargo +1.88.0 check --locked --manifest-path modules/acme/Cargo.toml --all-targets --no-default-features
   test:
     strategy:
       fail-fast: false
@@ -42,7 +43,7 @@ jobs:
       - name: Check independent packages
         shell: pwsh
         run: |
-          $manifests = @("Cargo.toml", "modules/http/Cargo.toml", "modules/echo/Cargo.toml", "modules/stream/Cargo.toml", "modules/acme/Cargo.toml", "modules/acme/adapters/http/Cargo.toml", "tools/maia-build/Cargo.toml")
+          $manifests = @("Cargo.toml", "modules/http/Cargo.toml", "modules/echo/Cargo.toml", "modules/stream/Cargo.toml", "modules/acme/Cargo.toml", "tools/maia-build/Cargo.toml")
           foreach ($manifest in $manifests) {
             cargo fmt --manifest-path $manifest -- --check
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

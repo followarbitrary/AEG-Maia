@@ -173,8 +173,15 @@ impl PhaseRegistry {
         self.entries.sort_by_key(|e| (e.phase, e.priority));
         let routing = self.entries.partition_point(|e| e.phase < Phase::Routing);
         let log = self.entries.partition_point(|e| e.phase < Phase::Log);
+        // Any configured handler (including Log) needs the phase engine for
+        // every request. In that case test injected prefixes only in run().
+        let always_run = self
+            .entries
+            .iter()
+            .any(|entry| !matches!(entry.filter, Filter::OriginalPrefix(_)));
         let observers = self.entries.drain(log..).map(|e| e.handler).collect();
         PhaseEngine {
+            always_run,
             last_filter: self
                 .entries
                 .iter()
@@ -194,6 +201,7 @@ impl PhaseRegistry {
 #[derive(Default)]
 pub(crate) struct PhaseEngine {
     entries: Box<[Entry]>,
+    always_run: bool,
     /// A registered external content hook can return its own proxy exchange.
     pub(super) custom_content: bool,
     last_filter: Option<usize>,
@@ -305,14 +313,14 @@ impl PhaseEngine {
         Ok(started)
     }
 
+    #[inline]
     pub(crate) fn extended(&self, uri: &str) -> bool {
         // Keep ordinary traffic on the no-extension path when only
         // code-injected hooks are present and none match the raw target.
-        !self.observers.is_empty()
-            || self.entries.iter().any(|e| match &e.filter {
-                Filter::OriginalPrefix(prefix) => uri.starts_with(prefix),
-                _ => true,
-            })
+        self.always_run
+            || self.entries.iter().any(
+                |e| matches!(&e.filter, Filter::OriginalPrefix(prefix) if uri.starts_with(prefix)),
+            )
     }
 
     pub(crate) fn observe(&self, ctx: &mut HttpContext) {

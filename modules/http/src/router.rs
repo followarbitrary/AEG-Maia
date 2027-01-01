@@ -206,6 +206,49 @@ impl RequestPolicy {
     }
 }
 
+impl HttpConfig {
+    /// Check that each authority can pass host and site selection on at least
+    /// one cleartext listener. A bare host allows any port, including one
+    /// added by a reverse proxy. Does not check routes or network reachability.
+    pub fn validate_cleartext_hosts(&self, version: &str, hosts: &[String]) -> Result<(), String> {
+        let policy = RequestPolicy::new(self)?;
+        let mut pending = hosts
+            .iter()
+            .map(|name| parse_authority_ref(name))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut default_checked = false;
+        for group in self.listener_groups() {
+            if group.addresses.is_empty() || group.tls.is_some() || !group.supports(version) {
+                continue;
+            }
+            if group.routing.listener.is_none() && std::mem::replace(&mut default_checked, true) {
+                continue;
+            }
+            let sites = SiteIndex::new(group.routing)?;
+            pending.retain(|host| {
+                if policy.any_host || policy.allowed_hosts.matches(host) {
+                    return !sites.accepts_host(&host.host, host.port);
+                }
+                // A port-specific allowlist and site must agree on the port.
+                host.port.is_some()
+                    || !policy.allowed_hosts.0.iter().any(|allowed| {
+                        allowed.host == host.host && sites.accepts_host(&host.host, allowed.port)
+                    })
+            });
+            if pending.is_empty() {
+                return Ok(());
+            }
+        }
+        if let Some(host) = pending.first() {
+            return Err(format!(
+                "no cleartext HTTP {version} listener accepts {:?}, check listen, allowed_hosts and sites",
+                host.host
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl VirtualHostMatcher {
     fn checked_site(&self, request: &HttpContext) -> Result<(&Dispatch, usize), u16> {
         let host = match request.host() {
@@ -619,6 +662,45 @@ mod tests {
     mod sites;
     use super::*;
     use crate::Request;
+
+    #[test]
+    fn cleartext_preflight_respects_listener_scopes_and_effective_authority() {
+        let table = toml::from_str(
+            r#"
+            allowed_hosts = ["one.test", "two.test:80", "three.test:80"]
+            listen = [
+                { address = "127.0.0.1:8080", sites = [{ server_names = ["one.test:8080"] }] },
+                { address = "127.0.0.1:8081", sites = [{ server_names = ["TWO.test:80", "three.test:443"] }] },
+            ]
+            "#,
+        )
+        .unwrap();
+        let mut config = HttpConfig::parse(Some(&table)).unwrap();
+        let both = ["ONE.test".to_string(), "two.test".to_string()];
+        config.validate_cleartext_hosts("v1", &both).unwrap();
+        for host in ["one.test:80", "two.test:8080", "three.test", "unknown.test"] {
+            assert!(
+                config
+                    .validate_cleartext_hosts("v1", &[host.into()])
+                    .is_err()
+            );
+        }
+        assert!(config.validate_cleartext_hosts("v2", &both).is_err());
+        config.allowed_hosts = vec!["*".into()];
+        config
+            .validate_cleartext_hosts("v1", &["three.test".into()])
+            .unwrap();
+        assert!(
+            config
+                .validate_cleartext_hosts("v1", &["unknown.test".into()])
+                .is_err()
+        );
+        assert!(
+            HttpConfig::default()
+                .validate_cleartext_hosts("v1", &both)
+                .is_err()
+        );
+    }
 
     fn root_routes(matcher: &VirtualHostMatcher) -> &virtual_host::Router {
         let Dispatch::Hosts(hosts) = &matcher.routing.dispatch else {

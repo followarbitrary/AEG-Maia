@@ -3,6 +3,7 @@
 use crate::config::{Certificate, Settings};
 use aeg_maia::{
     config::ConfigSource,
+    memory::{RegionGuard, SharedMemory},
     net::tls::{parse_certificates, validate_certificate},
 };
 use ring::digest::{SHA256, digest};
@@ -87,11 +88,26 @@ pub(crate) fn check_directory(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// A pathname lock protects the durable state across masters. Within a
+// master, replacement of that path must never create a second shared writer.
+// This private robust mutex guards no payload. Only the issuer thread touches
+// it, so holding it across awaits cannot block the reactor or proof readers.
+pub(crate) fn acquire_issuer<'a>(
+    shared: &'a SharedMemory,
+    dir: &Path,
+) -> io::Result<Option<(File, RegionGuard<'a>)>> {
+    let Some(mut guard) = shared.try_region("acme::issuer")? else {
+        return Ok(None);
+    };
+    guard.make_consistent()?;
+    Ok(acquire(dir)?.map(|file| (file, guard)))
+}
+
 pub(crate) fn acquire(dir: &Path) -> io::Result<Option<File>> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     let mut options = OpenOptions::new();
-    options.create(true).truncate(false).read(true).write(true);
+    options.create_new(true).read(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -100,7 +116,14 @@ pub(crate) fn acquire(dir: &Path) -> io::Result<Option<File>> {
     }
     builder.create(dir)?;
     check_directory(dir)?;
-    let file = options.open(dir.join("issuer.lock"))?;
+    let path = dir.join("issuer.lock");
+    let file = match options.open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            ConfigSource::open_no_follow(&path)?.0
+        }
+        Err(e) => return Err(e),
+    };
     match fs2::FileExt::try_lock_exclusive(&file) {
         Ok(()) => Ok(Some(file)),
         Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(None),
@@ -109,7 +132,7 @@ pub(crate) fn acquire(dir: &Path) -> io::Result<Option<File>> {
 }
 
 pub(crate) fn read(path: &Path, limit: usize) -> Result<Option<(Vec<u8>, ConfigSource)>, String> {
-    let (file, source) = match ConfigSource::open(path) {
+    let (file, source) = match ConfigSource::open_no_follow(path) {
         Ok(v) => v,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("open {path:?}: {e}")),
@@ -220,6 +243,19 @@ fn inspect(pem: &[u8], cert: &Certificate) -> Result<Lifetime, String> {
         }
         parsed_chain.push(parsed);
     }
+    for (depth, certificate) in parsed_chain.iter().enumerate() {
+        if let Some(usage) = certificate
+            .key_usage()
+            .map_err(|_| "invalid ACME key usage")?
+        {
+            if depth == 0 && !usage.value.digital_signature() {
+                return Err("ACME leaf key usage forbids TLS signatures".into());
+            }
+            if depth > 0 && !usage.value.key_cert_sign() {
+                return Err("ACME issuer key usage forbids certificate signatures".into());
+            }
+        }
+    }
     // The authenticated ACME endpoint selects the issuer (including private
     // and staging CAs). Verify each supplied link, without treating the last
     // intermediate as a public trust anchor.
@@ -304,12 +340,22 @@ pub(crate) fn publish(
     };
     let fullchain = stage(chain.as_bytes()).map_err(|e| e.to_string())?;
     let private = stage(key.as_bytes()).map_err(|e| e.to_string())?;
-    fullchain
-        .persist_noclobber(chain_file)
-        .map_err(|e| e.to_string())?;
-    private
-        .persist_noclobber(key_file)
-        .map_err(|e| e.to_string())?;
+    // Recovery can replay a partial publication. An existing immutable file
+    // is reusable only if the entire content matches. Never clobber it.
+    let persist = |file: NamedTempFile, path: &Path, expected: &[u8]| -> Result<(), String> {
+        match file.persist_noclobber(path) {
+            Ok(_) => Ok(()),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+                match read(path, expected.len())? {
+                    Some((existing, _)) if existing == expected => Ok(()),
+                    _ => Err("conflicting immutable ACME state".into()),
+                }
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    };
+    persist(fullchain, &chain_file, chain.as_bytes())?;
+    persist(private, &key_file, key.as_bytes())?;
     #[cfg(unix)]
     File::open(&cfg.state_dir)
         .and_then(|d| d.sync_all())

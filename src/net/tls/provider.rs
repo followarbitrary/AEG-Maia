@@ -65,6 +65,13 @@ impl Credential {
         self.not_before <= now && now < self.not_after
     }
 
+    fn check_time(&self) -> Result<(), String> {
+        if !self.valid_at(UnixTime::now().as_secs()) {
+            return Err("TLS certificate chain is not currently valid".into());
+        }
+        Ok(())
+    }
+
     fn parse(chain: &[u8], key: &[u8], names: &[String]) -> Result<Self, String> {
         if names.is_empty() {
             return Err("TLS provider requires at least one DNS name".into());
@@ -87,15 +94,11 @@ impl Credential {
             not_before = not_before.max(validity.not_before.to_unix_duration().as_secs());
             not_after = not_after.min(validity.not_after.to_unix_duration().as_secs());
         }
-        let credential = Self {
+        Ok(Self {
             key,
             not_before,
             not_after,
-        };
-        if !credential.valid_at(UnixTime::now().as_secs()) {
-            return Err("TLS certificate chain is not currently valid".into());
-        }
-        Ok(credential)
+        })
     }
 }
 
@@ -106,7 +109,7 @@ pub fn validate_certificate(
     key: &[u8],
     server_names: &[String],
 ) -> Result<(), String> {
-    Credential::parse(chain, key, server_names).map(drop)
+    Credential::parse(chain, key, server_names)?.check_time()
 }
 
 #[derive(Default)]
@@ -167,6 +170,11 @@ impl CertificatePublisher {
                 self.0.uri
             ));
         }
+        // Parsing is concurrent. Check the validity window only once this
+        // writer can commit, before invalidating any active sessions.
+        if let Some(next) = &credential {
+            next.check_time()?;
+        }
         // Invalidate before revealing the new key. No cache mutex is held
         // while we visit another context or publish the immutable snapshot.
         let mut rotations = Vec::new();
@@ -181,13 +189,21 @@ impl CertificatePublisher {
             version,
             credential,
         }));
+        // Bulk destruction of retired cache entries must not hold up the
+        // new credential or another writer.
+        drop(caches);
         drop(rotations);
         Ok(())
     }
 
     pub(super) fn watch(&self, cache: &Arc<SessionCache>, timeout: Duration) {
         let mut caches = self.0.caches.lock().unwrap_or_else(|p| p.into_inner());
-        caches.push((Arc::downgrade(cache), timeout));
+        // Each transport registers all its identities in one pass. The
+        // default and several SNI entries may refer to this same binding.
+        let weak = Arc::downgrade(cache);
+        if !caches.last().is_some_and(|(prev, _)| prev.ptr_eq(&weak)) {
+            caches.push((weak, timeout));
+        }
     }
 
     pub(super) fn current_at(&self, now: u64) -> Option<Arc<CertifiedKey>> {
@@ -309,5 +325,107 @@ impl TlsContextManager {
             .get(&uri)
             .map(|binding| binding.publisher.clone())
             .ok_or_else(|| format!("unknown TLS provider {uri:?}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::tls::{SniCertificateConfig, TlsContextSpec};
+
+    fn publisher() -> (TlsContextManager, CertificatePublisher) {
+        let mut manager = TlsContextManager::default();
+        let names = vec!["one.example".into(), "two.example".into()];
+        manager
+            .declare_providers(
+                "vault",
+                vec![CertificateDeclaration {
+                    name: "edge".into(),
+                    server_names: names.clone(),
+                    identity: [1; 32],
+                }],
+            )
+            .unwrap();
+        let uri = "provider://vault/edge";
+        manager
+            .register(
+                "web",
+                vec![TlsContextSpec {
+                    certificate: uri.into(),
+                    private_key: uri.into(),
+                    server_names: vec![names[0].clone()],
+                    sni: vec![SniCertificateConfig {
+                        certificate: uri.into(),
+                        private_key: uri.into(),
+                        server_names: vec![names[1].clone()],
+                    }],
+                    tcp_alpn: Some(vec![]),
+                    quic_alpn: Some(vec![b"h3".to_vec()]),
+                    ..Default::default()
+                }],
+                &mut vec![],
+            )
+            .unwrap();
+        let slot = manager.publisher("vault", "edge").unwrap();
+        (manager, slot)
+    }
+
+    #[test]
+    fn one_cache_registration_per_transport_even_with_multiple_sni_references() {
+        let (_manager, slot) = publisher();
+        assert_eq!(slot.0.caches.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn expired_while_waiting_to_publish_does_not_replace_the_active_key() {
+        let (_manager, slot) = publisher();
+        let names = &slot.0.declaration.server_names;
+        let pem = rcgen::generate_simple_self_signed(names.clone()).unwrap();
+        let chain = pem.cert.pem();
+        let key = pem.key_pair.serialize_pem();
+        slot.publish(1, chain.as_bytes(), key.as_bytes()).unwrap();
+        let mut next = Credential::parse(chain.as_bytes(), key.as_bytes(), names).unwrap();
+        // Simulate crossing notAfter after parsing but before winning the writer lock.
+        next.not_after = 0;
+        assert!(slot.replace(2, Some(next)).is_err());
+        assert_eq!(slot.0.current.load().version, 1);
+        assert!(slot.current_at(UnixTime::now().as_secs()).is_some());
+    }
+
+    #[test]
+    fn concurrent_publish_and_withdraw_preserve_version_and_key_consistency() {
+        let (_manager, slot) = publisher();
+        let names = &slot.0.declaration.server_names;
+        let pem = rcgen::generate_simple_self_signed(names.clone()).unwrap();
+        let chain = pem.cert.pem();
+        let key = pem.key_pair.serialize_pem();
+        slot.publish(1, chain.as_bytes(), key.as_bytes()).unwrap();
+        let round = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let publish = scope.spawn(|| {
+                for version in (3..=65).step_by(2) {
+                    let next = Credential::parse(chain.as_bytes(), key.as_bytes(), names).unwrap();
+                    round.wait();
+                    slot.replace(version, Some(next)).unwrap();
+                }
+            });
+            let withdraw = scope.spawn(|| {
+                for version in (2..=64).step_by(2) {
+                    round.wait();
+                    // An even version may already have been superseded.
+                    let _ = slot.withdraw(version);
+                }
+            });
+            let mut seen = 1;
+            while !publish.is_finished() || !withdraw.is_finished() {
+                let snapshot = slot.0.current.load();
+                assert!(snapshot.version >= seen);
+                seen = snapshot.version;
+                assert_eq!(snapshot.credential.is_some(), seen % 2 == 1);
+                std::thread::yield_now();
+            }
+        });
+        assert_eq!(slot.0.current.load().version, 65);
+        assert!(slot.current_at(UnixTime::now().as_secs()).is_some());
     }
 }

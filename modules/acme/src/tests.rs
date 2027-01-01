@@ -192,7 +192,7 @@ fn challenge_lifetime_and_generation_are_independent() {
 
     let token = "x".repeat(256);
     let auth = format!("{token}.{}", "t".repeat(43));
-    let mut proofs = challenge::Proofs::new(&shared).unwrap();
+    let mut proofs = challenge::Proofs::new(&shared, 1).unwrap();
     assert!(proofs.publish("example.org", "invalid").is_err());
     for i in 0..config::MAX_DOMAINS {
         proofs.publish(&format!("{i}.example.org"), &auth).unwrap();
@@ -262,4 +262,163 @@ fn expired_intermediate_triggers_reissue_even_with_a_valid_leaf() {
     assert_eq!(pair.life.end, deadline);
     assert!(pair.key.is_empty());
     assert!(store::publish(&cfg, cert, &pem, &key.serialize_pem(), now()).is_err());
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn mapped_state() -> Arc<SharedMemory> {
+    let mut registry = Registry::new();
+    register(&mut registry).unwrap();
+    let mut config = Config::default();
+    config
+        .modules
+        .insert("acme".into(), section(Path::new("private")));
+    let plan = registry.zone_plan(&config).unwrap();
+    Arc::new(SharedMemory::create_with_zones(1024 * 1024, &plan).unwrap())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn replacing_the_lock_file_cannot_create_a_second_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("private");
+    let shared = mapped_state();
+    let acquire = || store::acquire_issuer(&shared, &state);
+    let first = acquire().unwrap().unwrap();
+    fs::remove_file(state.join("issuer.lock")).unwrap();
+    assert!(
+        acquire().unwrap().is_none(),
+        "second writer can corrupt shared slots"
+    );
+    drop(first);
+    assert!(acquire().unwrap().is_some());
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn committed_generation_invalidates_a_previous_owners_live_challenge() {
+    let shared = mapped_state();
+    let module = Acme::default();
+    module.on_generation_committed(1, &shared);
+    let token = "z".repeat(30);
+    let auth = format!("{token}.{}", "a".repeat(43));
+    let mut previous = challenge::Proofs::new(&shared, 1).unwrap();
+    previous.publish("example.org", &auth).unwrap();
+    let resolve = || http_01(&shared, "example.org", &token).unwrap();
+    assert_eq!(resolve().as_deref(), Some(auth.as_str()));
+    module.on_generation_committed(2, &shared);
+    assert_eq!(
+        resolve(),
+        None,
+        "previous generation still answers challenges"
+    );
+    assert!(previous.publish("example.org", &auth).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn state_inputs_must_not_follow_symbolic_links() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("other");
+    fs::write(&target, b"do not read").unwrap();
+    let alias = dir.path().join("account.json");
+    symlink(&target, &alias).unwrap();
+    assert!(store::read(&alias, 128).is_err());
+}
+
+#[test]
+fn interrupted_publication_can_be_replayed_without_overwriting_a_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("private");
+    let _lock = store::acquire(&state).unwrap().unwrap();
+    let cfg = Settings::parse(&section(&state)).unwrap();
+    let cert = &cfg.certificates[0];
+    let pair = rcgen::generate_simple_self_signed(cert.domains.clone()).unwrap();
+    let pem = pair.cert.pem();
+    let id = store::hash(pem.as_bytes());
+    let (chain, key) = store::paths(&cfg, &id);
+    store::atomic(&chain, pem.as_bytes()).unwrap();
+    let private = pair.signing_key.serialize_pem();
+    store::publish(&cfg, cert, &pem, &private, now()).unwrap();
+    assert_eq!(store::current(&cfg, cert, &mut vec![]).unwrap(), Some(id));
+    assert_eq!(fs::read_to_string(&key).unwrap(), private);
+    store::publish(&cfg, cert, &pem, &private, now()).unwrap();
+    store::atomic(&key, b"other data").unwrap();
+    assert!(store::publish(&cfg, cert, &pem, &private, now()).is_err());
+    assert_eq!(fs::read(&key).unwrap(), b"other data");
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn recycling_proofs_never_pairs_a_token_with_another_orders_thumbprint() {
+    let shared = mapped_state();
+    Acme::default().on_generation_committed(1, &shared);
+    let auths = ["a", "b"].map(|ch| format!("{}.{}", ch.repeat(32), ch.repeat(43)));
+    let start = std::sync::Barrier::new(5);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                start.wait();
+                for auth in auths.iter().cycle().take(4096) {
+                    if let Some(actual) = http_01(&shared, "example.org", &auth[..32]).unwrap() {
+                        assert_eq!(actual, *auth);
+                    }
+                }
+            });
+        }
+        start.wait();
+        for auth in auths.iter().cycle().take(2048) {
+            let mut active = challenge::Proofs::new(&shared, 1).unwrap();
+            active.publish("example.org", auth).unwrap();
+            assert_eq!(
+                http_01(&shared, "example.org", &auth[..32])
+                    .unwrap()
+                    .as_ref(),
+                Some(auth)
+            );
+        }
+    });
+}
+
+#[test]
+fn no_activation_if_key_usage_forbids_the_required_signature() {
+    use rcgen::{
+        BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, KeyUsagePurpose,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    let _lock = store::acquire(&dir).unwrap().unwrap();
+    let cfg = Settings::parse(&section(&dir)).unwrap();
+    let cert = &cfg.certificates[0];
+    for bad_leaf in [true, false] {
+        let mut issuer = CertificateParams::default();
+        issuer.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let mut leaf = CertificateParams::new(cert.domains.clone()).unwrap();
+        if bad_leaf {
+            leaf.key_usages = vec![KeyUsagePurpose::KeyEncipherment];
+        } else {
+            issuer.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        }
+        let issuer = CertifiedIssuer::self_signed(issuer, KeyPair::generate().unwrap()).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let leaf = leaf.signed_by(&key, &issuer).unwrap();
+        let chain = format!("{}{}", leaf.pem(), issuer.pem());
+        assert!(store::publish(&cfg, cert, &chain, &key.serialize_pem(), now()).is_err());
+        assert!(
+            store::current(&cfg, cert, &mut Vec::new())
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn misplaced_account_is_rejected_during_offline_preflight() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    let _lock = store::acquire(&dir).unwrap().unwrap();
+    let cfg = Settings::parse(&section(&dir)).unwrap();
+    let data = br#"{"directory":"https://other.test/dir","id":"https://other.test/account/1","key_pkcs8":"YWJj"}"#;
+    store::atomic(&store::account(&cfg), data).unwrap();
+    assert!(config::expand(&mut section(&dir)).is_err());
 }

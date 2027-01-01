@@ -8,9 +8,9 @@ use std::sync::{
 };
 
 const REGION: &str = "acme::http_01";
-// Header (order serial and 8-bit count), deadline, then a 32-byte lookup
+// Header (order serial and 8-bit count), deadline, generation, then a 32-byte lookup
 // digest and 43-byte public thumbprint rounded up to whole atomic words.
-const HEADER: usize = 16;
+const HEADER: usize = 24;
 const RECORD: usize = 80;
 const COUNT: u64 = 0xff;
 pub(crate) const BYTES: usize = HEADER + crate::config::MAX_DOMAINS * RECORD;
@@ -68,6 +68,10 @@ pub fn resolve(
         }
         // Concurrent appends keep existing records valid. A different order
         // may have recycled these slots, in which case discard the snapshot.
+        let control = shared.region("acme::control").map_err(|e| e.to_string())?;
+        if word(&control, 0).load(SeqCst) != word(&region, 16).load(SeqCst) {
+            return Ok(None);
+        }
         let current = header.load(SeqCst);
         if current & !COUNT != snapshot & !COUNT || current & COUNT == 0 {
             return Ok(None);
@@ -80,6 +84,8 @@ pub fn resolve(
 
 pub(crate) struct Proofs {
     region: Region,
+    control: Region,
+    generation: u64,
     snapshot: u64,
 }
 
@@ -90,18 +96,33 @@ impl Proofs {
         Ok(())
     }
 
-    pub fn new(shared: &Arc<SharedMemory>) -> Result<Self, String> {
+    pub fn new(shared: &Arc<SharedMemory>, generation: u64) -> Result<Self, String> {
+        let control = shared.region("acme::control").map_err(|e| e.to_string())?;
+        if generation == 0 || word(&control, 0).load(SeqCst) != generation {
+            return Err("generation retired".into());
+        }
         let region = shared.region(REGION).map_err(|e| e.to_string())?;
-        // The file lock serializes issuers. Invalidate a crashed predecessor's
+        // The issuer guard serializes writers. Invalidate a crashed predecessor's
         // entries before reusing any word. Expiry also bounds orphan lifetime.
         let header = word(&region, 0);
         let snapshot = (header.load(SeqCst) & !COUNT).wrapping_add(COUNT + 1);
         header.store(snapshot, SeqCst);
         word(&region, 8).store((crate::now() + 300) as u64, SeqCst);
-        Ok(Self { region, snapshot })
+        word(&region, 16).store(generation, SeqCst);
+        Ok(Self {
+            region,
+            snapshot,
+            control,
+            generation,
+        })
     }
 
     pub fn publish(&mut self, host: &str, authorization: &str) -> Result<(), String> {
+        if word(&self.control, 0).load(SeqCst) != self.generation
+            || word(&self.region, 0).load(SeqCst) != self.snapshot
+        {
+            return Err("stale HTTP-01 publication".into());
+        }
         let (token, thumbprint) = authorization
             .split_once('.')
             .ok_or("invalid HTTP-01 key authorization")?;

@@ -224,6 +224,8 @@ pub(super) struct SessionCache {
 struct Rotation {
     cache: Arc<SessionCache>,
     timeout: Duration,
+    // Drop only after the replacement is visible and both locks are free.
+    _retired: CacheState,
 }
 
 impl Drop for Rotation {
@@ -243,10 +245,10 @@ impl SessionCache {
         let old = std::mem::take(&mut *state);
         state.rotations = old.rotations + 1;
         drop(state);
-        drop(old);
         Rotation {
             cache: self,
             timeout,
+            _retired: old,
         }
     }
 

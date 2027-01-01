@@ -5,7 +5,7 @@ use aeg_maia::net::{
     tls::{ClientTlsDeclaration, ClientTlsPolicy, ClientTlsProtocol, TlsContextManager, rustls},
 };
 use bytes::Bytes;
-use http::{Request, Uri, header};
+use http::{HeaderMap, Method, Request, Uri, header};
 use http_body_util::{BodyExt, Limited};
 use hyper::{body::Body, client::conn::http1};
 use hyper_util::rt::TokioIo;
@@ -14,9 +14,12 @@ use std::{
     future::poll_fn,
     io::{self, Read, Write},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::timeout;
@@ -51,6 +54,7 @@ pub(crate) fn client(
         connector,
         resolver: Arc::new(Resolver::new()),
         config: template.client_config().clone(),
+        retry_at: Arc::default(),
         policy,
     })
 }
@@ -60,6 +64,9 @@ pub(crate) struct Client {
     connector: Connector,
     resolver: Arc<Resolver>,
     config: Arc<rustls::ClientConfig>,
+    // One issuer sends requests sequentially. instant-acme drops response
+    // headers from errors, so keep the latest deadline for durable backoff.
+    retry_at: Arc<AtomicI64>,
     policy: ClientTlsPolicy,
 }
 
@@ -113,11 +120,39 @@ fn endpoint(uri: &Uri) -> Result<(&str, u16), Failure> {
     Ok((host, port))
 }
 
+// Protect instant-acme's unchecked SystemTime/Instant addition. Treat a
+// delay beyond a month as untrusted, while still backing off for a month.
+fn retry_after(headers: &mut HeaderMap, now: i64) -> Option<i64> {
+    const LIMIT: i64 = 30 * 86400;
+    let value = headers.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
+    let delay = if let Ok(seconds) = value.parse::<u64>() {
+        seconds.min(LIMIT as u64) as i64
+    } else {
+        let date = httpdate::parse_http_date(value)
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()?;
+        (date.as_secs() as i64).saturating_sub(now).clamp(0, LIMIT)
+    };
+    headers.insert(header::RETRY_AFTER, (delay as u64).into());
+    Some(now.saturating_add(delay))
+}
+
 impl Client {
+    pub fn reset_retry(&self) {
+        self.retry_at.store(0, Ordering::Relaxed);
+    }
+
+    pub fn retry_at(&self) -> i64 {
+        self.retry_at.load(Ordering::Relaxed)
+    }
+
     async fn exchange(
         &self,
         mut req: Request<BodyWrapper<Bytes>>,
     ) -> Result<BytesResponse, Failure> {
+        self.reset_retry();
+        let get = req.method() == Method::GET;
         if req
             .body()
             .size_hint()
@@ -158,11 +193,32 @@ impl Client {
         let mut driver = tokio::task::JoinSet::new();
         driver.spawn(conn);
         let response = sender.send_request(req).await?;
-        let (parts, body) = response.into_parts();
+        let (mut parts, body) = response.into_parts();
+        if let Some(at) = retry_after(&mut parts.headers, crate::now())
+            && (!get || !parts.status.is_success())
+        {
+            // A successful ARI GET only controls the next ARI query.
+            self.retry_at.store(at, Ordering::Relaxed);
+        }
         if parts.status.is_redirection() {
             return Err("ACME redirect rejected".into());
         }
+        if get && !parts.status.is_success() {
+            return Err(format!("ACME GET failed: {}", parts.status).into());
+        }
         let body = Limited::new(body, MAX_BODY).collect().await?.to_bytes();
+        if get {
+            // instant-acme builds its HEAD request with expect(). Validate
+            // the server-supplied nonce endpoint before that can panic.
+            #[derive(serde::Deserialize)]
+            struct Directory {
+                #[serde(rename = "newNonce")]
+                nonce: Option<String>,
+            }
+            if let Some(url) = serde_json::from_slice::<Directory>(&body)?.nonce {
+                validate_directory(&url)?;
+            }
+        }
         Ok(BytesResponse {
             parts,
             body: Box::new(body),
@@ -287,6 +343,21 @@ mod tests {
         assert!(declaration(None).policy.verify);
     }
 
+    #[test]
+    fn http_retry_after_accepts_dates_and_delay_seconds() {
+        let mut headers = HeaderMap::new();
+        let now = 1_700_000_000;
+        headers.insert(header::RETRY_AFTER, "600".parse().unwrap());
+        assert_eq!(retry_after(&mut headers, now), Some(now + 600));
+        let date = httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_secs((now + 7200) as u64));
+        headers.insert(header::RETRY_AFTER, date.parse().unwrap());
+        assert_eq!(retry_after(&mut headers, now), Some(now + 7200));
+        headers.insert(header::RETRY_AFTER, "bogus".parse().unwrap());
+        assert_eq!(retry_after(&mut headers, now), None);
+        headers.insert(header::RETRY_AFTER, u64::MAX.into());
+        assert_eq!(retry_after(&mut headers, i64::MAX - 1), Some(i64::MAX));
+    }
+
     #[tokio::test]
     async fn https_uses_worker_io_and_bounds_responses() {
         use std::{
@@ -308,6 +379,9 @@ mod tests {
         let server = std::thread::spawn(move || {
             for response in [
                 "HTTP/1.1 200 OK\r\nReplay-Nonce: nonce\r\nContent-Length: 2\r\n\r\n{}".into(),
+                "HTTP/1.1 200 OK\r\nRetry-After: 18446744073709551615\r\nContent-Length: 2\r\n\r\n{}".into(),
+                "HTTP/1.1 200 OK\r\nContent-Length: 22\r\n\r\n{\"newNonce\":\"bad url\"}".into(),
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7200\r\nContent-Length: 2\r\n\r\n{}".into(),
                 "HTTP/1.1 302 Found\r\nLocation: http://localhost/\r\nContent-Length: 0\r\n\r\n"
                     .into(),
                 format!(
@@ -358,7 +432,18 @@ mod tests {
         let mut response = get().await.unwrap();
         assert_eq!(response.parts.headers["Replay-Nonce"], "nonce");
         assert_eq!(response.body.into_bytes().await.unwrap(), "{}");
+        let unsafe_delay = get().await.unwrap();
+        assert_eq!(unsafe_delay.parts.headers[header::RETRY_AFTER], "2592000");
+        assert_eq!(acme.retry_at(), 0);
+        assert!(
+            get().await.is_err(),
+            "invalid nonce endpoint handed to ACME library"
+        );
+        let start = crate::now();
+        assert!(get().await.is_err());
+        assert!(acme.retry_at() >= start + 7200);
         let redirect = get().await.err().unwrap();
+        assert_eq!(acme.retry_at(), 0);
         assert!(redirect.to_string().contains("redirect"), "{redirect}");
         let overflow = get().await.err().unwrap();
         assert!(

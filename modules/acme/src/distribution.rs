@@ -1,4 +1,4 @@
-//! One writer under issuer.lock, many background readers. Never pass private
+//! One writer under the issuer guards, many background readers. Never pass private
 //! keys via peer datagrams, the control channel, or configuration snapshots.
 use crate::{config::Settings, now, store};
 use aeg_maia::{
@@ -12,6 +12,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering::SeqCst},
 };
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 pub(crate) const HINT: &[u8] = b"published";
@@ -137,8 +138,29 @@ pub(crate) struct Distribution {
 struct Local {
     publisher: CertificatePublisher,
     identity: [u8; 32],
-    seen: u64,
+    activation: Activation,
     loaded: Option<String>,
+}
+
+// A transient local rejection (e.g. a backward clock step) must not
+// acknowledge a version. Bound repeated parsing and logging, but always
+// let a newer publication supersede the failed one immediately.
+struct Activation {
+    seen: u64,
+    retry: Option<(u64, Instant)>,
+}
+
+impl Activation {
+    fn pending(&self, version: u64) -> bool {
+        version > self.seen
+            && self
+                .retry
+                .is_none_or(|(failed, at)| version != failed || Instant::now() >= at)
+    }
+
+    fn failed(&mut self, version: u64) {
+        self.retry = Some((version, Instant::now() + Duration::from_secs(60)));
+    }
 }
 
 pub(crate) struct Receiver {
@@ -183,7 +205,7 @@ impl Distribution {
             local.push(Local {
                 publisher,
                 identity: store::identity(settings, cert),
-                seen,
+                activation: Activation { seen, retry: None },
                 loaded,
             });
         }
@@ -233,7 +255,7 @@ impl Receiver {
             for (index, entry) in self.local.iter_mut().enumerate() {
                 let mailbox = &self.bus.mailbox;
                 let version = mailbox.version(index);
-                if version <= entry.seen {
+                if !entry.activation.pending(version) {
                     continue;
                 }
                 let Some((pem, boundary)) = mailbox.read(index, &entry.identity, version) else {
@@ -249,10 +271,15 @@ impl Receiver {
                                 "acme",
                                 format_args!("cannot activate certificate {index}: {e}"),
                             );
+                            entry.activation.failed(version);
+                            continue;
                         }
                     }
                 }
-                entry.seen = version;
+                entry.activation = Activation {
+                    seen: version,
+                    retry: None,
+                };
             }
         }
     }
@@ -262,6 +289,21 @@ impl Receiver {
 mod tests {
     use super::*;
     use aeg_maia::memory::{SharedMemory, ZoneSpec};
+
+    #[test]
+    fn a_rejected_activation_retries_without_blocking_a_newer_version() {
+        let mut activation = Activation {
+            seen: 4,
+            retry: None,
+        };
+        assert!(!activation.pending(4));
+        assert!(activation.pending(5));
+        activation.failed(5);
+        assert!(!activation.pending(5));
+        assert!(activation.pending(6));
+        activation.retry = Some((5, Instant::now()));
+        assert!(activation.pending(5));
+    }
 
     fn mailbox() -> Mailbox {
         let plan = [ZoneSpec::atomic("test", BYTES).sharded(2)];

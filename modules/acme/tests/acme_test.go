@@ -145,7 +145,7 @@ func (ca *testCA) verify(r *http.Request) ([]byte, error) {
 
 // A fresh connection for each probe ensures a full handshake with the
 // current chain. Protocol 0 is cleartext HTTP/1.1 on the validation listener.
-func (ca *testCA) fetch(method, host, path string, protocol int, serial int64) (string, int, error) {
+func (ca *testCA) fetch(method, host, path string, protocol int, serials ...int64) (string, int, error) {
 	url := "http://" + ca.plain
 	if protocol != 0 {
 		url = "https://" + ca.secure
@@ -181,8 +181,8 @@ func (ca *testCA) fetch(method, host, path string, protocol int, serial int64) (
 		if res.ProtoMajor != protocol || res.TLS == nil || len(res.TLS.PeerCertificates) == 0 {
 			return "", 0, fmt.Errorf("expected HTTP/%d over TLS, got %s", protocol, res.Proto)
 		}
-		if got := res.TLS.PeerCertificates[0].SerialNumber.Int64(); got != serial {
-			return "", 0, fmt.Errorf("expected certificate %d, got %d", serial, got)
+		if got := res.TLS.PeerCertificates[0].SerialNumber.Int64(); !slices.Contains(serials, got) {
+			return "", 0, fmt.Errorf("expected one of certificates %v, got %d", serials, got)
 		}
 	}
 	data, err := io.ReadAll(res.Body)
@@ -326,6 +326,7 @@ func (ca *testCA) serve(w http.ResponseWriter, r *http.Request) (any, error) {
 			}
 			if ca.rejected != nil && ca.orders == 2 && i == 1 {
 				w.Header().Set("Content-Type", "application/problem+json")
+				w.Header().Set("Retry-After", "7200")
 				w.WriteHeader(http.StatusForbidden)
 				close(ca.rejected)
 				return object{"type": "urn:ietf:params:acme:error:unauthorized", "detail": "renewal rejected", "status": 403}, nil
@@ -416,6 +417,39 @@ func (ca *testCA) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// Keep making fresh HTTP/1, HTTP/2 and HTTP/3 connections while renewal
+// is in flight. Each handshake must present a whole trusted old or new chain.
+func (ca *testCA) probeDuringRenewal(t *testing.T) func() {
+	t.Helper()
+	stop := make(chan struct{})
+	var ready, done sync.WaitGroup
+	ready.Add(3)
+	done.Add(3)
+	for protocol := 1; protocol <= 3; protocol++ {
+		go func(protocol int) {
+			defer done.Done()
+			for n := 0; ; n++ {
+				body, code, err := ca.fetch("GET", names[n%len(names)], "/", protocol, 1, 2)
+				if n == 0 {
+					ready.Done()
+				}
+				if err != nil || code != 200 || body != "fallback" {
+					t.Errorf("during renewal HTTP/%d: %d %q (%v)", protocol, code, body, err)
+					return
+				}
+				select {
+				case <-stop:
+					t.Logf("HTTP/%d completed %d fresh connections during renewal", protocol, n+1)
+					return
+				case <-time.After(4 * time.Millisecond):
+				}
+			}
+		}(protocol)
+	}
+	ready.Wait()
+	return sync.OnceFunc(func() { close(stop); done.Wait() })
+}
+
 // Verify that a single TCP connection survives a certificate swap. A second
 // request uses the existing TLS session, independently of the fresh probes.
 func (ca *testCA) keepAlive(t *testing.T) (*tls.Conn, func()) {
@@ -468,6 +502,29 @@ func (s snapshot) activePIDs() []int {
 	}
 	slices.Sort(pids)
 	return pids
+}
+
+// Only the elected maintenance thread keeps this deployment's file open.
+// The master launches all test workers in its own process group.
+func (s snapshot) issuerPID(dir string) (int, error) {
+	var owners []int
+	lock := filepath.Join(dir, "state", "issuer.lock")
+	for _, pid := range s.activePIDs() {
+		files, err := filepath.Glob(fmt.Sprintf("/proc/%d/fd/*", pid))
+		if err != nil {
+			return 0, err
+		}
+		for _, file := range files {
+			if path, err := os.Readlink(file); err == nil && path == lock {
+				owners = append(owners, pid)
+				break
+			}
+		}
+	}
+	if len(owners) != 1 {
+		return 0, fmt.Errorf("expected a single issuer, found %v", owners)
+	}
+	return owners[0], nil
 }
 
 func TestACME(t *testing.T) {
@@ -691,6 +748,8 @@ domains = ["example.org", "www.example.org"]
 	// A live certificate update must never implicitly deploy pending edits.
 	edited := strings.Replace(config, "fallback", "edited", 1)
 	check(t, os.WriteFile(path, []byte(edited), 0600))
+	finishProbes := ca.probeDuringRenewal(t)
+	defer finishProbes()
 	close(ca.gates[1].resume)
 	serial := int64(2)
 	if reject {
@@ -701,6 +760,13 @@ domains = ["example.org", "www.example.org"]
 			if err != nil || len(matches) != 1 {
 				return fmt.Errorf("retry records: %v (%v)", matches, err)
 			}
+			raw, err := os.ReadFile(matches[0])
+			var retry []json.RawMessage
+			var deadline int64
+			if err != nil || json.Unmarshal(raw, &retry) != nil || len(retry) < 2 ||
+				json.Unmarshal(retry[1], &deadline) != nil || deadline < time.Now().Unix()+7000 {
+				return fmt.Errorf("CA Retry-After lost: %s (%v)", raw, err)
+			}
 			return nil
 		})
 	}
@@ -710,6 +776,7 @@ domains = ["example.org", "www.example.org"]
 		}
 		return cleared(2)
 	})
+	finishProbes()
 	probe()
 	held.Close()
 	unchanged()
@@ -742,10 +809,43 @@ domains = ["example.org", "www.example.org"]
 	stop = start()
 	defer stop()
 	wait("restart", func() error { return serving(serial) })
-	// The rejected certificate is still due. Give the restarted issuer an
-	// opportunity to ignore its durable backoff and make an unwanted order.
+	// The rejected certificate is still due. Kill the issuer while it
+	// holds both locks, then verify robust owner recovery and durable
+	// backoff without deploying a new generation or submitting an order.
 	if reject {
-		time.Sleep(3 * time.Second)
+		var owner int
+		var original snapshot
+		wait("elected issuer", func() error {
+			original = status()
+			if len(original.activePIDs()) != 3 {
+				return fmt.Errorf("incomplete worker set")
+			}
+			var err error
+			owner, err = original.issuerPID(dir)
+			return err
+		})
+		process, err := os.FindProcess(owner)
+		check(t, err)
+		defer process.Release()
+		group, err := syscall.Getpgid(owner)
+		check(t, err)
+		if group != original.Master || owner == original.Master || owner <= 1 {
+			t.Fatal("issuer is outside test worker group")
+		}
+		check(t, process.Kill())
+		wait("single replacement issuer", func() error {
+			next := status()
+			if next.Master != original.Master || next.Generation != original.Generation || len(next.activePIDs()) != 3 || slices.Contains(next.activePIDs(), owner) {
+				return fmt.Errorf("waiting for worker replacement: %+v", next)
+			}
+			replacement, err := next.issuerPID(dir)
+			if err != nil {
+				return err
+			}
+			t.Logf("issuer failover %d -> %d in generation %d", owner, replacement, next.Generation)
+			return serving(serial)
+		})
+		time.Sleep(time.Second)
 		check(t, serving(serial))
 	}
 	stop()

@@ -31,8 +31,20 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
     registry.register(Arc::new(Acme::default()))
 }
 
+/// Register with a compile-time check supplied by the HTTP-01 adapter.
+/// The check receives the normalized DNS names before any worker starts.
+pub fn register_with_http01(registry: &mut Registry, check: Http01Check) -> Result<(), String> {
+    registry.register(Arc::new(Acme {
+        check: Some(check),
+        ..Default::default()
+    }))
+}
+
+pub type Http01Check = fn(&Config, &[String]) -> Result<(), String>;
+
 #[derive(Default)]
 struct Acme {
+    check: Option<Http01Check>,
     task: Mutex<Option<Task>>,
 }
 
@@ -85,6 +97,15 @@ impl Module for Acme {
             return Ok(Vec::new());
         };
         let settings = Settings::parse(value)?;
+        if let Some(check) = self.check {
+            let domains: Vec<_> = settings
+                .certificates
+                .iter()
+                .flat_map(|cert| &cert.domains)
+                .cloned()
+                .collect();
+            check(config, &domains)?;
+        }
         // All overlapping generations must serialize through the same lock.
         let dir = ring::digest::digest(
             &ring::digest::SHA256,
@@ -92,6 +113,7 @@ impl Module for Acme {
         );
         Ok(vec![
             ZoneSpec::atomic("http_01", challenge::BYTES),
+            ZoneSpec::raw("issuer", 1),
             ZoneSpec::atomic("control", 8)
                 .parameter(u64::from_le_bytes(dir.as_ref()[..8].try_into().unwrap())),
             ZoneSpec::atomic("certificates", distribution::BYTES)
@@ -104,7 +126,7 @@ impl Module for Acme {
             control
                 .atomic(0, 0)
                 .expect("ACME control layout")
-                .store(generation, Ordering::Release);
+                .store(generation, Ordering::SeqCst);
         }
     }
 

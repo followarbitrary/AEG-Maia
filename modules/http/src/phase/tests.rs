@@ -184,6 +184,17 @@ fn injected_post_read_preserves_the_fast_path_and_validates_requests_and_replies
 }
 
 #[test]
+fn injected_prefix_misses_still_run_configured_phases() {
+    let c = config("{name='deny',options={path='/from'}}");
+    let (mut w, router) = (worker(&c), Router::new(&c).unwrap());
+    w.phases = test_early(&c);
+    assert!(w.phases.always_run);
+    assert_eq!(dispatch(&w, &router, &c, "/from"), 403);
+    assert_eq!(dispatch(&w, &router, &c, "/to"), 200);
+    assert_eq!(dispatch(&w, &router, &c, "/probe"), 203);
+}
+
+#[test]
 fn injected_post_read_precedes_configured_callbacks_and_logs_the_final_status() {
     let events = Events::default();
     let c = config(

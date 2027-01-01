@@ -118,7 +118,8 @@ pub(crate) fn expand(value: &mut toml::Value) -> Result<Vec<ConfigSource>, Strin
     let mut sources = Vec::new();
     // Include existing public and private inputs in the master's PID and
     // log alias checks, without retaining any open files across a fork.
-    if let Some((_, source)) = store::read(&store::account(&cfg), 64 * 1024)? {
+    if let Some((bytes, source)) = store::read(&store::account(&cfg), 64 * 1024)? {
+        let _ = crate::issuer::credentials(&bytes, &cfg.directory)?;
         sources.push(source);
     }
     for cert in &cfg.certificates {

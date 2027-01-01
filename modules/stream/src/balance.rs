@@ -105,9 +105,11 @@ impl Pool {
 }
 
 impl Handler for Pool {
-    fn upstream(&mut self, _client: SocketAddr, _local: SocketAddr) -> Option<SocketAddr> {
+    fn upstream(&mut self, _client: SocketAddr, local: SocketAddr) -> Option<SocketAddr> {
         let index = self.next(self.all);
-        Some(self.nodes[index].backend.endpoint.address())
+        let address = self.nodes[index].backend.endpoint.address();
+        // A wildcard can receive on an interface absent from the config.
+        (address != local).then_some(address)
     }
 }
 
@@ -122,6 +124,10 @@ pub(crate) struct Selection {
 impl Selection {
     pub fn endpoint(&self) -> RemoteEndpoint {
         self.endpoint
+    }
+
+    pub fn alternatives(&self) -> u32 {
+        self.remaining.count_ones()
     }
 
     pub fn retry(&mut self, pool: &mut Pool) -> bool {

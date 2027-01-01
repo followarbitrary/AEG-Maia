@@ -7,25 +7,42 @@ use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex, Weak};
 
 /// Plain TCP sendfile capability. No socket or descriptor is exposed.
-/// Drop before upgrading the connection or starting another transfer.
+/// Drop before half-closing, upgrading the connection or starting another transfer.
 pub struct FileSender {
     socket: Weak<Socket>,
     state: Weak<Mutex<ConnectionState>>,
 }
 
 impl ConnectionState {
-    fn available_file_socket(&self) -> io::Result<&Arc<Socket>> {
+    pub(super) fn check_no_file_sender(&self) -> io::Result<()> {
+        // On Linux and macOS only a live FileSender holds a weak socket
+        // reference, including while its worker sends outside the state lock.
+        if self
+            .socket()
+            .is_some_and(|s| Arc::weak_count(&s.inner) != 0)
+        {
+            return Err(io::Error::other("plaintext file transfer in progress"));
+        }
+        Ok(())
+    }
+
+    fn file_socket(&self) -> io::Result<&Arc<Socket>> {
         if self.cancelled {
             return Err(io::ErrorKind::NotConnected.into());
         }
         self.check_failure()?;
+        if self.write_shutdown {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         let Some(Transport::Plain(socket)) = &self.transport else {
             return Err(io::ErrorKind::Unsupported.into());
         };
-        let stream = socket.tcp_socket()?;
-        if Arc::weak_count(stream) != 0 {
-            return Err(io::Error::other("file transfer in progress"));
-        }
+        socket.tcp_socket()
+    }
+
+    fn available_file_socket(&self) -> io::Result<&Arc<Socket>> {
+        let stream = self.file_socket()?;
+        self.check_no_file_sender()?;
         Ok(stream)
     }
 }
@@ -36,15 +53,12 @@ impl Connection {
     #[cfg(target_os = "linux")]
     pub fn write_before_file(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let state = self.lock();
-        state.check_failure()?;
-        let Some(Transport::Plain(socket)) = &state.transport else {
-            return Err(io::ErrorKind::Unsupported.into());
-        };
+        let socket = state.file_socket()?;
         // SAFETY: the lock pins the nonblocking socket and bytes is a live
         // readable slice. No pointers are retained after send returns.
         let n = unsafe {
             libc::send(
-                socket.tcp_socket()?.as_raw_fd(),
+                socket.as_raw_fd(),
                 bytes.as_ptr().cast(),
                 bytes.len(),
                 libc::MSG_MORE | libc::MSG_NOSIGNAL,
@@ -69,7 +83,7 @@ impl Connection {
 
     /// Reserve a plaintext socket for an off-thread file transfer. The caller
     /// serializes writes and handles readiness through the owning connection.
-    /// An outstanding sender prevents upgrading this socket to TLS.
+    /// An outstanding sender prevents write shutdown and TLS upgrades.
     pub fn file_sender(&mut self) -> io::Result<FileSender> {
         let state = self.lock();
         let socket = state.available_file_socket()?;
@@ -167,6 +181,44 @@ mod tests {
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::net::{TcpListener, TcpStream};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn write_half_close_excludes_file_transfers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let mut connection = Connection::new(stream);
+        let sender = connection.file_sender().unwrap();
+        assert!(connection.shutdown_write().is_err());
+        // A reserved sender still permits the owner to write its header.
+        #[cfg(target_os = "linux")]
+        assert_eq!(connection.write_before_file(b"x").unwrap(), 1);
+        #[cfg(target_os = "macos")]
+        connection.write_all(b"x").unwrap();
+        drop(sender);
+        connection.shutdown_write().unwrap();
+        let mut data = Vec::new();
+        peer.read_to_end(&mut data).unwrap();
+        assert_eq!(data, b"x");
+        assert_eq!(
+            connection.file_sender().err().unwrap().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                connection.write_before_file(b"more").unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+            let file = File::open(std::env::current_exe().unwrap()).unwrap();
+            assert_eq!(
+                connection.send_file_at(&file, 0, 0).unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

@@ -1082,6 +1082,39 @@ fn drive_until(connector: &Connector, mut done: impl FnMut() -> bool) {
 }
 
 #[test]
+fn pending_peer_check_preserves_data_and_distinguishes_fin_from_reset() {
+    let (mut stream, mut peer) = pair();
+    peer.write_all(b"data").unwrap();
+    peer.shutdown(std::net::Shutdown::Write).unwrap();
+    stream.check_plain_error().unwrap();
+    let mut data = Vec::new();
+    drive_until(&Connector::new(), || {
+        let mut buf = [0; 8];
+        match stream.read(&mut buf) {
+            Ok(0) => true,
+            Ok(n) => {
+                data.extend_from_slice(&buf[..n]);
+                false
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
+            Err(e) => panic!("{e}"),
+        }
+    });
+    assert_eq!(data, b"data");
+    stream.check_plain_error().unwrap();
+
+    let (mut stream, peer) = pair();
+    socket2::SockRef::from(&peer)
+        .set_linger(Some(Duration::ZERO))
+        .unwrap();
+    drop(peer);
+    drive_until(&Connector::new(), || stream.check_plain_error().is_err());
+    // SO_ERROR clears on retrieval. Preserve the failure for subsequent I/O.
+    assert!(stream.check_plain_error().is_err());
+    assert!(stream.read(&mut [0]).is_err());
+}
+
+#[test]
 fn shutdown_write_delivers_eof_after_data_and_keeps_reverse_readiness() {
     let connector = Connector::new();
     for (mut stream, mut peer) in [pair(), outbound_pair(&connector)] {

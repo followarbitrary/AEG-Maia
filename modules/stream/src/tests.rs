@@ -108,8 +108,15 @@ fn udp_rejects_incompatible_sessions_and_overlapping_source_pools() {
     let text = format!(
         "{route}backends=['127.0.0.1:35000']\n{other}\nsession={{source_port_first=30000,source_port_last=39999}}"
     );
-    assert!(validate(&text).unwrap_err().contains("source pool of b"));
-    validate(&text.replace("35000", "81")).unwrap();
+    for port in ["30000", "35000", "39999"] {
+        assert!(
+            validate(&text.replace("35000", port))
+                .unwrap_err()
+                .contains("source pool of b")
+        );
+    }
+    validate(&text.replace("35000", "40000")).unwrap();
+    validate(&text.replace("127.0.0.1:35000", "127.0.0.2:35000")).unwrap();
 }
 
 #[test]
@@ -181,4 +188,125 @@ fn retries_cover_every_backend_once_including_bit_63() {
         }
     }
     assert_eq!(seen.len(), 64);
+}
+
+#[test]
+fn reject_forwarding_cycles_but_allow_chains_and_independent_transports() {
+    let tcp = r#"
+        [[modules.stream.tcp]]
+        name = "a"
+        listen = "127.0.0.1:71"
+        backends = ["127.0.0.1:79", "127.0.0.1:72"]
+        [[modules.stream.tcp]]
+        name = "b"
+        listen = "0.0.0.0:72"
+        backends = ["[::1]:73"]
+        [[modules.stream.tcp]]
+        name = "c"
+        listen = "[::]:73"
+        backends = ["127.0.0.1:71"]
+    "#;
+    assert!(validate(tcp).unwrap_err().contains("cycle"));
+    let chain = tcp.replace(
+        "backends = [\"127.0.0.1:71\"]",
+        "backends = [\"127.0.0.1:74\"]",
+    );
+    validate(&chain).unwrap();
+    let udp = r#"
+        [[modules.stream.udp]]
+        name = "a"
+        listen = "127.0.0.1:74"
+        backends = ["127.0.0.1:71"]
+        [[modules.stream.udp]]
+        name = "b"
+        listen = "127.0.0.1:71"
+        backends = ["127.0.0.1:74"]
+        session = { source_port_first = 30000, source_port_last = 39999 }
+    "#;
+    assert!(validate(udp).unwrap_err().contains("cycle"));
+    let (udp_first, _) = udp.rsplit_once("[[modules.stream.udp]]").unwrap();
+    validate(&format!("{chain}{udp_first}")).unwrap();
+}
+
+#[test]
+fn wildcard_recognizes_explicit_local_addresses_but_allows_same_port_remote() {
+    let tcp = r#"
+        [[modules.stream.tcp]]
+        name = "a"
+        listen = "0.0.0.0:71"
+        backends = ["192.0.2.1:71"]
+    "#;
+    validate(tcp).unwrap();
+    for local in [
+        "[[modules.stream.tcp]]\nname='b'\nlisten='192.0.2.1:72'\nbackends=['192.0.2.2:73']",
+        "[[modules.stream.udp]]\nname='b'\nlisten='127.0.0.1:72'\nbackends=['192.0.2.2:73']\nsession={source_ips=['192.0.2.1']}",
+    ] {
+        assert!(validate(&format!("{tcp}{local}")).is_err(), "{local}");
+    }
+}
+
+#[test]
+fn reject_ambiguous_ips_and_scope_on_listeners_and_backends() {
+    for address in [
+        "[::1%7]:71",
+        "[fe80::1]:71",
+        "[::ffff:127.0.0.1]:71",
+        "255.255.255.255:71",
+        "[ff02::1]:71",
+    ] {
+        let listen = format!(
+            "[[modules.stream.udp]]\nname='a'\nlisten='{address}'\nbackends=['127.0.0.1:72']"
+        );
+        assert!(validate(&listen).is_err(), "{address}");
+        let backend = format!(
+            "[[modules.stream.tcp]]\nname='a'\nlisten='127.0.0.1:72'\nbackends=['{address}']"
+        );
+        assert!(validate(&backend).is_err(), "{address}");
+    }
+    validate(
+        "[[modules.stream.tcp]]\nname='a'\nlisten='[fe80::1%2]:71'\nbackends=['[fe80::1%3]:71']",
+    )
+    .unwrap();
+}
+
+#[test]
+fn tcp_total_connect_budget_is_configurable_and_bounded() {
+    let route =
+        "[[modules.stream.tcp]]\nname='a'\nlisten='127.0.0.1:80'\nbackends=['127.0.0.1:81']\n";
+    validate(&format!("{route}connect_budget_ms=2000")).unwrap();
+    for invalid in [0, 86_400_001] {
+        assert!(validate(&format!("{route}connect_budget_ms={invalid}")).is_err());
+    }
+}
+
+#[test]
+fn wildcard_udp_never_forwards_to_the_actual_destination() {
+    let config: Config = toml::from_str(
+        r#"
+        [[modules.stream.udp]]
+        name = "u"
+        listen = "0.0.0.0:9000"
+        backends = ["192.0.2.1:9000"]
+        session = { source_ips = ["192.0.2.2"] }
+    "#,
+    )
+    .unwrap();
+    let mut handler = Stream::default().udp_handler(&config, "u").unwrap();
+    let client = "192.0.2.3:50000".parse().unwrap();
+    let backend = "192.0.2.1:9000".parse().unwrap();
+    assert_eq!(handler.upstream(client, backend), None);
+    assert_eq!(
+        handler.upstream(client, "192.0.2.2:9000".parse().unwrap()),
+        Some(backend)
+    );
+}
+
+#[test]
+fn default_connect_budget_tracks_the_attempt_timeout_up_to_one_day() {
+    for (timeout, expected) in [(5_000, 10_000), (1, 2), (86_400_000, 86_400_000)] {
+        let route: crate::config::TcpRoute = toml::from_str(&format!(
+            "name='a'\nlisten='127.0.0.1:80'\nbackends=['127.0.0.1:81']\nconnect_timeout_ms={timeout}"
+        )).unwrap();
+        assert_eq!(route.options().connect_budget_ms, expected);
+    }
 }

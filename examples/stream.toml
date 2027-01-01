@@ -19,7 +19,9 @@ backends = [
 balance = "round_robin"
 max_connections = 1024
 buffer_bytes = 16384
+# Cap each attempt and share the total budget among untried backends.
 connect_timeout_ms = 5000
+connect_budget_ms = 10000
 idle_timeout_ms = 60000
 
 [[modules.stream.udp]]

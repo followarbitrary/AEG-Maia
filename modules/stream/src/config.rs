@@ -8,8 +8,8 @@ use aeg_maia::{
 };
 use serde::Deserialize;
 use std::{
-    collections::HashSet,
-    net::{IpAddr, SocketAddr},
+    collections::{BTreeMap, HashMap, HashSet},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
@@ -53,25 +53,22 @@ impl TryFrom<Address> for Backend {
         if weight == 0 {
             return Err(format!("backend {address} has zero weight"));
         }
-        if address.ip().is_multicast()
-            || matches!(address.ip(), IpAddr::V4(ip) if ip.is_broadcast())
-            || matches!(address.ip(), IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some())
-        {
-            return Err(format!(
-                "backend {address} needs a unicast IPv4 or IPv6 address"
-            ));
-        }
+        validate_ip(address).map_err(|e| format!("backend {address}: {e}"))?;
         let endpoint =
             RemoteEndpoint::new(address).map_err(|e| format!("backend {address}: {e}"))?;
         Ok(Self { endpoint, weight })
     }
 }
 
+pub(crate) const MAX_BUFFER_BYTES: usize = 65536;
+
 #[derive(Clone, Copy)]
 pub(crate) struct TcpOptions {
+    pub wildcard_port: Option<u16>,
     pub max_connections: usize,
     pub buffer_bytes: usize,
     pub connect_timeout_ms: u64,
+    pub connect_budget_ms: u64,
     pub idle_timeout_ms: u64,
 }
 
@@ -89,6 +86,7 @@ pub(crate) struct TcpRoute {
     buffer_bytes: usize,
     #[serde(default = "connect_timeout")]
     connect_timeout_ms: u64,
+    connect_budget_ms: Option<u64>,
     #[serde(default = "idle_timeout")]
     idle_timeout_ms: u64,
 }
@@ -109,9 +107,19 @@ fn idle_timeout() -> u64 {
 impl TcpRoute {
     pub fn options(&self) -> TcpOptions {
         TcpOptions {
+            wildcard_port: self
+                .listen
+                .ip()
+                .is_unspecified()
+                .then_some(self.listen.port()),
             max_connections: self.max_connections,
             buffer_bytes: self.buffer_bytes,
             connect_timeout_ms: self.connect_timeout_ms,
+            connect_budget_ms: self.connect_budget_ms.unwrap_or_else(|| {
+                self.connect_timeout_ms
+                    .saturating_mul(2)
+                    .min(MAX_TIMEOUT_MS)
+            }),
             idle_timeout_ms: self.idle_timeout_ms,
         }
     }
@@ -155,11 +163,14 @@ impl Settings {
             if !(1..=1_048_576).contains(&route.max_connections) {
                 return Err(format!("{name}: max_connections must be in 1..=1048576"));
             }
-            if !(1024..=65536).contains(&route.buffer_bytes) {
-                return Err(format!("{name}: buffer_bytes must be in 1024..=65536"));
+            if !(1024..=MAX_BUFFER_BYTES).contains(&route.buffer_bytes) {
+                return Err(format!(
+                    "{name}: buffer_bytes must be in 1024..={MAX_BUFFER_BYTES}"
+                ));
             }
             for (field, timeout) in [
                 ("connect_timeout_ms", route.connect_timeout_ms),
+                ("connect_budget_ms", route.options().connect_budget_ms),
                 ("idle_timeout_ms", route.idle_timeout_ms),
             ] {
                 if !(1..=MAX_TIMEOUT_MS).contains(&timeout) {
@@ -167,22 +178,52 @@ impl Settings {
                 }
             }
         }
+        // Source pools must be disjoint (enforced by Core), so only the
+        // nearest range starting at or before a backend port can cover it.
+        let mut pools = BTreeMap::new();
+        let mut local = HashSet::new();
         for route in &settings.udp {
             route.validate()?;
+            let plan = &route.session;
+            for &ip in &plan.source_ips {
+                local.insert(SocketAddr::new(ip, 0));
+                pools.insert(
+                    (ip, plan.source_port_first),
+                    (plan.source_port_last, &route.name),
+                );
+            }
+        }
+        for route in &settings.udp {
             for backend in &route.backends {
                 let addr = backend.endpoint.address();
-                if let Some(owner) = settings
-                    .udp
-                    .iter()
-                    .find(|other| other.session.conflicts(addr))
-                {
-                    return Err(format!(
-                        "{}: UDP backend {addr} overlaps the source pool of {}",
-                        route.name, owner.name
-                    ));
+                let range = (addr.ip(), 0)..=(addr.ip(), addr.port());
+                if let Some((_, (last, owner))) = pools.range(range).next_back() {
+                    if addr.port() <= *last {
+                        return Err(format!(
+                            "{}: UDP backend {addr} overlaps the source pool of {owner}",
+                            route.name
+                        ));
+                    }
                 }
             }
         }
+        // Both protocols can establish that an address belongs to this
+        // host, but a forwarding edge always stays in its own transport.
+        let tcp = settings
+            .tcp
+            .iter()
+            .map(|r| (r.listen, r.backends.as_slice()));
+        let udp = settings
+            .udp
+            .iter()
+            .map(|r| (r.listen, r.backends.as_slice()));
+        for (addr, _) in tcp.clone().chain(udp.clone()) {
+            if !addr.ip().is_unspecified() {
+                local.insert(host(addr));
+            }
+        }
+        reject_cycles("TCP", tcp, &local)?;
+        reject_cycles("UDP", udp, &local)?;
         Ok(settings)
     }
 
@@ -219,21 +260,24 @@ impl UdpRoute {
         if self.session.granularity != Granularity::Datagram {
             return Err(format!("{name}: stream requires UDP datagram granularity"));
         }
+        // The runtime can choose any source IP of the backend's family.
+        // Summarize each family once, even when all 64 backends use it.
+        let mut present = [false; 2];
+        let mut loopback = [false; 2];
+        for ip in &self.session.source_ips {
+            let family = usize::from(ip.is_ipv6());
+            present[family] = true;
+            loopback[family] |= ip.is_loopback();
+        }
         for backend in &self.backends {
             let addr = backend.endpoint.address();
-            let mut sources = self
-                .session
-                .source_ips
-                .iter()
-                .filter(|ip| ip.is_ipv4() == addr.is_ipv4())
-                .peekable();
-            if sources.peek().is_none() {
+            let family = usize::from(addr.is_ipv6());
+            if !present[family] {
                 return Err(format!(
                     "{name}: session.source_ips has no matching family for {addr}"
                 ));
             }
-            // The runtime can choose any source pool in that address family.
-            if !addr.ip().is_loopback() && sources.any(IpAddr::is_loopback) {
+            if !addr.ip().is_loopback() && loopback[family] {
                 return Err(format!(
                     "{name}: session.source_ips needs non-loopback local addresses for {addr}"
                 ));
@@ -245,6 +289,7 @@ impl UdpRoute {
 
 // A selection tracks every attempted backend in one bit mask.
 fn validate_backends(name: &str, listen: SocketAddr, backends: &[Backend]) -> Result<(), String> {
+    validate_ip(listen).map_err(|e| format!("{name}: listener {listen}: {e}"))?;
     if !(1..=u64::BITS as usize).contains(&backends.len()) {
         return Err(format!("{name}: expected 1..=64 backends"));
     }
@@ -264,6 +309,83 @@ fn validate_backends(name: &str, listen: SocketAddr, backends: &[Backend]) -> Re
                 "{name}: backend {address} points to its own listener"
             ));
         }
+    }
+    Ok(())
+}
+
+fn validate_ip(addr: SocketAddr) -> Result<(), &'static str> {
+    if addr.ip().is_multicast() || matches!(addr.ip(), IpAddr::V4(ip) if ip.is_broadcast()) {
+        return Err("multicast and broadcast addresses are unsupported");
+    }
+    if let SocketAddr::V6(v6) = addr {
+        if v6.ip().to_ipv4_mapped().is_some() {
+            return Err("use a native IPv4 address");
+        }
+        if v6.ip().is_unicast_link_local() != (v6.scope_id() != 0) {
+            return Err("a nonzero scope ID is required only for link-local IPv6");
+        }
+    }
+    Ok(())
+}
+
+// Preserve the interface index for link-local addresses.
+fn host(mut addr: SocketAddr) -> SocketAddr {
+    addr.set_port(0);
+    addr
+}
+
+// Topologically remove listeners that cannot be reached from another
+// remaining listener. Include every possible retry, without recursion or
+// probing host interfaces. Remote peers may legitimately share a port.
+fn reject_cycles<'a>(
+    protocol: &str,
+    routes: impl Iterator<Item = (SocketAddr, &'a [Backend])>,
+    local: &HashSet<SocketAddr>,
+) -> Result<(), String> {
+    let routes: Vec<_> = routes.collect();
+    if routes.is_empty() {
+        return Ok(());
+    }
+    let index: HashMap<_, _> = routes
+        .iter()
+        .enumerate()
+        .map(|(i, &(addr, _))| (addr, i))
+        .collect();
+    let successors = |i: usize| {
+        routes[i].1.iter().filter_map(|backend| {
+            let addr = backend.endpoint.address();
+            index.get(&addr).copied().or_else(|| {
+                if !addr.ip().is_loopback() && !local.contains(&host(addr)) {
+                    return None;
+                }
+                let any = if addr.is_ipv4() {
+                    IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+                } else {
+                    IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+                };
+                index.get(&SocketAddr::new(any, addr.port())).copied()
+            })
+        })
+    };
+    let mut incoming = vec![0usize; routes.len()];
+    for i in 0..routes.len() {
+        for target in successors(i) {
+            incoming[target] += 1;
+        }
+    }
+    let mut ready: Vec<_> = (0..routes.len()).filter(|&i| incoming[i] == 0).collect();
+    while let Some(i) = ready.pop() {
+        for target in successors(i) {
+            incoming[target] -= 1;
+            if incoming[target] == 0 {
+                ready.push(target);
+            }
+        }
+    }
+    if incoming.iter().any(|&n| n != 0) {
+        return Err(format!(
+            "{protocol} forwarding cycle between local stream listeners"
+        ));
     }
     Ok(())
 }

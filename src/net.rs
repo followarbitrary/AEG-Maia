@@ -581,14 +581,32 @@ impl Connection {
             .tcp_socket()?
             .set_tcp_nodelay(enabled)
     }
+    /// Check for a pending plain-stream transport error without reading
+    /// application bytes. A peer's orderly write shutdown is not an error.
+    /// Keep SO_ERROR sticky for later reads and writes after observing it.
+    pub fn check_plain_error(&self) -> io::Result<()> {
+        let mut state = self.lock();
+        state.check_failure()?;
+        let Some(Transport::Plain(socket)) = &state.transport else {
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        if let Some(error) = socket.take_error()? {
+            state.failure = Some(error);
+            state.changed();
+        }
+        state.check_failure()
+    }
     /// Finish the write half of a plain stream, keeping reads and their
-    /// readiness notifications active. Drain application buffers first.
+    /// readiness notifications active. Drain application buffers and
+    /// release any reserved file sender first.
     /// Repeated calls are harmless. TLS streams require [`Self::send_close_notify`].
     pub fn shutdown_write(&self) -> io::Result<()> {
         let mut state = self.lock();
         if state.write_shutdown {
             return Ok(());
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        state.check_no_file_sender()?;
         match &state.transport {
             Some(Transport::Plain(socket)) => socket.shutdown(std::net::Shutdown::Write)?,
             Some(Transport::Tls(_)) => return Err(io::ErrorKind::Unsupported.into()),
@@ -663,13 +681,7 @@ impl Connection {
             ));
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        // Only a live FileSender holds a weak socket reference.
-        if state
-            .socket()
-            .is_some_and(|s| Arc::weak_count(&s.inner) != 0)
-        {
-            return Err(io::Error::other("plaintext file transfer in progress"));
-        }
+        state.check_no_file_sender()?;
         if timeout.is_zero() || std::time::Instant::now().checked_add(timeout).is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

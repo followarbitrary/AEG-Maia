@@ -19,6 +19,10 @@ use std::{
 #[path = "udp_sessions/cleanup.rs"]
 mod cleanup;
 
+// Reserve test ports and start one master at a time. An address becomes
+// available again between dropping its reservation and the master binding.
+static MASTER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn wait<T>(what: &str, mut poll: impl FnMut() -> Option<T>) -> T {
@@ -143,6 +147,7 @@ fn transfer(sender: &mut TcpStream, receiver: &mut TcpStream, bytes: &[u8]) {
 
 #[test]
 fn tcp_rotates_per_connection_and_propagates_both_half_closes_after_flush() {
+    let _guard = MASTER.lock().unwrap_or_else(|p| p.into_inner());
     let (a, b) = (listener(), listener());
     let listen = listener().local_addr().unwrap();
     let master = Master::start(&format!(
@@ -184,6 +189,7 @@ fn tcp_rotates_per_connection_and_propagates_both_half_closes_after_flush() {
 
 #[test]
 fn tcp_backpressure_keeps_the_other_direction_live_and_enforces_capacity() {
+    let _guard = MASTER.lock().unwrap_or_else(|p| p.into_inner());
     let backend = listener();
     SockRef::from(&backend).set_recv_buffer_size(65536).unwrap();
     let listen = listener().local_addr().unwrap();
@@ -250,6 +256,7 @@ fn tcp_backpressure_keeps_the_other_direction_live_and_enforces_capacity() {
 
 #[test]
 fn tcp_least_conn_counts_a_half_closed_connection_until_the_reply() {
+    let _guard = MASTER.lock().unwrap_or_else(|p| p.into_inner());
     let (a, b) = (listener(), listener());
     let listen = listener().local_addr().unwrap();
     let master = Master::start(&format!(
@@ -283,6 +290,7 @@ fn tcp_least_conn_counts_a_half_closed_connection_until_the_reply() {
 
 #[test]
 fn tcp_falls_back_before_forwarding_and_releases_an_idle_connection() {
+    let _guard = MASTER.lock().unwrap_or_else(|p| p.into_inner());
     // Reserve without listening to force a deterministic first-attempt failure.
     let refused = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
     refused
@@ -314,6 +322,14 @@ fn tcp_falls_back_before_forwarding_and_releases_an_idle_connection() {
     peer.write_all(b"ok").unwrap();
     first.read_exact(&mut received[..2]).unwrap();
     assert_eq!(&received[..2], b"ok");
+    // Keep crossing the original deadline, including the earlier dial
+    // timer. Activity must extend the idle deadline without losing expiry.
+    for _ in 0..4 {
+        thread::sleep(Duration::from_millis(300));
+        peer.write_all(b"x").unwrap();
+        first.read_exact(&mut received[..1]).unwrap();
+        assert_eq!(received[0], b'x');
+    }
     // Neither peer closes. The proxy must expire both endpoints and free
     // its sole admission slot. Any replayed client bytes fail this read.
     assert_eq!(peer.read(&mut [0]).unwrap(), 0);
@@ -322,6 +338,46 @@ fn tcp_falls_back_before_forwarding_and_releases_an_idle_connection() {
     let mut peer = accept(&server);
     transfer(&mut second, &mut peer, b"slot reused");
     transfer(&mut peer, &mut second, b"ok");
+    master.stop();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tcp_shares_the_dial_budget_and_preserves_early_data_and_fin() {
+    let _guard = MASTER.lock().unwrap_or_else(|p| p.into_inner());
+    // Linux accepts one queued socket with backlog zero. Keep it occupied
+    // so the next connection stays pending until the proxy's first timeout.
+    let slow = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+    slow.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
+        .unwrap();
+    slow.listen(0).unwrap();
+    let addr = slow.local_addr().unwrap().as_socket().unwrap();
+    let _queued = connect(addr);
+    let backend = listener();
+    let listen = listener().local_addr().unwrap();
+    let master = Master::start(&format!(
+        r#"
+        [process]
+        workers = 1
+        [[modules.stream.tcp]]
+        name = "budget"
+        listen = "{listen}"
+        backends = ["{addr}", "{}"]
+        connect_timeout_ms = 6000
+        connect_budget_ms = 1200
+        "#,
+        backend.local_addr().unwrap()
+    ));
+    let started = Instant::now();
+    let mut client = connect(listen);
+    client.write_all(b"early").unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    let mut peer = accept(&backend);
+    assert!(started.elapsed() < Duration::from_secs(4));
+    let mut received = Vec::new();
+    peer.read_to_end(&mut received).unwrap();
+    assert_eq!(received, b"early");
+    transfer(&mut peer, &mut client, b"reply after FIN");
     master.stop();
 }
 
@@ -341,6 +397,7 @@ fn datagram(from: &UdpSocket, to: SocketAddr, receiver: &UdpSocket, bytes: &[u8]
 
 #[test]
 fn udp_weights_new_sessions_and_quarantines_expired_sources() {
+    let _guard = MASTER.lock().unwrap_or_else(|p| p.into_inner());
     let (a, b) = (udp(), udp());
     let clients = [udp(), udp(), udp()];
     let listen = udp().local_addr().unwrap();
@@ -416,6 +473,7 @@ fn udp_weights_new_sessions_and_quarantines_expired_sources() {
 
 #[test]
 fn reload_drains_tcp_and_preserves_udp_backend_port_and_late_reply() {
+    let _guard = MASTER.lock().unwrap_or_else(|p| p.into_inner());
     let (tcp_a, tcp_b) = (listener(), listener());
     let (udp_a, udp_b) = (udp(), udp());
     // Reserve the same frontend address for both transports.

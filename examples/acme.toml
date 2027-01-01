@@ -1,0 +1,49 @@
+# Build with builds/acme.toml. Replace all example names before running.
+# The CA must reach this service on public TCP port 80 for every DNS name.
+[process]
+workers = 2
+pid_file = "maia-acme.pid"
+
+[memory]
+# Includes the HTTP zones and the double-buffered certificate slots.
+region_bytes = 8388608
+
+[modules.http]
+listen = [
+    { address = "0.0.0.0:80", versions = ["v1"], tls = false },
+    { address = "0.0.0.0:443", versions = ["v1", "v2", "v3"], tls = true },
+]
+allowed_hosts = ["example.org", "www.example.org"]
+
+[modules.http.tls]
+# A managed identity supplies both the chain and the private key.
+certificate = "provider://acme/site"
+private_key = "provider://acme/site"
+server_names = ["example.org", "www.example.org"]
+unknown_sni = "reject"
+missing_sni = "reject"
+
+[[modules.http.routes]]
+path = "/"
+match_type = "prefix"
+body = "ok"
+
+[modules.acme]
+# Staging certificates are for testing only. Use a trusted CA in production.
+directory = "https://acme-staging-v02.api.letsencrypt.org/directory"
+# For production, replace the directory above with the following value.
+# directory = "https://acme-v02.api.letsencrypt.org/directory"
+# Optional trust bundle for a private ACME HTTPS endpoint.
+# ca_file = "certs/acme-server-ca.pem"
+email = "ops@example.org"
+# Run only after reviewing and accepting the selected CA's terms.
+accept_terms = true
+# Keep this private, persistent and writable by the worker account.
+# Paths are relative to the service working directory.
+state_dir = "certs/acme"
+# Reserve capacity for up to two identities, including future reloads.
+certificate_slots = 2
+
+[[modules.acme.certificates]]
+name = "site"
+domains = ["example.org", "www.example.org"]

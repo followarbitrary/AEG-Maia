@@ -1,0 +1,5 @@
+schema_version = 1
+name = "acme"
+
+[[modules]]
+manifest = "../modules/acme/adapters/http/module.toml"

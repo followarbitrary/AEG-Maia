@@ -3,8 +3,12 @@
 mod builtins;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::test_early;
 
-use crate::{ExchangeContext, Handler, HttpConfig, HttpContext, Reply, response::error_status};
+use crate::{
+    ExchangeContext, Handler, HttpConfig, HttpContext, Reply, Response, response::error_status,
+};
 use aeg_maia::module::WorkerContext;
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -44,6 +48,9 @@ pub struct PhaseConfig {
 /// Illegal stage/action combinations fail closed with a server error.
 pub enum PhaseAction {
     Next,
+    /// PostRead only. Claim a buffered response before rewrites, routing and
+    /// access checks. Body framing, response validation and logging still apply.
+    EarlyRespond(Response),
     /// ServerRewrite changes the path before selection. Rewrite reselects it.
     Reroute(String),
     Reject(u16),
@@ -98,8 +105,19 @@ pub trait PhaseHandler: Send + Sync {
     fn log(&self, _record: PhaseLog<'_>) {}
 }
 
+pub(super) struct EarlyHandlerFactory {
+    pub prefix: String,
+    pub build: Box<dyn Fn() -> Arc<dyn PhaseHandler> + Send + Sync>,
+}
+
+enum Filter {
+    Any,
+    Exact(String),
+    OriginalPrefix(String),
+}
+
 struct Entry {
-    path: Option<String>,
+    filter: Filter,
     phase: Phase,
     priority: i16,
     handler: Arc<dyn PhaseHandler>,
@@ -136,7 +154,7 @@ impl PhaseRegistry {
             return Err(format!("duplicate {phase:?} registration"));
         }
         self.entries.push(Entry {
-            path,
+            filter: path.map_or(Filter::Any, Filter::Exact),
             phase,
             priority: self.priority.unwrap_or(priority),
             handler,
@@ -155,9 +173,19 @@ impl PhaseRegistry {
         self.entries.sort_by_key(|e| (e.phase, e.priority));
         let routing = self.entries.partition_point(|e| e.phase < Phase::Routing);
         let log = self.entries.partition_point(|e| e.phase < Phase::Log);
+        // Any configured handler (including Log) needs the phase engine for
+        // every request. In that case test injected prefixes only in run().
+        let always_run = self
+            .entries
+            .iter()
+            .any(|entry| !matches!(entry.filter, Filter::OriginalPrefix(_)));
         let observers = self.entries.drain(log..).map(|e| e.handler).collect();
         PhaseEngine {
-            last_filter: self.entries.iter().rposition(|e| e.path.is_some()),
+            always_run,
+            last_filter: self
+                .entries
+                .iter()
+                .rposition(|e| matches!(e.filter, Filter::Exact(_))),
             custom_content: self.custom_content,
             entries: self.entries.into_boxed_slice(),
             routing,
@@ -173,6 +201,7 @@ impl PhaseRegistry {
 #[derive(Default)]
 pub(crate) struct PhaseEngine {
     entries: Box<[Entry]>,
+    always_run: bool,
     /// A registered external content hook can return its own proxy exchange.
     pub(super) custom_content: bool,
     last_filter: Option<usize>,
@@ -194,9 +223,18 @@ impl Drop for Started {
 }
 
 impl PhaseEngine {
+    #[cfg(test)]
     pub(crate) fn compile(
         config: &HttpConfig,
         catalog: &[Box<dyn HttpSubmodule>],
+    ) -> Result<Self, String> {
+        Self::compile_with_early(config, catalog, &[])
+    }
+
+    pub(super) fn compile_with_early(
+        config: &HttpConfig,
+        catalog: &[Box<dyn HttpSubmodule>],
+        early: &[EarlyHandlerFactory],
     ) -> Result<Self, String> {
         if config.phase_modules.len() > MAX_MODULES {
             return Err(format!(
@@ -214,6 +252,16 @@ impl PhaseEngine {
         }
         let mut names = BTreeSet::new();
         let mut registry = PhaseRegistry::default();
+        // Stable sorting puts these ahead of even the lowest configured priority.
+        for hook in early {
+            crate::matcher::compile(crate::MatchType::Prefix, &hook.prefix)?;
+            registry.entries.push(Entry {
+                filter: Filter::OriginalPrefix(hook.prefix.clone()),
+                phase: Phase::PostRead,
+                priority: i16::MIN,
+                handler: (hook.build)(),
+            });
+        }
         for module in &config.phase_modules {
             if !valid_name(&module.name) || !names.insert(&module.name) {
                 return Err(format!(
@@ -265,8 +313,14 @@ impl PhaseEngine {
         Ok(started)
     }
 
-    pub(crate) fn extended(&self) -> bool {
-        !self.entries.is_empty() || !self.observers.is_empty()
+    #[inline]
+    pub(crate) fn extended(&self, uri: &str) -> bool {
+        // Keep ordinary traffic on the no-extension path when only
+        // code-injected hooks are present and none match the raw target.
+        self.always_run
+            || self.entries.iter().any(
+                |e| matches!(&e.filter, Filter::OriginalPrefix(prefix) if uri.starts_with(prefix)),
+            )
     }
 
     pub(crate) fn observe(&self, ctx: &mut HttpContext) {
@@ -317,11 +371,25 @@ impl PhaseEngine {
             }
             let entry = &self.entries[pc];
             pc += 1;
-            if entry.path.as_deref().is_some_and(|filter| filter != path) {
-                continue;
+            match &entry.filter {
+                Filter::OriginalPrefix(prefix) if !ctx.original_uri().starts_with(prefix) => {
+                    continue;
+                }
+                Filter::Exact(filter) if filter != path => continue,
+                _ => {}
             }
             match entry.handler.handle(entry.phase, ctx) {
                 PhaseAction::Next => {}
+                PhaseAction::EarlyRespond(response) if entry.phase == Phase::PostRead => {
+                    if !(200..=599).contains(&response.status)
+                        || crate::response::buffered_length(response.body.len()).is_err()
+                    {
+                        return Err(500);
+                    }
+                    ctx.clear_upload();
+                    ctx.phase_state().reply = Some(Mutex::new(Reply::Buffered(response)));
+                    return Ok(());
+                }
                 PhaseAction::Reject(status) => return Err(error_status(status)),
                 PhaseAction::Reroute(rewritten)
                     if matches!(entry.phase, Phase::ServerRewrite | Phase::Rewrite) =>

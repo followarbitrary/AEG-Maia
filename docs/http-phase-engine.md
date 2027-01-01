@@ -80,6 +80,33 @@ impl PhaseHandler for Gate {
 
 在有监听的 Worker 中，跨阶段共享的同一对象按首次注册顺序执行一次 `on_worker_start`，适合绑定本地资源。成功启动的对象在启动回滚或正常停止时逆序执行 `on_worker_stop`。启动失败的对象自行清理部分初始化的资源。排空开始后仍需保留存量请求依赖的服务。回调在事件循环中运行，禁止阻塞或重入调度器。
 
+## 通过代码注册提前响应
+
+装配时调用 `HttpModule::with_early_handler`，无需在 `phase_modules` 或路由表中声明实例。工厂函数在 Master 预检和各代 Worker 编译时分别创建对象。资源绑定和释放沿用上面的 Worker 生命周期。
+
+```rust
+use maia_module_http::{HttpContext, HttpModule, Phase, PhaseAction, PhaseHandler, Response};
+use std::sync::Arc;
+
+struct Probe;
+impl PhaseHandler for Probe {
+    fn handle(&self, _: Phase, ctx: &HttpContext) -> PhaseAction {
+        if ctx.method == "GET" && ctx.original_uri() == "/probe/ready" {
+            return PhaseAction::EarlyRespond(Response::empty(204));
+        }
+        PhaseAction::Next
+    }
+}
+
+let http = HttpModule::new().with_early_handler("/probe/", || Arc::new(Probe));
+```
+
+这些回调在请求头、来源准入、原始 Host、站点和路径校验通过后，按代码注册顺序先于配置的 PostRead 回调执行。前缀必须是规范路径，匹配时按原始 URI 逐字节比较。只有代码注册的回调且没有前缀命中时，请求沿用无扩展的处理路径。
+
+依赖明文入口的扩展可在配置预检时调用 `http_config.validate_cleartext_hosts("v1", &hosts)`。对每个主机名，至少要有一个启用相应协议的明文监听器同时满足 `allowed_hosts` 和站点选择规则。未指定端口的名称允许代理在 Host 中附加端口。该检查不验证外部网络可达性，也不要求配置业务路由。
+
+**提前响应会跳过后续改写、选路和访问检查。** 只用于明确允许提前公开的目标。回调应检查方法、完整目标以及需要限定的主机和传输条件，未命中时返回 `Next`。协议层仍会校验上传帧和响应头，执行原有缓冲限额并记录最终状态。
+
 ## 阶段与结果
 
 强制的帧校验、请求 ID、可信代理和 IP 准入不会因重选或恢复而重复。原始 Host 和路径必须通过模块策略。无扩展时跳过空数组，复用现有的上传准备和无正文路由路径。注册扩展后，路由选择在 Routing 观察回调前进行，之后一直保留选中的处理器，直到重写或移交内容。
@@ -99,6 +126,7 @@ impl PhaseHandler for Gate {
 | PhaseAction | 执行语义 |
 | --- | --- |
 | Next | 继续执行下一项 |
+| EarlyRespond(response) | 仅限 PostRead，接收缓冲的 `Response`，正文最多 64 KiB。终止后续业务阶段，保留 Log 回调。上传帧错误优先 |
 | Reject(status) | 终止业务阶段，返回 400–599。越界值按 500 处理 |
 | Reroute(path) | 仅限两个改写阶段，使用站内规范路径并保留查询。每请求最多 8 次，超过返回 500。可用 `ctx.original_uri()` 读取最初目标 |
 | Suspend(task) | 仅限 Access。请求独占任务并保存下一项位置。`Continuation::poll` 可以继续等待、放行或拒绝 |

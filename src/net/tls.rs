@@ -11,6 +11,8 @@ pub use context::{
     ClientAuth, QuicTlsContext, SniCertificateConfig, SniPolicy, TcpTlsContext, TlsContextManager,
     TlsContextSpec, normalize_server_name,
 };
+mod provider;
+pub use provider::{CertificateDeclaration, CertificatePublisher, validate_certificate};
 pub use rustls;
 pub mod hello;
 pub mod session;
@@ -71,14 +73,24 @@ fn load_certified_key_with(
     };
     let cert_bytes = read_pem(cert_path)?;
     let key_bytes = read_pem(key_path)?;
-    let certificates = parse_certificates(&cert_bytes).map_err(|e| match e {
+    certified_key_from_pem(&cert_bytes, &key_bytes)
+}
+
+fn certified_key_from_pem(
+    cert_bytes: &[u8],
+    key_bytes: &[u8],
+) -> Result<Arc<rustls::sign::CertifiedKey>, String> {
+    if cert_bytes.len() as u64 > MAX_PEM_BYTES || key_bytes.len() as u64 > MAX_PEM_BYTES {
+        return Err("TLS certificate or private key exceeds 1 MiB".into());
+    }
+    let certificates = parse_certificates(cert_bytes).map_err(|e| match e {
         pem::Error::NoItemsFound => "certificate PEM must contain only X509 certificates".into(),
         _ => format!("certificate PEM: {e}"),
     })?;
     if certificates.is_empty() {
         return Err("certificate PEM has no certificates".into());
     }
-    let mut keys = parse_pem::<PrivateKeyDer<'static>>(&key_bytes).map_err(|e| match e {
+    let mut keys = parse_pem::<PrivateKeyDer<'static>>(key_bytes).map_err(|e| match e {
         pem::Error::NoItemsFound => "private_key PEM must contain only a private key".into(),
         _ => format!("private_key PEM: {e}"),
     })?;

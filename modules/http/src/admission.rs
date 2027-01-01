@@ -215,7 +215,7 @@ impl HttpContext {
         upload: bool,
         worker: Option<&crate::ExchangeContext>,
     ) -> Result<(), u16> {
-        let phases = worker.map(|w| &w.phases).filter(|p| p.extended());
+        let phases = worker.map(|w| &w.phases).filter(|p| p.extended(&self.uri));
         self.pending_tls = tls;
         let result = result.and_then(|()| {
             if upload && phases.is_none() {

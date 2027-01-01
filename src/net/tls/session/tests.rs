@@ -195,3 +195,23 @@ fn sequence_wrap_preserves_fifo_without_dropping_live_entries() {
     assert_eq!(state.take(&[2], now, ttl), Some(vec![22]));
     assert_eq!(state.take(&[3], now, ttl), Some(vec![33]));
 }
+
+#[test]
+fn overlapping_rotations_drain_the_cache_until_both_handshake_windows_close() {
+    let cache = Arc::new(SessionCache::new(4, Duration::from_secs(60)));
+    assert!(cache.put(vec![1], vec![2]));
+    let first = cache.clone().rotate(Duration::from_secs(10));
+    let second = cache.clone().rotate(Duration::from_secs(10));
+    assert_eq!(cache.get(&[1]), None);
+    assert!(!cache.put(vec![1], vec![2]));
+    drop(first);
+    assert!(!cache.put(vec![1], vec![2]));
+    drop(second);
+    let mut state = cache.state.lock().unwrap();
+    let until = state.resume_writes.unwrap();
+    let put = |state: &mut CacheState, now| {
+        state.put(vec![1], vec![2], now, cache.capacity, cache.lifetime)
+    };
+    assert!(!put(&mut state, until - Duration::from_nanos(1)));
+    assert!(put(&mut state, until));
+}

@@ -62,6 +62,13 @@ impl SiteIndex {
             .or(self.fallback)
     }
 
+    // During preflight an unconstrained name may be sent with an explicit
+    // port. At request time lookup() still requires the actual authority.
+    pub(super) fn accepts_host(&self, name: &str, port: Option<u16>) -> bool {
+        self.lookup(name, port).is_some()
+            || (port.is_none() && self.ports.values().any(|hosts| hosts.contains_key(name)))
+    }
+
     pub(super) fn select(
         &self,
         host: Option<&AuthorityRef<'_>>,

@@ -5,6 +5,24 @@ use std::task::Poll;
 
 const EXPECT: &[u8] = b"\x83\x86\x84\x01\x01a\x0f\x14\x0c100-continue";
 
+#[test]
+fn early_response_does_not_affect_sibling_streams() {
+    let mut client = Client::new();
+    client.worker.phases = crate::phase::test_early(&client.cfg);
+    headers(
+        &mut client.peer.input,
+        1,
+        true,
+        b"\x82\x86\x04\x06/probe\x01\x01a",
+    );
+    headers(&mut client.peer.input, 3, true, POST);
+    assert!(client.tick(0));
+    let mut replies = statuses(&client.peer.wire);
+    replies.sort_unstable();
+    assert_eq!(replies, [(1, 203), (3, 200)]);
+    assert!(client.peer.wire.windows(5).any(|bytes| bytes == b"early"));
+}
+
 #[derive(Default)]
 struct Gate {
     signal: Mutex<Option<Waker>>,

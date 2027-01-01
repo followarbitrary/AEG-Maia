@@ -1,6 +1,6 @@
 # 核心 SSL/TLS 与业务协议适配
 
-[返回文档目录](README.md) · [入站上下文](#入站上下文的生命周期) · [出站 TLS](#出站-tls) · [入站 TLS](#tcp-入站-tls) · [证书与启动](#装配与运行) · [Session](#session-策略) · [SNI](#http-sni-证书选择) · [入站 mTLS](inbound-tls.md)
+[返回文档目录](README.md) · [入站上下文](#入站上下文的生命周期) · [动态证书](#动态证书) · [出站 TLS](#出站-tls) · [入站 TLS](#tcp-入站-tls) · [证书与启动](#装配与运行) · [Session](#session-策略) · [SNI](#http-sni-证书选择) · [入站 mTLS](inbound-tls.md)
 
 ## 分层设计
 
@@ -21,10 +21,34 @@ incoming wire bytes -> 有界 ClientHello 采集 -> 后续指纹算法
 
 [核心 TLS 管理器](../src/net/tls/context.rs)按模块名和本地名称管理入站上下文。可复用的 `rustls::ServerConfig` 对应 OpenSSL 的 `SSL_CTX`。每条 TCP 或 QUIC 连接在 worker 内创建独立的 `ServerConnection`，对应 `SSL`。同一连接上的 HTTP 请求或多路复用流沿用该连接的握手结果。
 
-1. [模块校验](../src/module.rs)时，`Module::validate_and_declare_tls` 返回 `TlsContextSpec` 列表。每个启用 TLS 的 `listen` 内联表或 `[[modules.http.listeners]]` 表都有独立的 TLS 上下文，按该监听的协议指定 TCP 和 QUIC 的 ALPN。`listen` 全为字符串时，共用 `http::default` 上下文。混用字符串和内联表时，字符串地址仍继承模块设置，每个启用 TLS 的地址各有独立上下文。核心校验证书、私钥、客户端 CA 和所有 SNI 项，构建所需的上下文。`check` 完成后释放校验结果。
-2. [Linux master](../src/process/master.rs) 将模板与本代监听分配一起保存。worker 在 `fork` 后调用 `for_worker()`，复用已加载的证书解析器和客户端证书校验器，给每个传输创建私有 Session 缓存。同代补拉沿用该代模板，不重新打开入站 PEM 文件。
-3. [Windows worker](../src/process/windows.rs) 从 `Init` 配置快照重建上下文，复用这次校验的结果。master 在启动消息中附上公开证书链和客户端 CA 的摘要。文件缺失、密钥不匹配或证书摘要不同都会阻止 worker 就绪。私钥内容和 TLS 对象不写入 IPC 或共享内存。
+1. [模块校验](../src/module.rs)时，核心先收集所有模块的动态证书声明，再由 `Module::validate_and_declare_tls` 返回 `TlsContextSpec` 列表。每个启用 TLS 的 `listen` 内联表或 `[[modules.http.listeners]]` 表都有独立的 TLS 上下文，按该监听的协议指定 TCP 和 QUIC 的 ALPN。`listen` 全为字符串时，共用 `http::default` 上下文。混用字符串和内联表时，字符串地址仍继承模块设置，每个启用 TLS 的地址各有独立上下文。核心校验静态证书、私钥、动态证书引用、客户端 CA 和所有 SNI 项，构建所需的上下文。`check` 完成后释放校验结果。
+2. [Linux master](../src/process/master.rs) 将模板与本代监听分配一起保存。worker 在 `fork` 后调用 `for_worker()`，复用已加载的静态证书和客户端证书校验器，给每个传输创建私有 Session 缓存。同代补拉沿用该代模板，不重新打开入站 PEM 文件。
+3. [Windows worker](../src/process/windows.rs) 从 `Init` 配置快照重建上下文，复用这次校验的结果。master 在启动消息中附上静态公开证书链、动态证书声明和客户端 CA 的摘要。文件缺失、密钥不匹配或证书摘要不同都会阻止 worker 就绪。核心不将私钥内容和 TLS 对象写入 IPC 或共享内存。
 4. [HTTP 启动](../modules/http/src/lib.rs)时通过 `ctx.tls.tcp` 和 `ctx.tls.quic` 取得各监听所需的类型化句柄。缺少必需的上下文会使启动失败。连接路径无需解析配置、查找上下文或读取证书文件。
+
+## 动态证书
+
+入站默认身份和 `tls.sni` 都可以引用模块发布的证书。以下片段假设装配中已有名为 `vault` 的模块，且它声明了覆盖 `www.example.com` 的 `edge` 绑定。
+
+```toml
+[modules.http]
+listen = [{ address = "0.0.0.0:443", versions = ["v1", "v2", "v3"], tls = true }]
+
+[modules.http.tls]
+server_names = ["www.example.com"]
+certificate = "provider://vault/edge"
+private_key = "provider://vault/edge"
+unknown_sni = "reject"
+missing_sni = "reject"
+```
+
+- 提供方通过 `Module::certificate_providers` 返回 [CertificateDeclaration](../src/net/tls/provider.rs)。每项包含模块内唯一的名称、非空且不重复的精确 DNS 名和 32 字节的稳定配置摘要。摘要不随证书轮换变化。模块注册顺序不影响引用。
+- `certificate` 和 `private_key` 必须使用完全相同的 `provider://模块名/绑定名`。引用处指定的每个 DNS 名都必须在声明中。动态绑定只接受精确名称，静态 SNI 可继续使用单标签通配符。未知、重复或未使用的绑定使配置校验失败。校验阶段无需证书文件。
+- 各 worker 在启动时通过 `ctx.tls.publisher(self.name(), "edge")` 获取独立句柄。提供方负责获取、保存和分发证书，在每个 worker 调用 `publish(version, chain_pem, key_pem)`。版本号从 1 开始严格递增，撤回使用更高版本的 `withdraw(version)`。更新无需 reload。
+- `validate_certificate` 可在持久化前预检。发布时核心再次校验 PEM 格式、叶证书与私钥匹配、所有声明名称的 SAN 覆盖和证书链的有效期。证书链和私钥分别限 1 MiB。证书来源的信任策略由提供方负责。校验失败或版本过旧时保留旧快照。
+- TCP 和 QUIC 使用同一个解析器。新握手原子读取证书和私钥的快照，检查整条链的有效时间，不读取文件或等待提供方。选中的动态证书尚未发布、已过期或已撤回时握手失败，即使存在静态默认证书也不回退。已建立连接不受影响。
+- 轮换或撤回会清空所有引用该绑定的 TLS 上下文的 TCP 和 QUIC 会话缓存，旧票据无法恢复会话或用于 0-RTT。为避免旧握手稍后写回票据，缓存在一个 `handshake_timeout_ms` 周期内暂停接收新票据，完整握手照常工作。
+- 自定义传输也要执行上下文配置的握手超时，并保留上下文绑定的会话缓存。手动替换 `session_storage` 或对配置副本调用 `configure_sessions` 会使新缓存无法收到轮换通知。
 
 ## 出站 TLS
 
@@ -177,7 +201,7 @@ handshake_timeout_ms = 10000
 
 证书和 PID 文件的相对路径以启动工作目录为基准。HTTPS 和 HTTP-only 构建使用同一个 HTTP 模块，默认构建也支持 TLS。
 
-`check` 会验证 PEM 和密钥匹配，不创建套接字或线程。启动时，核心按实际打开的文件身份检查入站证书、客户端 CA、出站 CA、客户端证书和相关私钥与 PID、日志文件的冲突。证书文件只接受一个或多个 X.509 证书段，私钥文件只接受一个受支持的私钥段。段外只允许空白字符，不能混入其他类型的 PEM 段或说明文字。worker 启动时取得本代上下文。TCP 通过 `ctx.connector.register_connection` 注册到核心 reactor。证书缺失、密钥错误或握手失败时不会回退到明文。
+使用静态路径时，`check` 会验证 PEM 和密钥匹配，不创建套接字或线程。启动时，核心按实际打开的文件身份检查入站证书、客户端 CA、出站 CA、客户端证书和相关私钥与 PID、日志文件的冲突。证书文件只接受一个或多个 X.509 证书段，私钥文件只接受一个受支持的私钥段。段外只允许空白字符，不能混入其他类型的 PEM 段或说明文字。worker 启动时取得本代上下文。TCP 通过 `ctx.connector.register_connection` 注册到核心 reactor。证书缺失、密钥错误或握手失败时不会回退到明文。
 
 `listen` 内联表支持以下字段。
 
@@ -190,7 +214,7 @@ handshake_timeout_ms = 10000
 
 内联表不继承模块的协议和 TLS 开关。旧式字符串数组和高级 `[[modules.http.listeners]]` 表保留继承规则。需要为单个地址指定独立证书或客户端认证策略时，使用[高级监听配置](../modules/http/README.md#按监听配置协议和-tls)中的 `[modules.http.listeners.tls]`。未被任何监听引用的模块 TLS 策略只检查结构，不加载证书文件。
 
-通过 `client_auth` 与 `client_ca_file` 可启用[入站 mTLS](inbound-tls.md)，默认关闭。上游 TLS 可按路由独立启用。配置检查会拒绝旧的 `tls_profile` 字段和独立 TLS 模块配置。暂不支持自动签证。
+通过 `client_auth` 与 `client_ca_file` 可启用[入站 mTLS](inbound-tls.md)，默认关闭。上游 TLS 可按路由独立启用。配置检查会拒绝旧的 `tls_profile` 字段和独立 TLS 模块配置。
 
 - `versions = ["v1"]` 只声明 `http/1.1`，也接受未发送 ALPN 的客户端。
 - `versions = ["v2"]` 只声明 `h2`。若未协商出 `h2`，连接在分派请求前关闭，不回退 HTTP/1.1。明文 HTTP/2 使用 [prior knowledge](<../modules/http/README.md#启用-http2>)，不支持 HTTP/1.1 升级。
@@ -238,7 +262,7 @@ certificate = "certs/api.pem"
 private_key = "certs/api-key.pem"
 ```
 
-顶层 `server_names` 和 `tls.sni` 支持精确 ASCII DNS 名和[单标签通配符](inbound-tls.md#sni-选择次序)，忽略大小写。精确名称优先。通配符 `*.example.test` 只匹配一层子域名。名称不能含尾随点、IP 或端口。需要国际化域名时显式提供合法 ASCII A-label，不做自动 IDNA 转换。规范化后重复或冲突名称、缺少名称的 SNI 项会被拒绝；check 会加载验证所有证书/私钥，不只校验默认证书。实际部署仍须确保证书 SAN 覆盖配置名称，客户端执行证书验证。
+顶层 `server_names` 和 `tls.sni` 支持精确 ASCII DNS 名和[单标签通配符](inbound-tls.md#sni-选择次序)，忽略大小写。精确名称优先。通配符 `*.example.test` 只匹配一层子域名。名称不能含尾随点、IP 或端口。需要国际化域名时显式提供合法 ASCII A-label，不做自动 IDNA 转换。规范化后重复或冲突名称、缺少名称的 SNI 项会被拒绝；check 会加载验证所有静态证书及私钥，并校验动态证书引用。使用静态文件时须确保证书 SAN 覆盖配置名称，客户端执行证书验证。
 
 `unknown_sni = "reject"` 要求 SNI 命中已配置的精确名称或通配符。空 `server_names` 不代表接受任意名称。`missing_sni` 独立决定无 SNI 客户端能否使用默认证书。未配置新选项时均为 fallback，兼容旧单证书行为。握手阶段先用 SNI 选择证书，收到请求后再检查 Host 允许列表。配置虚拟主机时还会检查 SNI 和 Host 是否属于同一站点，跨站请求返回 421。严格拒绝无 SNI 后，直接访问 IP 的客户端通常会失败，应使用域名或 curl `--resolve`。
 
@@ -256,7 +280,7 @@ HTTP 注册 `tls_server_name`、`tls_alpn`、`tls_version`、`tls_cipher_suite`�
 
 TLS 已完成且 HTTP 解析失败时，产生最终错误响应的请求也会记录，缺少的 host、URI、method 保持空缺。未协商出要求的 `h2` 或 HTTP/2 流在响应前被重置时，不产生访问记录。握手失败或 QUIC 协议错误直接断开时也可能没有 HTTP 记录。日志不输出私钥、Session 内容、证书或原始 ClientHello；业务如要使用指纹字段，应显式消费快照，遵守隐私和日志限长策略。
 
-证书不自动热监控。替换 CA、证书或私钥后请执行 `-s reload` 强制重载。[`-s reload-if-changed`](../README.md#按配置变化重载) 只比较配置输入，无法识别原路径下证书内容的变化。候选校验失败时保留旧代。成功后新 worker 使用新代的证书，旧 TCP 请求和已接纳的 QUIC 请求流继续使用原握手快照完成排空。Windows 同代补拉仍需读取匹配的 PEM 文件，使用系统信任库时还要求有效信任锚集合与本代一致。轮换证书时建议使用版本化路径，保留旧文件直到旧代退出。
+静态证书文件不自动热监控。替换 CA、静态证书或私钥后请执行 `-s reload` 强制重载。[`-s reload-if-changed`](../README.md#按配置变化重载) 只比较配置输入，无法识别原路径下证书内容的变化。候选校验失败时保留旧代。成功后新 worker 使用新代的证书，旧 TCP 请求和已接纳的 QUIC 请求流继续使用原握手快照完成排空。Windows 同代补拉仍需读取匹配的 PEM 文件，使用系统信任库时还要求有效信任锚集合与本代一致。轮换证书时建议使用版本化路径，保留旧文件直到旧代退出。
 
 ```sh
 ./target/assembled/http-tls/target/release/aeg-maia -s reload -p aeg-maia.pid

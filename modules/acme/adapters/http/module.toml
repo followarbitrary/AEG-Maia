@@ -1,0 +1,6 @@
+schema_version = 1
+id = "acme-http"
+
+[registration]
+entry = "register"
+instances = ["http", "acme"]

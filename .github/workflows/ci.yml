@@ -25,7 +25,7 @@ jobs:
         env:
           RUSTFLAGS: -Dwarnings
         run: |
-          for manifest in Cargo.toml modules/http/Cargo.toml modules/echo/Cargo.toml modules/stream/Cargo.toml tools/maia-build/Cargo.toml; do
+          for manifest in Cargo.toml modules/http/Cargo.toml modules/echo/Cargo.toml modules/stream/Cargo.toml modules/acme/Cargo.toml modules/acme/adapters/http/Cargo.toml tools/maia-build/Cargo.toml; do
             cargo +1.88.0 check --locked --manifest-path "$manifest" --all-targets --all-features
           done
   test:
@@ -42,7 +42,7 @@ jobs:
       - name: Check independent packages
         shell: pwsh
         run: |
-          $manifests = @("Cargo.toml", "modules/http/Cargo.toml", "modules/echo/Cargo.toml", "modules/stream/Cargo.toml", "tools/maia-build/Cargo.toml")
+          $manifests = @("Cargo.toml", "modules/http/Cargo.toml", "modules/echo/Cargo.toml", "modules/stream/Cargo.toml", "modules/acme/Cargo.toml", "modules/acme/adapters/http/Cargo.toml", "tools/maia-build/Cargo.toml")
           foreach ($manifest in $manifests) {
             cargo fmt --manifest-path $manifest -- --check
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -72,6 +72,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --locked --all-features --all-targets -- -D warnings
           exit $LASTEXITCODE
+      - name: Build and check the ACME assembly
+        shell: bash
+        run: |
+          cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/acme.toml --output-dir target/assembled/acme
+          target/assembled/acme/target/debug/aeg-maia check -c examples/acme.toml
+      - name: Exercise ACME issuance and renewal over HTTP/1, HTTP/2 and HTTP/3 against a local CA
+        if: runner.os == 'Linux'
+        run: |
+          export AEG_MAIA_ACME_TEST_BIN="$PWD/target/assembled/acme/target/debug/aeg-maia"
+          go -C tools/http-load test -mod=readonly -v -count=1 -timeout=180s ../../modules/acme/tests/acme_test.go
       - name: Verify native Windows HTTP/3 with MsQuic
         if: runner.os == 'Windows'
         shell: pwsh

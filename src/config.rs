@@ -170,6 +170,16 @@ impl ConfigSource {
     /// Open a regular configuration input. Read the returned file directly
     /// and return its identity from the module's expansion hook.
     pub fn open(path: &Path) -> io::Result<(File, Self)> {
+        Self::open_regular(path, false)
+    }
+
+    /// Open a regular input without following a final-component symlink or
+    /// Windows reparse point. The caller still owns parent directory policy.
+    pub fn open_no_follow(path: &Path) -> io::Result<(File, Self)> {
+        Self::open_regular(path, true)
+    }
+
+    fn open_regular(path: &Path, no_follow: bool) -> io::Result<(File, Self)> {
         #[cfg(windows)]
         crate::platform::windows::validate_file_path(path, "configuration")
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -179,10 +189,30 @@ impl ConfigSource {
         {
             use std::os::unix::fs::OpenOptionsExt;
             // A FIFO substituted for the path must not block the supervisor.
-            options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+            let flags = if no_follow { libc::O_NOFOLLOW } else { 0 };
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | flags);
+        }
+        #[cfg(windows)]
+        if no_follow {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(
+                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+            );
         }
         let file = options.open(path)?;
         let metadata = file.metadata()?;
+        #[cfg(windows)]
+        if no_follow {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes()
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                != 0
+            {
+                return Err(io::Error::other(
+                    "reparse point rejected for configuration input",
+                ));
+            }
+        }
         if !metadata.is_file() {
             return Err(io::Error::other(
                 "configuration input must be a regular file",

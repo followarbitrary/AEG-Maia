@@ -1084,6 +1084,8 @@ fn drive_until(connector: &Connector, mut done: impl FnMut() -> bool) {
 #[test]
 fn pending_peer_check_preserves_data_and_distinguishes_fin_from_reset() {
     let (mut stream, mut peer) = pair();
+    // A healthy, empty nonblocking receive queue is not an error.
+    stream.check_plain_error().unwrap();
     peer.write_all(b"data").unwrap();
     peer.shutdown(std::net::Shutdown::Write).unwrap();
     stream.check_plain_error().unwrap();
@@ -1109,9 +1111,10 @@ fn pending_peer_check_preserves_data_and_distinguishes_fin_from_reset() {
         .unwrap();
     drop(peer);
     drive_until(&Connector::new(), || stream.check_plain_error().is_err());
-    // SO_ERROR clears on retrieval. Preserve the failure for subsequent I/O.
-    assert!(stream.check_plain_error().is_err());
-    assert!(stream.read(&mut [0]).is_err());
+    // Observing a reset must preserve its error for subsequent I/O.
+    let reset = stream.check_plain_error().unwrap_err();
+    assert_ne!(reset.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(stream.read(&mut [0]).unwrap_err().kind(), reset.kind());
 }
 
 #[test]

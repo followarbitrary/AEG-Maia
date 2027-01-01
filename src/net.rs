@@ -581,16 +581,26 @@ impl Connection {
             .tcp_socket()?
             .set_tcp_nodelay(enabled)
     }
-    /// Check for a pending plain-stream transport error without reading
+    /// Check for a pending plain-stream transport error without consuming
     /// application bytes. A peer's orderly write shutdown is not an error.
-    /// Keep SO_ERROR sticky for later reads and writes after observing it.
+    /// Preserve observed transport errors for later reads and writes.
     pub fn check_plain_error(&self) -> io::Result<()> {
         let mut state = self.lock();
         state.check_failure()?;
         let Some(Transport::Plain(socket)) = &state.transport else {
             return Err(io::ErrorKind::Unsupported.into());
         };
-        if let Some(error) = socket.take_error()? {
+        let error = socket.take_error()?;
+        // Winsock can report a reset on recv while SO_ERROR is still zero.
+        // MSG_PEEK leaves early data queued and returns Ok(0) on a clean FIN.
+        #[cfg(windows)]
+        let error = error.or_else(|| {
+            socket
+                .peek_byte()
+                .err()
+                .filter(|e| e.kind() != io::ErrorKind::WouldBlock && !socket_interrupted(e))
+        });
+        if let Some(error) = error {
             state.failure = Some(error);
             state.changed();
         }

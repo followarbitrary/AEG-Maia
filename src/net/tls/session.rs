@@ -58,14 +58,23 @@ pub fn configure_sessions(
     config: &mut rustls::ServerConfig,
     policy: &SessionPolicy,
 ) -> Result<(), String> {
+    configure_cache(config, policy).map(drop)
+}
+
+pub(super) fn configure_cache(
+    config: &mut rustls::ServerConfig,
+    policy: &SessionPolicy,
+) -> Result<Option<Arc<SessionCache>>, String> {
     policy.validate()?;
-    config.session_storage = if policy.enabled {
+    let cache = policy.enabled.then(|| {
         Arc::new(SessionCache::new(
             policy.capacity,
             Duration::from_secs(policy.lifetime_secs),
         ))
-    } else {
-        Arc::new(NoServerSessionStorage {})
+    });
+    config.session_storage = match &cache {
+        Some(cache) => cache.clone(),
+        None => Arc::new(NoServerSessionStorage {}),
     };
     config.send_tls13_tickets = if policy.enabled {
         policy.tls13_tickets
@@ -73,7 +82,7 @@ pub fn configure_sessions(
         0
     };
     config.ticketer = Arc::new(NoStatelessTickets);
-    Ok(())
+    Ok(cache)
 }
 
 #[derive(Debug)]
@@ -111,6 +120,8 @@ struct CacheState {
     entries: BTreeMap<u64, Entry>,
     keys: HashMap<Vec<u8>, u64>,
     next: u64,
+    rotations: usize,
+    resume_writes: Option<Instant>,
 }
 
 impl CacheState {
@@ -143,6 +154,9 @@ impl CacheState {
         capacity: usize,
         lifetime: Duration,
     ) -> bool {
+        if self.rotations != 0 || self.resume_writes.is_some_and(|until| now < until) {
+            return false;
+        }
         self.expire(now, lifetime);
         if let Some(&order) = self.keys.get(&key) {
             self.remove(order);
@@ -199,13 +213,43 @@ impl CacheState {
     }
 }
 
-struct SessionCache {
+pub(super) struct SessionCache {
     capacity: usize,
     lifetime: Duration,
     state: Mutex<CacheState>,
 }
 
+// Rotation of multiple bindings may overlap in the same context. Keep each
+// cache empty until all swaps finish without holding cache locks across swaps.
+struct Rotation {
+    cache: Arc<SessionCache>,
+    timeout: Duration,
+}
+
+impl Drop for Rotation {
+    fn drop(&mut self) {
+        let mut state = self.cache.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.rotations -= 1;
+        // Rustls gives the store opaque keys, without the handshake's credential.
+        // Reject late tickets from handshakes started before the change.
+        state.resume_writes = Some(Instant::now() + self.timeout);
+    }
+}
+
 impl SessionCache {
+    #[must_use]
+    pub(super) fn rotate(self: Arc<Self>, timeout: Duration) -> impl Drop {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let old = std::mem::take(&mut *state);
+        state.rotations = old.rotations + 1;
+        drop(state);
+        drop(old);
+        Rotation {
+            cache: self,
+            timeout,
+        }
+    }
+
     fn new(capacity: usize, lifetime: Duration) -> Self {
         Self {
             capacity,

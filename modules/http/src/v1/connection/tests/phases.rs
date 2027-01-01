@@ -4,6 +4,37 @@ use crate::{Continuation, PhaseAction};
 use std::sync::Mutex;
 use std::task::Poll;
 
+#[test]
+fn early_response_validates_headers_and_waits_for_a_valid_upload() {
+    let now = Instant::now();
+    let cfg = HttpConfig::default();
+    let mut worker = ExchangeContext::new(Connector::new(), TimerService::new(), &cfg);
+    worker.phases = crate::phase::test_early(&cfg);
+    let worker = Arc::new(worker);
+    let app = TestHandler::new();
+    let upload =
+        b"POST /probe HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let mut valid = upload.to_vec();
+    valid.extend_from_slice(b"3\r\nabc\r\n0\r\n\r\n");
+    let mut malformed = upload.to_vec();
+    malformed.extend_from_slice(b"ZZ\r\n");
+    for (bytes, status) in [
+        (request("/probe"), 203),
+        (valid, 203),
+        (malformed, 400),
+        (request("/probe/malformed"), 500),
+    ] {
+        let mut state = State::new(now);
+        state.exchanges = Some(worker.clone());
+        let mut io = ScriptedIo::new(&bytes);
+        let result = tick(&mut state, &mut io, &cfg, &app, false, now);
+        assert_eq!(result.logs[0].status, status);
+        assert!(text(&io).starts_with(&format!("HTTP/1.1 {status} ")));
+        assert_eq!(text(&io).ends_with("early"), status == 203);
+    }
+    assert_eq!(app.count(), 0);
+}
+
 #[derive(Default)]
 struct Gate {
     starts: AtomicUsize,

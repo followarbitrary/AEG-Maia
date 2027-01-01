@@ -2,6 +2,15 @@ use super::*;
 use std::sync::Mutex;
 use std::task::{Poll, Wake};
 
+#[test]
+fn early_response_is_framed_and_logged_on_the_request_stream() {
+    let mut session = Session::new(HttpConfig::default(), Echo);
+    Arc::get_mut(&mut session.app.exchanges).unwrap().phases =
+        crate::phase::test_early(&session.app.config);
+    let mut request = session.open(&method_head(b"GET", b"/probe", &[]), true);
+    assert_eq!(request.reply(&mut session, 0, 203), b"early");
+}
+
 #[derive(Default)]
 struct Gate {
     waker: Mutex<Option<Waker>>,

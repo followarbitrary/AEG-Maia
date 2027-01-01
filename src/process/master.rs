@@ -2235,6 +2235,9 @@ impl Master {
         self.listeners_dirty = true;
         self.udp_changed = !self.bindings.udp.is_empty();
         self.ever_active = true;
+        for module in self.registry.modules() {
+            module.on_generation_committed(generation, &self.shared);
+        }
         if !self.broker.enabled() {
             self.status
                 .finish(ReloadResult::Success, Some(generation), None);
@@ -5220,6 +5223,19 @@ mod tests {
         });
     }
 
+    struct CommitProbe;
+
+    impl crate::module::Module for CommitProbe {
+        fn name(&self) -> &str {
+            "commit-probe"
+        }
+
+        fn on_generation_committed(&self, generation: u64, shared: &Arc<SharedMemory>) {
+            assert_eq!(shared.load(1).unwrap(), 0);
+            shared.store(1, generation).unwrap();
+        }
+    }
+
     #[test]
     fn supervisor_generation_commit_cancels_pending_and_previous_restart_handles() {
         if isolated_test(
@@ -5238,6 +5254,7 @@ mod tests {
                 master.schedule_restart(source, master.config.clone(), master.bindings.clone());
                 let restart = master.restarts[&3].timer;
                 let startup = future_event(master, SupervisorAction::PendingStartup(2));
+                master.registry.register(Arc::new(CommitProbe)).unwrap();
                 let original = master.shared.clone();
                 original.store(0, 7).unwrap();
                 master.pending = Some(Pending {
@@ -5254,6 +5271,7 @@ mod tests {
                 assert_eq!(master.fingerprint, [2; 32]);
                 assert!(Arc::ptr_eq(&master.shared, &original));
                 assert_eq!(master.shared.counter(), 7);
+                assert_eq!(master.shared.load(1).unwrap(), 2);
                 assert!(master.pending.is_none());
                 assert!(!master.timers.contains(startup));
                 assert!(!master.timers.contains(restart));
@@ -5307,6 +5325,7 @@ mod tests {
                 // Simulate crossing the boundary after dispatch's clock sample,
                 // before its rounded timer callback is eligible/delivered.
                 let startup = future_event(master, SupervisorAction::PendingStartup(2));
+                master.registry.register(Arc::new(CommitProbe)).unwrap();
                 let original = master.shared.clone();
                 original.store(0, 7).unwrap();
                 master.pending = Some(Pending {
@@ -5324,6 +5343,7 @@ mod tests {
                 assert_eq!(master.fingerprint, [1; 32]);
                 assert!(Arc::ptr_eq(&master.shared, &original));
                 assert_eq!(master.shared.counter(), 7);
+                assert_eq!(master.shared.load(1).unwrap(), 0);
                 assert!(master.pending.is_none());
                 assert!(!master.timers.contains(startup));
                 // Status can be served in the same turn, before the next reap.

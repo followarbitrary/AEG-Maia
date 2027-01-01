@@ -1,13 +1,16 @@
-//! Named, protocol-neutral server contexts. A declaration contains paths and
+//! Named, protocol-neutral server contexts. A declaration contains sources and
 //! policy only. A prepared context owns credentials and never opens files at accept.
 
 use super::client::ClientContexts;
-use super::{SessionPolicy, configure_sessions, load_certified_key_with, load_roots, rustls};
+use super::provider::{CertificatePublisher, Providers, provider_pair};
+use super::session::configure_cache;
+use super::{SessionPolicy, load_certified_key_with, load_roots, rustls};
 use crate::config::ConfigSource;
 use rustls::server::{WebPkiClientVerifier, danger::ClientCertVerifier};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Policy for an SNI value not associated with a certificate, or absent SNI.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -96,7 +99,8 @@ fn validate_path(name: &str, path: &str) -> Result<(), String> {
 
 fn validate_paths(certificate: &str, private_key: &str) -> Result<(), String> {
     validate_path("certificate", certificate)?;
-    validate_path("private_key", private_key)
+    validate_path("private_key", private_key)?;
+    provider_pair(certificate, private_key).map(drop)
 }
 
 fn dns_label(label: &str) -> bool {
@@ -212,19 +216,24 @@ impl TlsContextSpec {
 
     /// Preflight every configured identity without retaining a context.
     pub fn validate(&self) -> Result<(), String> {
-        self.prepare(&mut Vec::new()).map(drop)
+        self.prepare(&mut Vec::new(), &mut Providers::default())
+            .map(drop)
     }
 
     /// Build a standalone TCP configuration outside a runtime registry.
     pub fn load_tcp(&self) -> Result<Arc<rustls::ServerConfig>, String> {
-        self.prepare(&mut Vec::new())?
+        self.prepare(&mut Vec::new(), &mut Providers::default())?
             .tcp
             .map(|tcp| tcp.config)
             .ok_or_else(|| "tls context does not enable TCP".into())
     }
 
-    fn prepare(&self, sources: &mut Vec<ConfigSource>) -> Result<Contexts, String> {
-        let resolver = self.resolver(sources)?;
+    fn prepare(
+        &self,
+        sources: &mut Vec<ConfigSource>,
+        providers: &mut Providers,
+    ) -> Result<Contexts, String> {
+        let resolver = self.resolver(sources, providers)?;
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let ca = self
@@ -272,9 +281,10 @@ impl TlsContextSpec {
         let quic = self
             .quic_alpn
             .as_ref()
-            .map(|alpn| self.server::<true>(resolver, verifier, provider, alpn))
+            .map(|alpn| self.server::<true>(resolver.clone(), verifier, provider, alpn))
             .transpose()?;
         Ok(Contexts {
+            resolver,
             tcp,
             quic,
             session: self.session.clone(),
@@ -283,7 +293,11 @@ impl TlsContextSpec {
         })
     }
 
-    fn resolver(&self, sources: &mut Vec<ConfigSource>) -> Result<Arc<CertResolver>, String> {
+    fn resolver(
+        &self,
+        sources: &mut Vec<ConfigSource>,
+        providers: &mut Providers,
+    ) -> Result<Arc<CertResolver>, String> {
         self.validate_structure()?;
         // Use the identity of the opened file for PID/log conflict checks,
         // including aliases. Never reopen a path just to identify it.
@@ -292,7 +306,14 @@ impl TlsContextSpec {
             sources.push(source);
             Ok(file)
         };
-        let default = load_certified_key_with(&self.certificate, &self.private_key, &mut open)
+        let mut load = |cert: &str, key: &str, names: &[String]| {
+            if provider_pair(cert, key)? {
+                providers.bind(cert, names).map(Identity::Dynamic)
+            } else {
+                load_certified_key_with(cert, key, &mut open).map(Identity::Static)
+            }
+        };
+        let default = load(&self.certificate, &self.private_key, &self.server_names)
             .map_err(|e| format!("tls: {e}"))?;
         let mut identities = vec![default];
         let mut names = HashMap::new();
@@ -308,7 +329,7 @@ impl TlsContextSpec {
             insert(name, 0);
         }
         for (index, entry) in self.sni.iter().enumerate() {
-            let key = load_certified_key_with(&entry.certificate, &entry.private_key, &mut open)
+            let key = load(&entry.certificate, &entry.private_key, &entry.server_names)
                 .map_err(|e| format!("tls.sni[{index}]: {e}"))?;
             identities.push(key);
             for name in &entry.server_names {
@@ -340,13 +361,13 @@ impl TlsContextSpec {
             })
             .map_err(|e| format!("TLS versions: {e}"))?
             .with_client_cert_verifier(verifier)
-            .with_cert_resolver(resolver);
+            .with_cert_resolver(resolver.clone());
         server.alpn_protocols = protocols.to_vec();
         if QUIC && self.quic_zero_rtt {
             // RFC 9001 §4.6.1. QUIC flow control sets the actual byte limit.
             server.max_early_data_size = u32::MAX;
         }
-        configure_sessions(&mut server, &self.session).map_err(|e| format!("tls.session: {e}"))?;
+        resolver.configure_sessions(&mut server, &self.session, self.handshake_timeout_ms)?;
         Ok(ServerContext {
             config: Arc::new(server),
             handshake_timeout_ms: self.handshake_timeout_ms,
@@ -354,30 +375,85 @@ impl TlsContextSpec {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
+enum Identity {
+    Static(Arc<rustls::sign::CertifiedKey>),
+    Dynamic(CertificatePublisher),
+}
+
+impl Identity {
+    fn current(&self) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        match self {
+            Self::Static(key) => Some(key.clone()),
+            Self::Dynamic(slot) => slot.current_at(rustls::pki_types::UnixTime::now().as_secs()),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct CertResolver {
     // Index zero is the default. Additional identities follow declaration order.
-    identities: Vec<Arc<rustls::sign::CertifiedKey>>,
+    identities: Vec<Identity>,
     names: HashMap<String, usize>,
     wildcards: HashMap<String, usize>,
     unknown: SniPolicy,
     missing: SniPolicy,
 }
 
-#[cfg(any(windows, test))]
 impl CertResolver {
+    fn configure_sessions(
+        &self,
+        server: &mut rustls::ServerConfig,
+        policy: &SessionPolicy,
+        timeout_ms: u64,
+    ) -> Result<(), String> {
+        if let Some(cache) =
+            configure_cache(server, policy).map_err(|e| format!("tls.session: {e}"))?
+        {
+            for identity in &self.identities {
+                if let Identity::Dynamic(slot) = identity {
+                    slot.watch(&cache, Duration::from_millis(timeout_ms));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn for_worker(self: &Arc<Self>, providers: &Providers) -> Arc<Self> {
+        if self
+            .identities
+            .iter()
+            .all(|id| matches!(id, Identity::Static(_)))
+        {
+            return self.clone();
+        }
+        let mut worker = (**self).clone();
+        for id in &mut worker.identities {
+            if let Identity::Dynamic(slot) = id {
+                *slot = providers.rebind(slot);
+            }
+        }
+        Arc::new(worker)
+    }
+
     // Hash the public CA bundle and chains in declaration order, including unused SNI
     // identities. The loader already checked each private key against its leaf.
+    #[cfg(any(windows, test))]
     fn certificate_digest(&self, ca: Option<&[u8; 32]>) -> [u8; 32] {
         let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
         if let Some(sha256) = ca {
             digest.update(sha256);
         }
         for identity in &self.identities {
-            digest.update(&(identity.cert.len() as u64).to_be_bytes());
-            for cert in &identity.cert {
-                digest.update(&(cert.len() as u64).to_be_bytes());
-                digest.update(cert.as_ref());
+            match identity {
+                Identity::Static(key) => {
+                    digest.update(&(key.cert.len() as u64).to_be_bytes());
+                    for cert in &key.cert {
+                        digest.update(&(cert.len() as u64).to_be_bytes());
+                        digest.update(cert.as_ref());
+                    }
+                }
+                Identity::Dynamic(slot) => slot.update_digest(&mut digest),
             }
         }
         digest.finish().as_ref().try_into().unwrap()
@@ -409,14 +485,14 @@ impl rustls::server::ResolvesServerCert for CertResolver {
                     self.wildcards.get(suffix)
                 });
                 if let Some(&index) = index {
-                    return Some(self.identities[index].clone());
+                    return self.identities[index].current();
                 }
                 self.unknown
             }
             None => self.missing,
         };
         match policy {
-            SniPolicy::Fallback => Some(self.identities[0].clone()),
+            SniPolicy::Fallback => self.identities[0].current(),
             SniPolicy::Reject => None,
         }
     }
@@ -448,6 +524,7 @@ impl<const QUIC: bool> ServerContext<QUIC> {
 
 #[derive(Clone)]
 struct Contexts {
+    resolver: Arc<CertResolver>,
     tcp: Option<TcpTlsContext>,
     quic: Option<QuicTlsContext>,
     session: SessionPolicy,
@@ -462,6 +539,7 @@ struct Contexts {
 pub struct TlsContextManager {
     modules: BTreeMap<String, BTreeMap<String, Contexts>>,
     pub(super) clients: ClientContexts,
+    pub(super) providers: Providers,
 }
 
 impl TlsContextManager {
@@ -487,7 +565,7 @@ impl TlsContextManager {
                 return Err(format!("duplicate tls context {:?}", spec.name));
             }
             let prepared = spec
-                .prepare(sources)
+                .prepare(sources, &mut self.providers)
                 .map_err(|e| format!("tls context {:?}: {e}", spec.name))?;
             contexts.insert(spec.name, prepared);
         }
@@ -513,26 +591,36 @@ impl TlsContextManager {
     }
 
     /// Instantiate a worker from a prepared template. Linux calls this after
-    /// fork. Reuse the immutable resolver and give each transport a new cache.
+    /// fork. Reuse static identities and give each worker independent dynamic
+    /// certificate slots and each transport a fresh cache.
     /// Windows creates the manager directly from the validated worker snapshot.
     /// Only registered templates are inherited. A standalone manager contributes
     /// no outbound declarations to the worker.
     pub fn for_worker(&self) -> Result<Self, String> {
         let mut modules = self.modules.clone();
+        let providers = self.providers.for_worker();
         for contexts in modules
             .values_mut()
             .flat_map(|entries| entries.values_mut())
         {
+            let resolver = contexts.resolver.for_worker(&providers);
+            let configure = |config: &mut Arc<rustls::ServerConfig>, timeout| {
+                let server = Arc::make_mut(config);
+                server.cert_resolver = resolver.clone();
+                resolver.configure_sessions(server, &contexts.session, timeout)
+            };
             if let Some(tcp) = &mut contexts.tcp {
-                configure_sessions(Arc::make_mut(&mut tcp.config), &contexts.session)?;
+                configure(&mut tcp.config, tcp.handshake_timeout_ms)?;
             }
             if let Some(quic) = &mut contexts.quic {
-                configure_sessions(Arc::make_mut(&mut quic.config), &contexts.session)?;
+                configure(&mut quic.config, quic.handshake_timeout_ms)?;
             }
+            contexts.resolver = resolver;
         }
         Ok(Self {
             modules,
             clients: self.clients.for_worker(),
+            providers,
         })
     }
 

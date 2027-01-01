@@ -1,0 +1,14 @@
+[package]
+name = "maia-module-acme-http"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "HTTP-01 integration for Maia's HTTP and ACME modules"
+license-file = "../../../../LICENSE"
+
+[workspace]
+
+[dependencies]
+aeg-maia = { path = "../../../.." }
+maia-module-http = { path = "../../../http" }
+maia-module-acme = { path = "../.." }

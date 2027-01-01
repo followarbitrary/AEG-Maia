@@ -8,6 +8,7 @@ AEG Maia 是面向 Linux 和 Windows 的 Rust 多进程运行时。单线程 mas
 
 | 想做什么 | 从这里开始 |
 | --- | --- |
+| 自动申请和续期 HTTPS 证书 | [ACME 模块](modules/acme/README.md) · [可选构建计划](builds/acme.toml) · [HTTP/1–3 配置](examples/acme.toml) |
 | 跑通第一个请求 | [默认构建计划](builds/default.toml) 和 [带注释的运行配置](examples/maia.toml) |
 | 查询运行状态 | [查看 worker、活跃代、排空进度和最近重载结果](#运行状态查询) |
 | 在线更换程序 | [二进制热升级](#二进制热升级) · [配置重载](#重载时序) |
@@ -18,7 +19,7 @@ AEG Maia 是面向 Linux 和 Windows 的 Rust 多进程运行时。单线程 mas
 
 ## 构建与运行
 
-使用 Rust 2024，生产构建要求 Rust 1.85+，Core 和 HTTP 的测试证书依赖要求 Rust 1.88+。下面的命令都在仓库根目录执行。根包 `aeg-maia` 只提供库 `aeg_maia`，`cargo build` 只编译 Core。要得到可执行程序，用 `maia-build` 选择业务模块并生成独立应用。
+使用 Rust 2024，默认构建要求 Rust 1.85+，可选 ACME 构建和 Core、HTTP 的测试证书依赖要求 Rust 1.88+。下面的命令都在仓库根目录执行。根包 `aeg-maia` 只提供库 `aeg_maia`，`cargo build` 只编译 Core。要得到可执行程序，用 `maia-build` 选择业务模块并生成独立应用。
 
 为减小 `target` 占用，[Cargo 配置](.cargo/config.toml) 默认关闭开发构建和测试的增量编译与调试信息，保留调试断言和溢出检查。`release` 构建不受影响。修改代码后重新编译可能更慢，可临时设置环境变量 `CARGO_INCREMENTAL=1` 恢复增量编译。需要源码级调试时，运行 `cargo --config profile.dev.debug=2 test`。
 
@@ -76,6 +77,7 @@ Windows 下的控制命令须与 master 处于同一登录会话，能访问 PID
 | --- | --- |
 | [default](<builds/default.toml>) | HTTP，然后 Echo（含 `echo` / `echo_secondary` 两实例） |
 | [stream](<builds/stream.toml>) | 仅 [Stream 四层代理](modules/stream/README.md)，使用 [TCP/UDP 示例](examples/stream.toml) |
+| [acme](<builds/acme.toml>) | HTTP 和 [ACME 自动签发与续期](modules/acme/README.md)，使用 [HTTP/1–3 示例](examples/acme.toml) |
 | [http-only](<builds/http-only.toml>) | 仅 HTTP |
 | [https](<builds/https.toml>) | 仅 HTTP，与 http-only 注册相同模块。启用 HTTPS 还需配置 [TLS](docs/tls.md#装配与运行) |
 | [core-only](<builds/core-only.toml>) | `modules = []`，仅 core / 内置 Logging |
@@ -416,7 +418,7 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 
 没有变化时，master 保留当前代，并以 `info` 级别记录 `master: reload skipped: configuration unchanged`。这次请求会跳过模块校验，不会重新打开日志文件或终止正在排空的旧代。只有新代成功激活后才更新比较基准，强制重载也一样。候选配置被拒绝或新代回滚时，仍以原活跃代为准。
 
-比较范围只包括上述 TOML 配置输入。若仅替换了证书、私钥等外部资源，请执行 `-s reload`。两种重载都遵守[重载限制](#重载限制与退出策略)。如果主文件或子文件与当前打开的日志文件指向同一文件，即使内容未变，master 也会拒绝本次重载，并将冲突报告写到标准错误输出。
+比较范围只包括上述 TOML 配置输入。若仅替换了静态证书、私钥等外部资源，请执行 `-s reload`。两种重载都遵守[重载限制](#重载限制与退出策略)。如果主文件或子文件与当前打开的日志文件指向同一文件，即使内容未变，master 也会拒绝本次重载，并将冲突报告写到标准错误输出。
 
 ### 重载时序
 

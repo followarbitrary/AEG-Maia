@@ -29,7 +29,7 @@ fn proxy_round_trip(access_log: bool) {
     .unwrap();
     let router = Router::new(&config).unwrap();
     let mut session = Session::new(config, router);
-    assert!(!session.app.exchanges.phases.extended());
+    assert!(!session.app.exchanges.phases.extended("/"));
     session
         .app
         .handler

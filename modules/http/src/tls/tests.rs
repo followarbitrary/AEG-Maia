@@ -188,6 +188,56 @@ fn http_declares_transport_policy_without_opening_keys() {
 }
 
 #[test]
+fn dynamic_identity_binds_to_tcp_and_quic_through_the_registry() {
+    use aeg_maia::net::tls::CertificateDeclaration;
+    struct Provider;
+    impl Module for Provider {
+        fn name(&self) -> &str {
+            "example"
+        }
+        fn certificate_providers(
+            &self,
+            _: Option<&toml::Value>,
+        ) -> Result<Vec<CertificateDeclaration>, String> {
+            Ok(vec![CertificateDeclaration {
+                name: "edge".into(),
+                server_names: vec!["edge.example".into()],
+                identity: [1; 32],
+            }])
+        }
+    }
+    let section: toml::Value = r#"
+        listen = [
+            { address = "127.0.0.1:80", tls = false },
+            { address = "127.0.0.1:443", versions = ["v1", "v2", "v3"], tls = true },
+        ]
+        [tls]
+        server_names = ["edge.example"]
+        certificate = "provider://example/edge"
+        private_key = "provider://example/edge"
+    "#
+    .parse()
+    .unwrap();
+    let specs = HttpModule::new()
+        .validate_and_declare_tls(Some(&section))
+        .unwrap();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(
+        specs[0].tcp_alpn,
+        Some(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
+    );
+    assert_eq!(specs[0].quic_alpn, Some(vec![b"h3".to_vec()]));
+    let mut config = Config::default();
+    config.modules.insert("http".into(), section);
+    let mut registry = http_registry();
+    assert!(registry.validate(&config).is_err());
+    registry.register(Arc::new(Provider)).unwrap();
+    registry.validate(&config).unwrap();
+    config.modules.get_mut("http").unwrap()["tls"]["private_key"] = "other.key".into();
+    assert!(registry.validate(&config).is_err());
+}
+
+#[test]
 fn inline_tls_parse_is_pure_and_defaults_only_the_timeout() {
     let directory =
         std::env::temp_dir().join(format!("maia-http-tls-absent-{}", std::process::id()));

@@ -6,7 +6,7 @@
 //! then inherited by direct `fork` on Linux. On Windows the same executable
 //! builds an equivalent registry in every worker and repeats validation and
 //! shared layout planning from the master's snapshot. Constructors, `name`, registration,
-//! `validate`, `validate_and_declare_tls`, `client_tls_policies`,
+//! `validate`, `certificate_providers`, `validate_and_declare_tls`, `client_tls_policies`,
 //! `register_variables`, `validate_variables`, `listeners`,
 //! `udp_listeners`, `udp_policy`, `is_quic_listener`, `quic_receive_queues`, `shared_regions`
 //! and `shared_zones` are pure declaration
@@ -29,7 +29,9 @@
 use crate::config::Config;
 use crate::event::EventBus;
 use crate::memory::{RegionSpec, ZoneSpec};
-use crate::net::tls::{ClientTlsDeclaration, TlsContextManager, TlsContextSpec};
+use crate::net::tls::{
+    CertificateDeclaration, ClientTlsDeclaration, TlsContextManager, TlsContextSpec,
+};
 use crate::net::{AcceptedConnection, ListenerBinding, ListenerSpec};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -194,10 +196,21 @@ pub trait Module: Send + Sync {
         Ok(())
     }
 
+    /// Declare dynamic certificate bindings before any module's inbound TLS
+    /// contexts are prepared. Return metadata only. The worker can obtain
+    /// a publisher for each declaration from `WorkerContext::tls` at startup.
+    fn certificate_providers(
+        &self,
+        _config: Option<&toml::Value>,
+    ) -> Result<Vec<CertificateDeclaration>, String> {
+        Ok(Vec::new())
+    }
+
     /// Validate the module and declare inbound TLS policy in one pass. The
     /// registry calls this instead of `validate` so core can prepare every
     /// identity once, before the generation is started. Return only policy
-    /// and paths. Existing modules without TLS retain their validation hook.
+    /// and paths or provider references. Existing modules without TLS retain
+    /// their validation hook.
     fn validate_and_declare_tls(
         &self,
         config: Option<&toml::Value>,
@@ -297,6 +310,17 @@ pub trait Module: Send + Sync {
             .into_iter()
             .map(Into::into)
             .collect())
+    }
+
+    /// Called once in the master after a generation can no longer roll back.
+    /// Candidates may already have acknowledged activation. Publish only a
+    /// bounded, nonblocking notification here (e.g. a shared atomic store).
+    /// Worker restarts in the same generation do not trigger this callback.
+    fn on_generation_committed(
+        &self,
+        _generation: u64,
+        _shared: &Arc<crate::memory::SharedMemory>,
+    ) {
     }
 
     /// Create private business state in the worker; active TCP uses `ctx.connector`.
@@ -453,6 +477,13 @@ impl Registry {
             }
         }
         let mut tls = TlsContextManager::for_registry();
+        // A consumer may occur before its certificate provider in the manifest.
+        for module in &self.modules {
+            module
+                .certificate_providers(config.modules.get(module.name()))
+                .and_then(|entries| tls.declare_providers(module.name(), entries))
+                .map_err(|error| format!("module {:?}: {error}", module.name()))?;
+        }
         for module in &self.modules {
             let section = config.modules.get(module.name());
             module
@@ -462,6 +493,7 @@ impl Registry {
                 .and_then(|policies| tls.register_clients(policies, sources))
                 .map_err(|error| format!("module {:?}: {error}", module.name()))?;
         }
+        tls.check_providers_used()?;
         self.validate_listener_plan(config)?;
         self.zone_plan(config)?;
         Ok((self.variable_plan(config)?, tls))

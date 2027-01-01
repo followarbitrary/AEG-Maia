@@ -120,6 +120,123 @@ fn dispatch(worker: &ExchangeContext, router: &Router, c: &HttpConfig, uri: &str
     r.status
 }
 
+struct Early;
+impl PhaseHandler for Early {
+    fn handle(&self, phase: Phase, ctx: &HttpContext) -> PhaseAction {
+        assert_eq!(phase, Phase::PostRead);
+        assert!(ctx.original_uri().starts_with("/probe"));
+        let mut response = Response::empty(203);
+        match ctx.original_uri() {
+            "/probe" => response.body = Arc::from(&b"early"[..]),
+            "/probe/malformed" => response.headers.push(crate::Header {
+                name: "bad\r\nheader".into(),
+                value: "no".into(),
+            }),
+            "/probe/oversized" => {
+                response.body = vec![0; crate::types::MAX_RESPONSE_BODY_BYTES + 1].into()
+            }
+            "/probe/interim" => response.status = 100,
+            _ => return PhaseAction::Next,
+        }
+        PhaseAction::EarlyRespond(response)
+    }
+}
+
+pub(crate) fn test_early(config: &HttpConfig) -> PhaseEngine {
+    HttpModule::new()
+        .with_early_handler("/probe", || Arc::new(Early))
+        .compile_phases(config)
+        .unwrap()
+}
+
+#[test]
+fn injected_post_read_preserves_the_fast_path_and_validates_requests_and_replies() {
+    let c = config("");
+    let (mut w, router) = (worker(&c), Router::new(&c).unwrap());
+    w.phases = test_early(&c);
+    assert!(!w.phases.custom_content);
+    assert!(!w.phases.extended("/from"));
+    assert!(!w.phases.extended("/%70robe"));
+    assert!(w.phases.extended("/probe"));
+    assert_eq!(dispatch(&w, &router, &c, "/from"), 200);
+    assert_eq!(dispatch(&w, &router, &c, "/probe"), 203);
+    assert_eq!(dispatch(&w, &router, &c, "/probe?other"), 404);
+    assert_eq!(dispatch(&w, &router, &c, "/probe/../from"), 400);
+    assert_eq!(dispatch(&w, &router, &c, "/probe/oversized"), 500);
+    assert_eq!(dispatch(&w, &router, &c, "/probe/interim"), 500);
+    let mut ctx = request("/probe");
+    ctx.request.headers[0].value = "denied.test".into();
+    assert_eq!(ctx.admit(&c, None, None, &router, true, Some(&w)), Err(403));
+    let mut ctx = request("/probe");
+    assert_eq!(
+        ctx.finish_admission(Err(429), None, None, &router, false, Some(&w)),
+        Err(429)
+    );
+    assert!(ctx.phases.is_none());
+    for prefix in ["", "probe", "/bad/../probe", "/probe?", "/probe#"] {
+        assert!(
+            HttpModule::new()
+                .with_early_handler(prefix, || Arc::new(Early))
+                .validate(None)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn injected_post_read_precedes_configured_callbacks_and_logs_the_final_status() {
+    let events = Events::default();
+    let c = config(
+        "{name='probe',priority=-32768,options={id=2}},
+         {name='server_rewrite',options={from='/probe',to='/from'}},
+         {name='deny',options={path='/from'}}",
+    );
+    let trace = events.clone();
+    let module = HttpModule::new()
+        .with_submodule(Catalog(events.clone()))
+        .with_early_handler("/probe", move || Arc::new(Probe(trace.clone(), 1)))
+        .with_early_handler("/probe", || Arc::new(Early));
+    let router = Router::new(&c).unwrap();
+    let mut w = ExchangeContext::new(Connector::new(), TimerService::new(), &c);
+    w.phases = module.compile_phases(&c).unwrap();
+    let another = module.compile_phases(&c).unwrap();
+    assert!(!Arc::ptr_eq(&w.phases.startup[0], &another.startup[0]));
+    assert_eq!(dispatch(&w, &router, &c, "/probe"), 203);
+    assert_eq!(
+        *events.lock().unwrap(),
+        [(1, Phase::PostRead, None), (2, Phase::Log, Some(203))]
+    );
+    events.lock().unwrap().clear();
+    assert_eq!(dispatch(&w, &router, &c, "/probe?q"), 403);
+    {
+        let calls = events.lock().unwrap();
+        assert_eq!(calls[0], (1, Phase::PostRead, None));
+        assert_eq!(calls[1], (2, Phase::PostRead, None));
+    }
+    assert_eq!(dispatch(&w, &router, &c, "/from"), 403);
+}
+
+#[test]
+fn early_respond_is_only_legal_in_post_read() {
+    struct Claim;
+    impl PhaseHandler for Claim {
+        fn handle(&self, _: Phase, _: &HttpContext) -> PhaseAction {
+            PhaseAction::EarlyRespond(Response::empty(204))
+        }
+    }
+    let c = config("");
+    let (mut w, router) = (worker(&c), Router::new(&c).unwrap());
+    for phase in ORDER.into_iter().filter(|&p| p != Phase::Log) {
+        let mut registry = PhaseRegistry::default();
+        registry.register(phase, 0, Arc::new(Claim)).unwrap();
+        w.phases = registry.freeze(4096);
+        assert_eq!(
+            dispatch(&w, &router, &c, "/from"),
+            if phase == Phase::PostRead { 204 } else { 500 },
+        );
+    }
+}
+
 #[test]
 fn rewrite_budget_and_original_policy_apply_before_content() {
     let c = config(

@@ -130,6 +130,7 @@ pub struct HttpModule {
     admission_hash: std::hash::RandomState,
     handler_factory: Option<Box<HandlerFactory>>,
     submodules: Vec<Box<dyn HttpSubmodule>>,
+    early_handlers: Vec<phase::EarlyHandlerFactory>,
     state: Mutex<Option<WorkerState>>,
 }
 
@@ -272,6 +273,29 @@ impl HttpModule {
     pub fn with_submodule(mut self, module: impl HttpSubmodule + 'static) -> Self {
         self.submodules.push(Box::new(module));
         self
+    }
+
+    /// Attach a PostRead handler directly, without a phase_modules entry.
+    /// These hooks run in insertion order before configured callbacks, after
+    /// admission and target validation. The canonical path prefix is compared
+    /// literally against the original URI. Check the full target and method
+    /// before returning [`PhaseAction::EarlyRespond`], or pass with [`PhaseAction::Next`].
+    ///
+    /// Like [`HttpSubmodule::register`], the factory must be pure and create a
+    /// fresh handler for each compilation. Bind resources in on_worker_start.
+    pub fn with_early_handler<F>(mut self, prefix: impl Into<String>, factory: F) -> Self
+    where
+        F: Fn() -> Arc<dyn PhaseHandler> + Send + Sync + 'static,
+    {
+        self.early_handlers.push(phase::EarlyHandlerFactory {
+            prefix: prefix.into(),
+            build: Box::new(factory),
+        });
+        self
+    }
+
+    fn compile_phases(&self, config: &HttpConfig) -> Result<phase::PhaseEngine, String> {
+        phase::PhaseEngine::compile_with_early(config, &self.submodules, &self.early_handlers)
     }
 
     /// Replace configured routing with a fork-safe handler. Module-wide host,
@@ -432,7 +456,7 @@ impl Module for HttpModule {
         config: Option<&toml::Value>,
     ) -> Result<Vec<TlsContextSpec>, String> {
         let config = HttpConfig::parse(config)?;
-        phase::PhaseEngine::compile(&config, &self.submodules)?;
+        self.compile_phases(&config)?;
         config.effective_tls()
     }
 
@@ -573,7 +597,7 @@ impl Module for HttpModule {
 
     fn start(&self, ctx: &WorkerContext) -> Result<(), String> {
         let mut config = HttpConfig::parse_for_runtime(ctx.config.modules.get(self.name()))?;
-        let phases = phase::PhaseEngine::compile(&config, &self.submodules)?;
+        let phases = self.compile_phases(&config)?;
         config.access_log &= ctx.logger.enabled(Level::Info);
         let enabled = config.has_listeners();
         let custom = self

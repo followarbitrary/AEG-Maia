@@ -1,0 +1,31 @@
+[package]
+name = "maia-module-acme"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "ACME HTTP-01 certificate issuance and renewal for aeg-maia"
+license-file = "../../LICENSE"
+
+[workspace]
+
+[dependencies]
+aeg-maia = { path = "../.." }
+bytes = "1"
+fs2 = "0.4"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+instant-acme = { version = "0.8.6", default-features = false, features = ["ring", "rcgen", "time", "x509-parser"] }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+# Keep the CSR generator and X.509 parser on a patched time release.
+time = "0.3.47"
+tokio = { version = "1", features = ["rt", "time", "io-util", "sync", "macros"] }
+toml = "0.8"
+x509-parser = { version = "0.18", features = ["verify"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }

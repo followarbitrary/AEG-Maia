@@ -1,6 +1,6 @@
 //! A separate Maia proxy acts as a verified HTTP/3 client. Its HTTP/1
 //! downstream and the server's HTTP/1 origin let us pause a live QUIC stream.
-use super::super::fetch;
+use super::super::{fetch, origin_stream, read_head};
 use super::*;
 
 fn reserve() -> (TcpListener, UdpSocket) {
@@ -36,15 +36,6 @@ fn bridge(server: &Runtime, addr: SocketAddr) -> (Runtime, SocketAddr) {
     (proxy, local)
 }
 
-fn read_head(reader: &mut impl BufRead) -> String {
-    let mut head = String::new();
-    while !head.ends_with("\r\n\r\n") {
-        assert!(reader.read_line(&mut head).unwrap() > 0, "{head}");
-        assert!(head.len() <= 16384);
-    }
-    head
-}
-
 fn verify_chunks(reader: &mut impl BufRead, mut expected: &[u8]) {
     while !expected.is_empty() {
         let mut line = String::new();
@@ -57,24 +48,6 @@ fn verify_chunks(reader: &mut impl BufRead, mut expected: &[u8]) {
         assert_eq!(&chunk[size..], b"\r\n");
         expected = &expected[size..];
     }
-}
-
-fn origin_stream(runtime: &Runtime, origin: &TcpListener) -> BufReader<TcpStream> {
-    let mut stream = None;
-    origin.set_nonblocking(true).unwrap();
-    runtime.wait_for("HTTP/3 request at the origin", || match origin.accept() {
-        Ok((socket, _)) => {
-            stream = Some(socket);
-            true
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
-        Err(e) => panic!("accept origin: {e}"),
-    });
-    let socket = stream.unwrap();
-    socket.set_nonblocking(false).unwrap();
-    socket.set_read_timeout(Some(TIMEOUT)).unwrap();
-    socket.set_write_timeout(Some(TIMEOUT)).unwrap();
-    BufReader::new(socket)
 }
 
 #[test]

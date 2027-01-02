@@ -460,6 +460,15 @@ impl Store {
             && (1..FREE).contains(&m.key.1)
             && self.slot(m.slot)[0].load(Acquire) == m.key.1
     }
+    pub fn matches_transport(&self, m: Meta) -> bool {
+        if !self.admitted(m) {
+            return false;
+        }
+        let index = self.slot(m.slot)[1].load(Acquire).wrapping_sub(1) as usize;
+        index < self.plan.endpoints()
+            && self.endpoint(index) == m.source
+            && self.words()[16 + index].load(Acquire) == CLAIM | m.slot as u64
+    }
     pub fn release(&self, m: Meta) {
         if self.admitted(m) {
             self.free(m.slot, now_ms());

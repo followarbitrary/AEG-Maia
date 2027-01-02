@@ -65,7 +65,7 @@ impl Broker {
         m.role = None;
         m.phase = Phase::Syncing;
         m.restore_deadline = Some(Instant::now() + Duration::from_millis(timeout));
-        self.interrupted |= !self.candidates.is_empty();
+        self.interrupted |= !self.candidates.is_empty() || self.export.is_some();
         Ok(())
     }
 }

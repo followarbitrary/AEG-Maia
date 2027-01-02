@@ -68,6 +68,17 @@ pub trait PeerDirectory: Send + Sync {
     fn reaped(&self) -> Arc<BTreeMap<usize, u64>> {
         Arc::default()
     }
+
+    /// Pair this slot with the worker incarnation for leases in shared zones.
+    /// Peer messaging and status continue to use the supervisor-local slot.
+    fn shared_slot(&self, local: usize) -> usize {
+        local
+    }
+
+    /// Exit watermarks for shared_slot, including overlapping binary upgrades.
+    fn shared_reaped(&self) -> Arc<BTreeMap<usize, u64>> {
+        self.reaped()
+    }
 }
 
 /// Resources created for a worker at startup.
@@ -134,13 +145,6 @@ pub enum UdpPolicy {
 pub(crate) enum UdpReceivePlan {
     Plain(UdpPolicy),
     Quic(QuicReceiveQueues),
-}
-
-impl UdpReceivePlan {
-    #[cfg(any(target_os = "linux", windows, test))]
-    pub(crate) fn supports_upgrade(&self) -> bool {
-        matches!(self, Self::Plain(UdpPolicy::PlainSingle) | Self::Quic(_))
-    }
 }
 
 /// Initial Linux SO_REUSEPORT group size for a module's QUIC listeners.
@@ -1460,16 +1464,14 @@ mod tests {
                 .unwrap();
             registry.udp_receive_plan(&Config::default())
         };
-        assert!(
-            check(UdpPolicy::PlainSingle, false).unwrap()[0]
-                .1
-                .supports_upgrade()
+        assert_eq!(
+            check(UdpPolicy::PlainSingle, false).unwrap()[0].1,
+            UdpReceivePlan::Plain(UdpPolicy::PlainSingle)
         );
-        assert!(
-            check(UdpPolicy::PlainSingle, true).unwrap()[0]
-                .1
-                .supports_upgrade()
-        );
+        assert!(matches!(
+            check(UdpPolicy::PlainSingle, true).unwrap()[0].1,
+            UdpReceivePlan::Quic(_)
+        ));
         assert!(
             check(UdpPolicy::PlainGroup(4), true)
                 .unwrap_err()
@@ -1534,7 +1536,10 @@ mod tests {
             let plan = registry.udp_receive_plan(&Config::default());
             assert_eq!(plan.is_ok(), valid, "{address}");
             if let Ok(plan) = plan {
-                assert!(!plan[1].1.supports_upgrade());
+                assert!(matches!(
+                    plan[1].1,
+                    UdpReceivePlan::Plain(UdpPolicy::Managed(_))
+                ));
             }
         }
     }

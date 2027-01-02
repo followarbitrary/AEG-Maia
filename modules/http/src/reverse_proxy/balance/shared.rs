@@ -182,14 +182,14 @@ impl SharedWorker {
         ctx: &WorkerContext,
     ) -> Result<Arc<Self>, String> {
         let owner = Owner {
-            slot: ctx.slot,
+            slot: ctx.peers.shared_slot(ctx.slot),
             incarnation: ctx.incarnation,
         };
         Self::attach(
             memory,
             config,
             owner,
-            &ctx.peers.reaped(),
+            &ctx.peers.shared_reaped(),
             Duration::from_millis(ctx.config.process.startup_timeout_ms),
         )
     }

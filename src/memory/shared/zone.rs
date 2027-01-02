@@ -77,8 +77,52 @@ impl RegionLayout {
 
 impl SharedMemory {
     pub fn zones(&self) -> &[ZoneSpec] {
-        &self.inner.zones
+        self.declared
+            .get()
+            .map_or(&self.inner.zones, |view| &view.zones)
     }
+
+    pub(in crate::memory) fn region_spec(
+        &self,
+        physical: usize,
+        logical: Option<usize>,
+    ) -> &ZoneSpec {
+        match logical {
+            Some(i) => &self.zones()[i],
+            None => &self.inner.zones[physical],
+        }
+    }
+
+    pub(crate) fn bind_declarations(
+        &self,
+        zones: Vec<ZoneSpec>,
+        aliases: &[(usize, String)],
+    ) -> io::Result<()> {
+        let mut by_name = Vec::with_capacity(zones.len());
+        for (i, zone) in zones.iter().enumerate() {
+            let mut expected = zone.clone();
+            if let Some((_, name)) = aliases.iter().find(|(index, _)| *index == i) {
+                expected.name.clone_from(name);
+                expected.owner_len = 0;
+            }
+            let index = self.physical_index(&expected.name)?;
+            // An alias can rename a payload, never change its type or size.
+            if self.inner.zones[index] != expected {
+                return Err(invalid("incompatible shared region binding"));
+            }
+            by_name.push((i, index));
+        }
+        by_name.sort_unstable_by_key(|&(i, _)| &zones[i].name);
+        let specs = zones.iter().map(ZoneSpec::legacy).collect();
+        self.declared
+            .set(super::Declarations {
+                zones,
+                specs,
+                by_name,
+            })
+            .map_err(|_| invalid("shared region declarations already bound"))
+    }
+
     pub fn minimum_zone_bytes(zones: &[ZoneSpec]) -> io::Result<usize> {
         Ok(Layout::zones(isize::MAX as usize, zones)?.atomics + size_of::<AtomicU64>())
     }
@@ -92,7 +136,7 @@ impl SharedMemory {
     }
     pub(super) fn publish(&self) -> io::Result<()> {
         let _ = diagnostic_pid();
-        for (layout, spec) in self.inner.layout.regions.iter().zip(self.zones()) {
+        for (layout, spec) in self.inner.layout.regions.iter().zip(&self.inner.zones) {
             if let LayoutKind::Slab { root_bytes } = spec.kind {
                 for shard in 0..spec.shards {
                     // SAFETY: only during exclusive creation, before publishing
@@ -134,7 +178,7 @@ impl SharedMemory {
     }
     fn inspect(&self, index: usize) -> io::Result<RegionHeader> {
         let layout = &self.inner.layout.regions[index];
-        let spec = &self.zones()[index];
+        let spec = &self.inner.zones[index];
         let header = self.header_ptr(layout);
         // SAFETY: ready is initialized to zero by the OS before any access.
         if unsafe { (*header).ready.load(Ordering::Acquire) } != 1 {
@@ -171,16 +215,29 @@ impl SharedMemory {
                 "shared region layout is immutable until master restart",
             ));
         }
-        for i in 0..zones.len() {
+        for i in 0..self.inner.zones.len() {
             self.inspect(i)?;
         }
         Ok(())
     }
     pub fn region(self: &Arc<Self>, name: &str) -> io::Result<Region> {
-        let index = self.region_index(name)?;
+        let (declaration, index) = self.lookup_region(name)?;
+        self.attach_region(declaration, index)
+    }
+
+    pub(crate) fn supervisor_region(self: &Arc<Self>, name: &str) -> io::Result<Region> {
+        self.attach_region(None, self.physical_index(name)?)
+    }
+
+    fn attach_region(
+        self: &Arc<Self>,
+        declaration: Option<usize>,
+        index: usize,
+    ) -> io::Result<Region> {
         let seed = self.inspect(index)?.seed;
         Ok(Region {
             memory: self.clone(),
+            declaration,
             index,
             seed,
         })
@@ -204,7 +261,7 @@ impl SharedMemory {
         shard: usize,
     ) -> io::Result<Option<RegionGuard<'_>>> {
         let region = &self.inner.layout.regions[index];
-        if shard >= region.shards || self.zones()[index].kind == LayoutKind::Atomic {
+        if shard >= region.shards || self.inner.zones[index].kind == LayoutKind::Atomic {
             return Err(invalid("invalid shard or atomic payload"));
         }
         let shift = shard * region.stride;
@@ -388,7 +445,7 @@ impl SharedMemory {
     /// Diagnostic snapshot for the supervisor. No business locks or byte access.
     pub fn quarantined(&self) -> Vec<(&str, usize)> {
         let mut bad = Vec::new();
-        for (layout, spec) in self.inner.layout.regions.iter().zip(self.zones()) {
+        for (layout, spec) in self.inner.layout.regions.iter().zip(&self.inner.zones) {
             for (shard, offset) in layout.offsets().enumerate() {
                 if self.poisoned(offset).load(Ordering::Acquire) {
                     bad.push((spec.name.as_str(), shard));

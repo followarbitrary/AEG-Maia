@@ -354,3 +354,48 @@ impl Broker {
         Ok(ready)
     }
 }
+
+impl Member {
+    pub(super) fn import_lease(
+        &mut self,
+        stores: &Stores,
+        addr: SocketAddr,
+        mut batch: Manifest,
+    ) -> io::Result<()> {
+        let run = self
+            .grants
+            .iter()
+            .find(|r| r.addr == addr)
+            .ok_or_else(|| invalid("unexpected UDP upgrade lease"))?;
+        if batch.kind != Kind::Candidate
+            || !batch.valid(&stores[&addr])
+            || !batch
+                .partitions()
+                .eq((0..run.count).map(|i| run.first + i * run.stride))
+            || self.lease.batches.contains_key(&addr)
+        {
+            return Err(invalid("invalid UDP upgrade lease"));
+        }
+        batch.access = self.access;
+        batch.attempt = self.generation;
+        self.link.control(Msg::Lease(LeaseMsg::Offer {
+            addr,
+            batch: batch.clone(),
+        }));
+        self.lease.batches.insert(addr, (batch, false));
+        Ok(())
+    }
+
+    pub(super) fn seal_leases(&mut self, stores: &Stores) -> io::Result<()> {
+        if self.grants.iter().any(|run| {
+            run.count > 0
+                && stores[&run.addr].plan.candidate_floor() != 0
+                && !self.lease.batches.contains_key(&run.addr)
+        }) {
+            return Err(invalid("incomplete UDP upgrade leases"));
+        }
+        self.lease.begin(self.generation, Kind::Candidate)?;
+        self.lease.offered = true;
+        Ok(())
+    }
+}

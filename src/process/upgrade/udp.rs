@@ -1,6 +1,6 @@
 //! Each UDP queue has a single receiving generation even across masters. A Route carries only the
 //! right to deliver QUIC datagrams to an older worker, never its control pipe.
-use super::{Frame, Master, Resource, Result, UdpAssignment};
+use super::{Broker, Frame, Master, Offer, Resource, Result, Source, Stage, UdpAssignment};
 #[cfg(target_os = "linux")]
 use crate::platform::Channel;
 #[cfg(windows)]
@@ -11,7 +11,13 @@ use crate::{
 };
 #[cfg(target_os = "linux")]
 use socket2::{Domain, Socket, Type};
-use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    io,
+    net::{SocketAddr, UdpSocket},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 #[cfg(target_os = "linux")]
 use std::{
     fs::File,
@@ -111,22 +117,57 @@ impl Routes {
     }
 }
 
+// The first queue carries the complete immutable plan. Even a single
+// physical queue must distinguish concurrent readers from a legacy listener.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Plain {
+    pub binding: crate::net::ListenerBinding,
+    pub queue: usize,
+    pub queues: usize,
+    pub bank: Option<usize>,
+    pub plan: Option<crate::net::udp::ManagedUdp>,
+}
+
 enum Descriptor {
+    Plain(SocketAddr, usize, crate::net::ListenerBinding),
     Listener(SocketAddr, usize, String),
     Relay(UpgradeTarget),
 }
 
+#[derive(Default)]
 pub(super) struct Snapshot {
     descriptors: Vec<Descriptor>,
     // Pin identity, not just the slot. An active worker could die during
     // startup and its replacement would have a different relay endpoint.
     owners: Vec<(usize, u64)>,
+    // Includes workers without any non-managed queues. They participate in
+    // the custody barrier, but never receive UdpRelease on the main pipe.
+    managed: Vec<(usize, u64)>,
 }
 
 impl Snapshot {
     pub(super) fn capture(master: &Master) -> Result<Self> {
         let mut owners = Vec::new();
+        let mut managed = Vec::new();
+        if master.broker.enabled() {
+            for &slot in &master.bindings.slots {
+                let child = master
+                    .children
+                    .get(&slot)
+                    .ok_or("missing managed UDP owner")?;
+                if Some(child.info.generation) != master.active
+                    || !child.activated
+                    || !child.accepts_control()
+                    || child.retiring.is_some()
+                {
+                    return Err("managed UDP ownership change in progress".into());
+                }
+                managed.push((slot, child.info.incarnation));
+            }
+        }
         let mut routes = BTreeMap::new();
+        let mut plain = BTreeMap::new();
         for (&slot, sockets) in &master.bindings.udp {
             let child = master.children.get(&slot).ok_or("missing UDP owner")?;
             if Some(child.info.generation) != master.active
@@ -142,6 +183,10 @@ impl Snapshot {
             EncodedControl::message(&Wire::UdpRelease((0..sockets.len()).collect()))?;
             owners.push((slot, child.info.incarnation));
             for b in sockets {
+                if master.bindings.plain_groups.contains(&b.binding.address) {
+                    plain.insert(b.socket(), b.binding.clone());
+                    continue;
+                }
                 // Multiple readers of one socket inherit a single descriptor
                 // and the complete set of routes for that queue.
                 routes
@@ -176,6 +221,9 @@ impl Snapshot {
                 }
             }
         }
+        for b in master.bindings.managed_udp.values().flatten() {
+            plain.insert(b.socket(), b.binding.clone());
+        }
         let mut descriptors = vec![];
         for ((addr, queue), (module, targets)) in routes {
             if targets.len() > MAX_ROUTES {
@@ -184,9 +232,13 @@ impl Snapshot {
             descriptors.push(Descriptor::Listener(addr, queue, module.clone()));
             descriptors.extend(targets.into_iter().map(Descriptor::Relay));
         }
+        for ((addr, queue), binding) in plain {
+            descriptors.push(Descriptor::Plain(addr, queue, binding));
+        }
         Ok(Self {
             descriptors,
             owners,
+            managed,
         })
     }
 
@@ -196,6 +248,21 @@ impl Snapshot {
         index: usize,
     ) -> Option<(Frame, Resource<'a>)> {
         Some(match self.descriptors.get(index)? {
+            Descriptor::Plain(addr, queue, binding) => {
+                let group = &master.udp_listeners[addr];
+                let managed = master.bindings.managed.get(addr);
+                let header = Plain {
+                    binding: binding.clone(),
+                    queue: *queue,
+                    queues: group.len(),
+                    bank: managed.map(|_| master.broker.bank(master.active.unwrap())),
+                    plan: managed.filter(|_| *queue == 0).cloned(),
+                };
+                (
+                    Frame::Plain(Box::new(header)),
+                    Resource::Udp(&group[*queue]),
+                )
+            }
             Descriptor::Listener(addr, queue, module) => {
                 let group = &master.udp_listeners[addr];
                 (
@@ -219,7 +286,7 @@ impl Snapshot {
 
     pub(super) fn check(&self, master: &Master) -> Result<bool> {
         let mut released = true;
-        for &(slot, incarnation) in &self.owners {
+        for &(slot, incarnation) in self.owners.iter().chain(&self.managed) {
             let c = master.children.get(&slot).ok_or("UDP owner exited")?;
             if c.info.incarnation != incarnation || !c.accepts_control() || c.retiring.is_some() {
                 return Err("UDP owner changed during binary upgrade".into());
@@ -251,5 +318,117 @@ impl Snapshot {
                 master.queue(slot, Wire::UdpOwnership(true));
             }
         }
+    }
+}
+
+pub(super) fn import_session(
+    #[cfg(target_os = "linux")] fd: Option<OwnedFd>,
+    #[cfg(windows)] fd: Option<Vec<u8>>,
+) -> Result<UdpSocket> {
+    #[cfg(target_os = "linux")]
+    let socket = Socket::from(fd.ok_or("missing UDP upgrade socket")?);
+    #[cfg(windows)]
+    let socket = super::windows::import_listener(fd, false)?;
+    #[cfg(target_os = "linux")]
+    if !socket.nonblocking()? {
+        return Err("blocking UDP upgrade socket".into());
+    }
+    if socket.r#type()? != socket2::Type::DGRAM
+        || socket.protocol()? != Some(socket2::Protocol::UDP)
+    {
+        return Err("invalid UDP upgrade socket".into());
+    }
+    Ok(socket.into())
+}
+
+impl Offer {
+    pub(super) fn release_udp(&mut self, master: &mut Master) -> Result<bool> {
+        // The managed barrier separately enforces handoff_timeout_ms.
+        if !master.bindings.udp.is_empty() {
+            self.deadline = self.deadline.min(Instant::now() + Duration::from_secs(1));
+        }
+        self.stage = Stage::Releasing;
+        self.udp.release(master);
+        self.progress(master)
+    }
+
+    pub(super) fn send_sessions(&mut self, master: &mut Master) -> Result<bool> {
+        for _ in 0..128 {
+            let Some((change, socket)) = master.broker.export_next()? else {
+                if matches!(self.stage, Stage::Snapshot) {
+                    match self.channel.send(&Frame::End, None) {
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                        result => result?,
+                    }
+                    self.stage = Stage::Activated;
+                    return Ok(false);
+                }
+                return self.release_udp(master);
+            };
+            let frame = Frame::Managed(Box::new(change));
+            #[cfg(target_os = "linux")]
+            let sent = self.channel.send(
+                &frame,
+                socket.as_deref().map(std::os::fd::AsRawFd::as_raw_fd),
+            );
+            #[cfg(windows)]
+            let sent = self.channel.send_resource(
+                frame,
+                socket.as_deref().map(Resource::Udp).as_ref(),
+                self.pid as u32,
+            );
+            match sent {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(e) => return Err(e.into()),
+                Ok(()) => master.broker.export_sent(),
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl Source {
+    pub(in crate::process::master) fn receive_changes(
+        &mut self,
+        broker: &mut Broker,
+        workers: usize,
+    ) -> Result<bool> {
+        if !broker.enabled() || broker.changes_applied() {
+            return Ok(true);
+        }
+        if !self.requested_lock {
+            // Every reader has installed its initial snapshot, including
+            // descriptors passed over the Windows custody channels.
+            if !broker.loaded() {
+                return Ok(false);
+            }
+            self.channel.send(&Frame::ManagedActivated(workers), None)?;
+            self.requested_lock = true;
+        }
+        for _ in 0..128 {
+            #[cfg(target_os = "linux")]
+            let Some(packet) = self.channel.recv::<Frame>()? else {
+                return Ok(false);
+            };
+            #[cfg(windows)]
+            let Some(packet) = self.channel.recv::<super::windows::Transfer>()? else {
+                return Ok(false);
+            };
+            #[cfg(windows)]
+            let packet = packet.message;
+            let Frame::Managed(change) = packet.message else {
+                return Err("missing managed UDP upgrade seal".into());
+            };
+            let socket = if packet.fd.is_some() {
+                Some(import_session(packet.fd)?)
+            } else {
+                None
+            };
+            broker.apply_change(*change, socket)?;
+            if broker.changes_applied() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }

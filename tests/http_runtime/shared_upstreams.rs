@@ -231,7 +231,7 @@ fn least_conn_survivor_returns_dead_worker_load_without_respawn() {
     for _ in 0..3 {
         assert_ne!(origins.route(&mut survivor, "/b", 200), busy);
     }
-    signal_worker(&runtime, pid, libc::SIGKILL);
+    runtime.master.signal_worker(pid, libc::SIGKILL);
     runtime.wait_log(&format!(
         "master: restart limit exhausted slot={slot} generation=1"
     ));
@@ -393,7 +393,7 @@ fn named_upstream_reclaims_the_probe_after_its_worker_dies() {
     assert_eq!(line, "GET /health HTTP/1.1\r\n");
     let owner = probe_owner(&runtime, &peer);
     // Kill the owner after the GET was sent, before it can report a result.
-    signal_worker(&runtime, owner, libc::SIGKILL);
+    runtime.master.signal_worker(owner, libc::SIGKILL);
     peer.assert_closed();
     runtime.wait_log(&format!(" pid={owner} status={}|", libc::SIGKILL));
     poll("new owner of the abandoned health probe", || {
@@ -462,6 +462,38 @@ proxy_backends = [{{address='{first}', weight=2}}, {{address='{second}'}}]
     let mut client = runtime.connect();
     for (path, index) in [("/a", 0), ("/c", 1), ("/inline", 1)] {
         assert_eq!(origins.route(&mut client, path, 200), index);
+    }
+    runtime.stop();
+}
+
+#[test]
+fn binary_upgrade_continues_the_schedule_and_observes_a_late_failure_from_the_predecessor() {
+    let (mut runtime, mut origins) = Origins::start(None);
+    let mut old = runtime.connect();
+    let (index, mut peer) = origins.begin(&mut old, "/a", "");
+    assert_eq!(index, 0);
+    let mut previous = runtime.upgrade();
+    let mut client = runtime.connect();
+    assert_eq!(origins.route(&mut client, "/b", 200), 1);
+    peer.send("HTTP/1.1 503 Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    assert_eq!(old.response(false).status, 503);
+    assert!(previous.wait().success());
+    // Both of the next two turns would use the failed backend.
+    for _ in 0..2 {
+        assert_eq!(origins.route(&mut client, "/a", 200), 1);
+    }
+    runtime.stop();
+}
+
+#[test]
+fn binary_upgrade_keeps_passive_removal_after_the_old_master_exits() {
+    let (mut runtime, mut origins) = Origins::configured(None, "health = { interval_ms = 30000 }");
+    assert_eq!(origins.route(&mut runtime.connect(), "/a", 503), 0);
+    let mut previous = runtime.upgrade();
+    assert!(previous.wait().success());
+    let mut client = runtime.connect();
+    for _ in 0..3 {
+        assert_eq!(origins.route(&mut client, "/b", 200), 1);
     }
     runtime.stop();
 }

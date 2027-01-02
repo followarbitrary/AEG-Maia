@@ -28,7 +28,10 @@ impl Broker {
         step: RepairStep,
     ) -> io::Result<()> {
         if step == RepairStep::Request
-            && (!self.settled() || !self.candidates.is_empty() || self.barrier.is_some())
+            && (!self.settled()
+                || !self.candidates.is_empty()
+                || self.export.is_some()
+                || self.barrier.is_some())
         {
             return Ok(());
         }
@@ -47,12 +50,8 @@ impl Broker {
             {
                 return Ok(());
             }
-            self.partition_clock = self
-                .partition_clock
-                .max(m.access)
-                .checked_add(1)
-                .filter(|n| *n < 1 << 62)
-                .ok_or_else(|| invalid("partition version overflow"))?;
+            let next = self.partition_clock.max(m.access).saturating_add(1);
+            self.partition_clock = Self::repair_access(m.access, next)?;
             p.attempt = self.partition_clock;
             m.part = Some(Repair {
                 part: p,

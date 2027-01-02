@@ -27,7 +27,7 @@ mod journal;
 mod ready;
 mod runtime;
 mod store;
-pub(super) use broker::Broker;
+pub(super) use broker::{Broker, Change};
 pub(super) use runtime::Runtime;
 use store::{Store, now_ms};
 
@@ -50,8 +50,8 @@ pub(super) struct Start {
 type Key = (SocketAddr, u64);
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
-struct Meta {
-    key: Key,
+pub(super) struct Meta {
+    pub key: Key,
     slot: usize,
     partition: usize,
     client: SocketAddr,

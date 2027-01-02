@@ -152,6 +152,7 @@ mod suite {
         listen: SocketAddr,
         request: bool,
         timeouts: Timeouts,
+        upgraded: bool,
         generation: u64,
         active: Vec<u32>,
     }
@@ -225,6 +226,7 @@ mod suite {
                 request,
                 timeouts,
                 generation: 1,
+                upgraded: false,
                 active: Vec::new(),
             };
             master.wait_active(workers, false);
@@ -386,7 +388,14 @@ mod suite {
             assert_eq!(event.from_client, from_client);
             assert_eq!(event.generation, self.generation);
             assert!(self.active.contains(&event.pid), "{event:?}");
-            assert_eq!(event.decision, if self.generation == 1 { 1 } else { 2 });
+            assert_eq!(
+                event.decision,
+                if self.generation == 1 && !self.upgraded {
+                    1
+                } else {
+                    2
+                }
+            );
             assert_eq!(event.flow.local, self.listen);
             event
         }
@@ -449,7 +458,11 @@ mod suite {
             let mut expected = payload.to_vec();
             if master.request {
                 assert_eq!(wire, &payload[..1]);
-                expected.push(if master.generation == 1 { 1 } else { 2 });
+                expected.push(if master.generation == 1 && !master.upgraded {
+                    1
+                } else {
+                    2
+                });
             } else {
                 assert_eq!(wire, payload);
             }
@@ -511,6 +524,164 @@ mod suite {
             assert_eq!(inodes(first.source), original);
         }
         fs::write(master.dir.join("release"), []).unwrap();
+        master.stop();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cancelled_binary_upgrade() {
+        use socket2::{Domain, SockAddr, Socket, Type};
+        use std::{io::Read, os::unix::fs::MetadataExt};
+
+        let (a, b) = (socket(), socket());
+        let mut master = Master::start(true, &a, NORMAL);
+        let mut stream = Client::new();
+        let pending = stream.send(&master, &a, &[1, 144]);
+        let owner = stream.owner;
+        let pid = master.child.id();
+        wait("registered before simulated upgrade", || {
+            process::status(&master.pid())
+                .unwrap()
+                .managed_udp
+                .unwrap()
+                .registered_sessions
+                == 1
+        });
+        // Receive all descriptors, then abandon the transaction after the
+        // freeze and lock. Discard SCM_RIGHTS records in the kernel.
+        let file = fs::metadata(master.pid()).unwrap();
+        let socket = Socket::new(Domain::UNIX, Type::SEQPACKET, None).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let name = format!("\0maia-upgrade-v1/{pid}/{}/{}", file.dev(), file.ino());
+        socket.connect(&SockAddr::unix(name).unwrap()).unwrap();
+        let recv = || {
+            let mut header = [0; 4];
+            assert_eq!((&socket).read(&mut header).unwrap(), 4);
+            assert_eq!(&header[..3], b"MU\x01");
+            header[3]
+        };
+        assert_eq!(recv(), 0);
+        socket.send(b"MU\x01\x01").unwrap();
+        assert_eq!(recv(), 14);
+        for _ in 0..8 {
+            assert_eq!(recv(), 16);
+        }
+        assert_eq!(recv(), 17); // connected session
+        assert_eq!(recv(), 3);
+        socket.send(b"MU\x01\x124").unwrap(); // ManagedActivated(4)
+        for _ in 0..5 {
+            assert_eq!(recv(), 17); // four standby leases and Seal
+        }
+        assert_eq!(recv(), 5);
+        drop(socket);
+        master.wait_active(4, false);
+        assert_eq!(process::status(&master.pid()).unwrap().master_pid, pid);
+        stream.reply(&master, &a, &pending);
+        stream.exchange(&master, &a, &[2, 26]);
+        assert_eq!(stream.owner, owner);
+        fs::write(master.dir.join("release"), []).unwrap();
+        master.reload(2, &b);
+        stream.exchange(&master, &a, &[3, 82]);
+        master.stop();
+    }
+
+    fn binary_upgrade(request: bool) {
+        let (a, b) = (socket(), socket());
+        let mut master = Master::start(request, &a, NORMAL);
+        fs::write(master.dir.join("release"), []).unwrap();
+        let mut stream = Client::new();
+        let first = stream.send(&master, &a, &[1, 155]);
+        #[cfg(target_os = "linux")]
+        let original = inodes(first.source);
+        // An equal-size zone is insufficient: the whole plan must match.
+        config(
+            &master.dir,
+            4,
+            master.listen,
+            b.local_addr().unwrap(),
+            request,
+            2,
+            Timeouts {
+                idle_ms: NORMAL.idle_ms - 1,
+                ..NORMAL
+            },
+        );
+        let rejected = Command::new(std::env::current_exe().unwrap())
+            .arg("--upgrade")
+            .current_dir(&*master.dir)
+            .output()
+            .unwrap();
+        assert!(!rejected.status.success());
+        let reason = String::from_utf8_lossy(&rejected.stderr);
+        assert!(reason.contains("unexpected UDP listener"), "{reason}");
+        master.wait_active(4, false);
+        let mut late = Client::new();
+        let mut pending = None;
+        for workers in [2, 8] {
+            if workers == 2 {
+                fs::write(master.dir.join("hold-upgrade"), []).unwrap();
+            }
+            master.configure_next(workers, &b);
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            #[cfg(target_os = "linux")]
+            cmd.process_group(0);
+            let mut successor = cmd
+                .arg("--upgrade")
+                .current_dir(&*master.dir)
+                .spawn()
+                .unwrap();
+            if workers == 2 {
+                wait("snapshot installed before activation", || {
+                    assert!(
+                        successor.try_wait().unwrap().is_none(),
+                        "successor startup failed"
+                    );
+                    master.dir.join("snapshot-loaded").exists()
+                });
+                // New registrations must arrive as deltas after the pre-fork snapshot.
+                pending = Some(late.send(&master, &a, &[1, 201]));
+                fs::remove_file(master.dir.join("hold-upgrade")).unwrap();
+            }
+            let mut old = std::mem::replace(&mut master.child, successor);
+            wait("managed UDP binary upgrade", || {
+                if let Some(exit) = master.child.try_wait().unwrap() {
+                    cleanup::reap(&mut old);
+                    panic!("managed UDP successor exited: {exit}");
+                }
+                old.try_wait().unwrap().is_some_and(|exit| {
+                    assert!(exit.success());
+                    true
+                })
+            });
+            master.upgraded = true;
+            master.wait_active(workers, false);
+            assert_eq!(
+                process::status(&master.pid())
+                    .unwrap()
+                    .managed_udp
+                    .unwrap()
+                    .registered_sessions,
+                2
+            );
+        }
+        late.reply(&master, &a, pending.as_ref().unwrap());
+        late.exchange(&master, &a, &[2, 202]);
+        // The response belongs to an operation submitted before both upgrades.
+        stream.reply(&master, &a, &first);
+        stream.exchange(&master, &a, &[2, 78]);
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(original.len(), 1);
+            assert_eq!(inodes(first.source), original);
+            master.replace_owner(*original.first().unwrap());
+            stream.exchange(&master, &a, &[3, 99]);
+        }
+        let mut fresh = Client::new();
+        fresh.exchange(&master, &b, &[1, 22]);
+        master.reload(4, &b);
+        stream.exchange(&master, &a, &[4, 91]);
+        fresh.exchange(&master, &b, &[2, 11]);
         master.stop();
     }
 
@@ -1083,10 +1254,16 @@ mod suite {
     mod repairs;
 
     pub(super) fn run() {
-        if std::env::args().nth(1).as_deref() == Some("--master") {
+        let arg = std::env::args().nth(1);
+        if matches!(arg.as_deref(), Some("--master" | "--upgrade")) {
             let mut registry = Registry::new();
             registry.register(Arc::new(Probe::default())).unwrap();
-            process::run(Path::new("maia.toml"), registry).unwrap();
+            if arg.as_deref() == Some("--upgrade") {
+                process::upgrade(Path::new("maia.toml"), Path::new("aeg-maia.pid"), registry)
+                    .unwrap();
+            } else {
+                process::run(Path::new("maia.toml"), registry).unwrap();
+            }
             return;
         }
         // SAFETY: only the standalone test parent adopts orphaned workers.
@@ -1095,6 +1272,10 @@ mod suite {
             unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
             0
         );
+        #[cfg(target_os = "linux")]
+        cancelled_binary_upgrade();
+        binary_upgrade(false);
+        binary_upgrade(true);
         repairs::partition(false);
         repairs::partition(true);
         #[cfg(target_os = "linux")]

@@ -5,7 +5,13 @@
 mod benchmark;
 #[cfg(target_os = "linux")]
 mod snapshot;
-use super::{Cache, Key, Target, disk, flight::Leader, freshness, shared::Epochs};
+use super::{
+    Cache, Key, Target, disk,
+    flight::Leader,
+    freshness,
+    hot::{Lease, Publication},
+    shared::Epochs,
+};
 use crate::types::{
     MAX_HEADERS, MAX_RESPONSE_HEADER_BYTES, current_http_date, forbidden_response_header, is_token,
     valid_h2_h3_field,
@@ -168,7 +174,7 @@ struct Fill {
     // The timer can end a flight even when its reader is parked. Return
     // leaders to callers so wakers always run after releasing the state lock.
     leader: Option<Leader>,
-    write_disk: bool,
+    write_shared: bool,
     stored: SystemTime,
     deadline: Instant,
     #[cfg(target_os = "linux")]
@@ -390,7 +396,14 @@ impl Cache {
     pub(crate) fn start(self: &Arc<Self>, worker: &crate::ExchangeContext) {
         if let Some(disk) = &self.disk {
             disk.start(worker);
-            self.disk_scope.get_or_init(|| self.namespace(worker));
+        }
+        if self.disk.is_none() || self.options.coalesce {
+            if let Some(hot) = &worker.cache_hot {
+                let _ = self.hot.set(hot.clone());
+            }
+        }
+        if self.disk.is_some() || self.hot.get().is_some() {
+            self.scope.get_or_init(|| self.namespace(worker));
         }
         let _ = self.refreshes.set(Arc::downgrade(&worker.cache_refreshes));
         let mut state = self.lock();
@@ -510,12 +523,26 @@ impl Cache {
 
     pub(super) fn invalidate(&self, target: Target) {
         let mut finished = Vec::new();
-        Self::invalidate_locked(&mut self.lock(), target, &mut finished);
+        Self::invalidate_locked(&mut self.lock(), target, &mut finished, None);
     }
 
-    fn invalidate_locked(state: &mut State, target: Target, finished: &mut Vec<Leader>) {
+    fn invalidate_locked(
+        state: &mut State,
+        target: Target,
+        finished: &mut Vec<Leader>,
+        lease: Option<&Lease>,
+    ) {
         if let Some(epochs) = &state.epochs {
-            epochs.invalidate(&target, &state.endpoints);
+            // A late 404 must not revoke a successor's fresh response.
+            // Fence only the epoch update, never local eviction or wakeups.
+            let advance = || epochs.invalidate(&target, &state.endpoints);
+            if let Some(lease) = lease {
+                if !lease.if_current(advance) {
+                    return;
+                }
+            } else {
+                advance();
+            }
         } else {
             let index = usize::from(target[0]) % state.generations.len();
             state.generations[index] = state.generations[index].wrapping_add(1);
@@ -547,6 +574,10 @@ enum Storage {
 }
 
 impl Miss {
+    pub(super) fn current(&self) -> bool {
+        self.generation == self.cache.lock().generation(self.key.0)
+    }
+
     // Re-read both the epoch and the clock at the point where stale data
     // would be served. The origin may have spent seconds waiting for I/O.
     pub(super) fn stale_reply(&self, refresh: bool) -> Option<Reply> {
@@ -626,11 +657,25 @@ impl Miss {
                 .get(&self.key)
                 .is_none_or(|ready| ready.entry.expires <= self.started)
         {
-            Cache::invalidate_locked(&mut state, self.key.0, &mut finished);
+            let lease = self
+                .leader
+                .as_ref()
+                .and_then(|leader| leader.shared.as_ref());
+            Cache::invalidate_locked(&mut state, self.key.0, &mut finished, lease);
         }
     }
 
     pub(super) fn restore(&mut self, record: disk::Record) {
+        // An asynchronous disk lookup can return after another worker
+        // took over this flight and replaced the old file.
+        if self
+            .leader
+            .as_ref()
+            .and_then(|leader| leader.shared.as_ref())
+            .is_some_and(|lease| !lease.current())
+        {
+            return;
+        }
         if let Some(slot) = self.admit(
             &record.headers,
             Some(record.body.len() as u64),
@@ -674,6 +719,19 @@ impl Miss {
         disk: Option<&disk::Record>,
     ) -> Option<Reservation> {
         let options = &self.cache.options;
+        if storage != Storage::Inline
+            && disk.is_none()
+            && options.coalesce
+            && self.cache.hot.get().is_some()
+            && self
+                .leader
+                .as_ref()
+                .is_none_or(|leader| leader.shared.is_none())
+        {
+            // A timeout or a full directory permits an independent fetch.
+            // Without a lease it cannot supersede another worker's result.
+            return None;
+        }
         let capacity = usize::try_from(length.unwrap_or(0)).ok()?;
         let max_fields = MAX_HEADERS - 6 + usize::from(disk.is_some());
         let max_bytes = MAX_RESPONSE_HEADER_BYTES - 544 + 48 * usize::from(disk.is_some());
@@ -805,6 +863,7 @@ impl Miss {
             if storage == Storage::Native
                 && capacity >= snapshot::MIN_SIZE
                 && self.cache.disk.is_none()
+                && !self.cache.hot.get().is_some_and(|hot| hot.fits(capacity))
             {
                 snapshot = Some(snapshot::Snapshot::new()?);
             }
@@ -830,9 +889,9 @@ impl Miss {
                 } else {
                     self.leader.take()
                 },
-                write_disk: disk.is_none()
+                write_shared: disk.is_none()
                     && storage != Storage::Inline
-                    && self.cache.disk.is_some(),
+                    && (self.cache.disk.is_some() || self.cache.hot.get().is_some()),
                 stored,
                 generation: self.generation,
                 deadline,
@@ -977,14 +1036,16 @@ impl State {
         if self.pending[key].generation != self.generation(key.0) {
             return self.cancel(key);
         }
-        let fill = self.pending.remove(key).unwrap();
+        let mut fill = self.pending.remove(key).unwrap();
         self.deadlines.remove(&(fill.deadline, key.clone(), true));
-        self.remove(key);
-        self.trim_variants(key.0);
-        let order = self.next();
         let unused = fill.bytes.capacity() - fill.bytes.len();
         let body = body.unwrap_or_else(|| {
-            if cache.disk.is_some() {
+            if cache.disk.is_some()
+                || cache
+                    .hot
+                    .get()
+                    .is_some_and(|hot| hot.fits(fill.bytes.len()))
+            {
                 Body::Shared(fill.bytes.into())
             } else {
                 Body::Streamed(fill.bytes.into_boxed_slice())
@@ -992,11 +1053,6 @@ impl State {
         });
         if unused > 0 {
             self.bytes.fetch_sub(unused, Relaxed);
-        }
-        // Commit a slot replacement only once the body is complete.
-        if self.ready.len() >= cache.options.max_entries {
-            let key = **self.lru.peek(self.lru.lru().unwrap());
-            self.remove(&key);
         }
         let entry = Arc::new(Entry {
             headers: fill.headers,
@@ -1010,24 +1066,55 @@ impl State {
             budget: self.bytes.clone(),
             charge: fill.charge - unused,
         });
-        if fill.write_disk {
-            if let (Some(disk), Some(id), Body::Shared(bytes) | Body::Buffered(bytes)) = (
-                &cache.disk,
-                cache.disk_id(**key, fill.generation),
-                &entry.body,
-            ) {
-                disk.write(
-                    id,
-                    disk::Record {
-                        headers: entry.headers.clone(),
-                        body: bytes.clone(),
-                        stored: fill.stored,
-                        age: entry.age,
-                        lifetime: entry.expires - entry.received,
-                        retention: entry.deadline() - entry.received,
-                    },
-                );
+        if fill.write_shared {
+            let lease = fill.leader.as_mut().and_then(|leader| leader.shared.take());
+            if let (Some(id), Body::Shared(bytes) | Body::Buffered(bytes)) =
+                (cache.shared_id(**key, fill.generation), &entry.body)
+            {
+                let record = disk::Record {
+                    headers: entry.headers.clone(),
+                    body: bytes.clone(),
+                    stored: fill.stored,
+                    age: entry.age,
+                    lifetime: entry.expires - entry.received,
+                    retention: entry.deadline() - entry.received,
+                };
+                let mut unconfirmed = false;
+                if let Some(hot) = cache.hot.get() {
+                    match hot.publish(id, lease.as_ref(), &record, entry.expires) {
+                        Publication::Superseded => return fill.leader,
+                        Publication::Busy => unconfirmed = lease.is_some(),
+                        Publication::Current => {}
+                    }
+                }
+                if let Some(disk) = &cache.disk {
+                    disk.write_with_lease(id, record, lease);
+                } else if let (true, Some(timers), Some(lease)) = (unconfirmed, &self.timers, lease)
+                {
+                    // Another worker may be copying a large response. Keep
+                    // this entry charged and retry once outside the read turn
+                    // before releasing a potentially still-useful flight.
+                    let hot = cache.hot.get().unwrap().clone();
+                    let entry = entry.clone();
+                    let _ = timers.schedule_once(Duration::from_millis(1), move |_| {
+                        hot.publish(id, Some(&lease), &record, entry.expires);
+                    });
+                }
+                if unconfirmed {
+                    return fill.leader;
+                }
+            } else if lease.is_some_and(|lease| !lease.current()) {
+                return fill.leader;
             }
+        }
+        // Do not install a superseded response locally, even on the worker
+        // that served its original client. Keep any existing victim intact.
+        self.remove(key);
+        self.trim_variants(key.0);
+        let order = self.next();
+        if self.ready.len() >= cache.options.max_entries {
+            let key = **self.lru.peek(self.lru.lru().unwrap());
+            self.remove(&key);
         }
         self.deadlines
             .insert((entry.deadline(), key.clone(), false));

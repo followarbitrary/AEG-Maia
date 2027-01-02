@@ -67,6 +67,7 @@ fn assembled_cli_preserves_help_and_example_checks() {
     assert!(usage.contains("--json"));
     assert!(usage.contains("reload-if-changed"));
     assert!(usage.contains("reopen"));
+    assert!(usage.contains("Compatible upgrades retain shared memory"));
     let path = examples().join("maia.toml");
     let result = invoke(&["check", "-c", path.to_str().unwrap()]);
     assert!(result.status.success(), "{result:?}");

@@ -157,6 +157,8 @@ impl SharedMemory {
         // Zero bytes are valid initial AtomicBool(false) and AtomicU32/U64(0)
         // representations. Never initialize again when attaching new workers.
         let shared = Self {
+            generation_base: 0,
+            declared: Default::default(),
             inner: Arc::new(Mapping {
                 mapping,
                 native: Handles {

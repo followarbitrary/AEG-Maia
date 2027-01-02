@@ -76,7 +76,7 @@ fn h2_limited_runtime(settings: &str) -> Runtime {
 // The first access log identifies the worker after it released the accept
 // mutex. Keep it stopped only while the second worker accepts a new socket.
 fn on_other_worker<T>(runtime: &Runtime, pid: i32, operation: impl FnOnce(&Runtime) -> T) -> T {
-    signal_worker(runtime, pid, libc::SIGSTOP);
+    runtime.master.signal_worker(pid, libc::SIGSTOP);
     poll("HTTP/2 worker stopped", || {
         let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
         status
@@ -85,7 +85,7 @@ fn on_other_worker<T>(runtime: &Runtime, pid: i32, operation: impl FnOnce(&Runti
             .then_some(())
     });
     let result = operation(runtime);
-    signal_worker(runtime, pid, libc::SIGCONT);
+    runtime.master.signal_worker(pid, libc::SIGCONT);
     result
 }
 
@@ -226,7 +226,7 @@ fn check_worker_death(restart: bool) {
     if restart {
         replace_worker(&mut runtime, slot, pid);
     } else {
-        signal_worker(&runtime, pid, libc::SIGKILL);
+        runtime.master.signal_worker(pid, libc::SIGKILL);
         runtime.wait_log(&format!(
             "master: restart limit exhausted slot={slot} generation=1"
         ));
@@ -283,6 +283,137 @@ fn finish_draining(runtime: &mut Runtime, mut client: Client) {
     // The peer can observe FIN before the connection's lease is dropped.
     // Access logging happens after the worker has finished its HTTP tick.
     runtime.wait_log(response.header("x-request-id"));
+}
+
+#[test]
+fn binary_upgrade_preserves_connection_and_buffer_charges_until_old_requests_finish() {
+    let mut runtime = buffered_runtime(true);
+    let [mut large, mut small] = worker_clients(&mut runtime);
+    assert_eq!(start_upload(&mut large), 100);
+    hold_upload(&mut small, "");
+    let mut previous = runtime.upgrade();
+    assert_at_capacity(&runtime);
+
+    // Releasing one slot permits a connection, but not another large head.
+    finish_draining(&mut runtime, small);
+    let (mut fresh, _) = local_request(&runtime);
+    assert_eq!(start_upload(&mut fresh), 503);
+    fresh.assert_closed();
+    finish_draining(&mut runtime, large);
+    assert!(previous.wait().success());
+
+    let mut next = runtime.connect();
+    assert_eq!(start_upload(&mut next), 100);
+    let (_other, _) = local_request(&runtime);
+    assert_at_capacity(&runtime);
+    next.send("x");
+    assert_eq!(next.response(false).status, 202);
+    runtime.stop();
+}
+
+#[test]
+fn binary_upgrade_rejects_incompatible_layout_without_losing_live_charges() {
+    let mut runtime = limited_runtime("max_connections = 1\nmax_connections_per_ip = 1");
+    let mut client = runtime.connect();
+    hold_upload(&mut client, "");
+    let previous = fs::read_to_string(runtime.directory.0.join("http.toml")).unwrap();
+    runtime.write_config(&previous.replace("[memory]", "[memory]\nregion_bytes = 2097152"));
+    let mut candidate = runtime.successor();
+    let status = poll("incompatible upgrade rejection", || {
+        assert!(!runtime.logs().contains("master: binary upgrade committed"));
+        candidate.child.try_wait().unwrap()
+    });
+    runtime.master.assert_running();
+    assert!(!status.success());
+    assert!(
+        candidate
+            .logs()
+            .contains("incompatible shared memory layout")
+    );
+    assert_at_capacity(&runtime);
+    client.send("x");
+    assert_eq!(client.response(false).status, 202);
+    client.send("GET /health HTTP/1.1\r\nHost: edge.test\r\n\r\n");
+    assert_eq!(client.response(false).body, b"ok\n");
+    runtime.stop();
+}
+
+#[test]
+fn binary_upgrade_reclaims_charges_when_a_draining_worker_dies() {
+    let mut runtime = limited_runtime("max_connections = 1\nmax_connections_per_ip = 1");
+    let (mut old, id) = local_request(&runtime);
+    let (_, pid) = worker_id(&mut runtime, &id);
+    hold_upload(&mut old, "");
+    let mut previous = runtime.upgrade();
+    assert_at_capacity(&runtime);
+    previous.signal_worker(pid, libc::SIGKILL);
+    old.assert_closed();
+    runtime.wait_log(&format!(" pid={pid} status={}|", libc::SIGKILL));
+    let mut next = wait_for_admission(&runtime, "release of the dead predecessor's slot");
+    next.send("GET / HTTP/1.1\r\nHost: edge.test\r\n\r\n");
+    assert_eq!(next.response(false).status, 200);
+    assert_at_capacity(&runtime);
+    previous.wait();
+    runtime.stop();
+}
+
+#[test]
+fn binary_upgrade_reclaims_charges_when_the_draining_master_dies() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let mut runtime = buffered_runtime(true);
+    let mut old = runtime.connect();
+    assert_eq!(start_upload(&mut old), 100);
+    let mut previous = runtime.upgrade();
+    let (mut survivor, _) = local_request(&runtime);
+    assert_at_capacity(&runtime);
+
+    // Kill only the old supervisor. Its worker dies via PDEATHSIG without
+    // a waitpid notification from that supervisor to the shared directory.
+    previous.signal(libc::SIGKILL);
+    assert_eq!(previous.wait().signal(), Some(libc::SIGKILL));
+    old.assert_closed();
+
+    // Recover the dead worker's TCP, IP and buffer charges while the
+    // successor's existing connection still occupies the other slot.
+    let mut next = wait_for_admission(&runtime, "release of the orphaned worker's slot");
+    assert_eq!(start_upload(&mut next), 100);
+    assert_at_capacity(&runtime);
+    next.send("x");
+    assert_eq!(next.response(false).status, 202);
+    survivor.send("GET /health HTTP/1.1\r\nHost: edge.test\r\n\r\n");
+    assert_eq!(survivor.response(false).body, b"ok\n");
+    runtime.stop();
+}
+
+#[test]
+fn binary_upgrade_shares_forwarded_ip_charges_in_both_directions() {
+    let mut runtime = limited_runtime(
+        "max_connections = 8\nmax_connections_per_ip = 1\ntrusted_proxies = ['127.0.0.1']",
+    );
+    let [mut uploading, mut incomplete] = worker_clients(&mut runtime);
+    hold_upload(&mut uploading, "X-Forwarded-For: 192.0.2.1\r\n");
+    let forwarded = "X-Forwarded-For: 192.0.2.2\r\n";
+    incomplete.send(&format!(
+        "GET /health HTTP/1.1\r\nHost: edge.test\r\n{forwarded}"
+    ));
+    incomplete.assert_no_response_yet();
+    let mut previous = runtime.upgrade();
+    let request = "GET / HTTP/1.1\r\nHost: edge.test\r\nX-Forwarded-For: 192.0.2.1\r\nConnection: close\r\n\r\n";
+    assert_eq!(runtime.exchange(request, false).status, 503);
+
+    // The predecessor must also see a lease acquired after the handoff.
+    let mut new = runtime.connect();
+    hold_upload(&mut new, forwarded);
+    incomplete.send("\r\n");
+    assert_eq!(incomplete.response(false).status, 503);
+    incomplete.assert_closed();
+    finish_draining(&mut runtime, uploading);
+    assert!(previous.wait().success());
+    assert_eq!(runtime.exchange(request, false).status, 200);
+    new.send("x");
+    assert_eq!(new.response(false).status, 202);
+    runtime.stop();
 }
 
 #[test]
@@ -422,7 +553,7 @@ fn reload_counts_forwarded_clients_and_reclaims_a_killed_draining_worker() {
             .status,
         200
     );
-    signal_worker(&runtime, pid, libc::SIGKILL);
+    runtime.master.signal_worker(pid, libc::SIGKILL);
     old.assert_closed();
     runtime.wait_log(&format!(" pid={pid} status={}|", libc::SIGKILL));
     poll(

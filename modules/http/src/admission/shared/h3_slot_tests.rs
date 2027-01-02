@@ -17,17 +17,8 @@ fn setup() -> (Arc<SharedMemory>, HttpConfig, Admission, Admission) {
     let mut spec = region(&config, bytes).unwrap();
     spec.name = NAME.into();
     let memory = Arc::new(SharedMemory::create_with_regions(4096 + bytes, &[spec]).unwrap());
-    let hash = RandomState::new();
     let worker = |slot, incarnation| {
-        let w = Admission::shared(
-            memory.clone(),
-            &config,
-            CAPACITY,
-            hash.clone(),
-            slot,
-            incarnation,
-        )
-        .unwrap();
+        let w = Admission::shared(memory.clone(), &config, CAPACITY, slot, incarnation).unwrap();
         w.begin_turn(Arc::default(), 2).unwrap();
         w
     };

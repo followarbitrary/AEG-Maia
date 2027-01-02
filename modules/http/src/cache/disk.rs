@@ -2,7 +2,7 @@
 //! touches the filesystem. A busy queue or an I/O failure is a cache miss.
 
 mod directory;
-mod record;
+pub(super) mod record;
 #[cfg(test)]
 mod tests;
 
@@ -129,14 +129,28 @@ impl Disk {
         Some(job)
     }
 
+    #[cfg(test)]
     pub(super) fn write(&self, id: Id, record: Record) {
+        self.write_with_lease(id, record, None);
+    }
+
+    pub(super) fn write_with_lease(
+        &self,
+        id: Id,
+        record: Record,
+        lease: Option<super::hot::Lease>,
+    ) {
         let (Some(pool), Some(charge)) = (self.pool(), Charge::reserve(record.body.len())) else {
             return;
         };
         let directory = self.directory.clone();
         let _ = pool.jobs.try_send(Box::new(move || {
             let _charge = charge;
-            directory.write(id, &record);
+            // A queued writer may have lost its lease to a new leader.
+            directory.write_if_current(id, &record, || {
+                lease.as_ref().is_none_or(super::hot::Lease::current)
+            });
+            drop(lease); // Keep followers parked through atomic rename.
         }));
     }
 }

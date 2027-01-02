@@ -8,21 +8,23 @@
 | --- | --- |
 | 配置检查 | `Module::shared_zones` 纯声明。Registry 按注册和声明顺序加上 `module::` 前缀，拒绝重复名字。计划还保留模块名的字节长度，`ZoneSpec::owner()` 可取回所属模块。Linux 和 Windows 计算原生对齐、锁和容量。macOS 可检查模块声明，原生映射 API 返回 Unsupported。 |
 | 首次启动 | Master 在创建 Worker 前完成整块映射、锁、零值根、随机种子和 Slab 目录的初始化。最后以 Release 发布所有区域头的 ready 标志。任何可失败步骤出错都释放这次创建的资源。只有创建成功后才启动 Worker。 |
-| Worker 启动或补拉 | Linux 单线程 Master 在无本进程持锁者时 fork，Worker 继承匿名 MAP_SHARED 映射。Windows 同一可执行程序的 Worker 使用 Init 快照重算计划，按命名空间重开分页文件映射和内核互斥量。挂接时用 Acquire 检查头，不重建锁。 |
+| Worker 启动或补拉 | Linux 单线程 Master 在无本进程持锁者时 fork，Worker 继承 memfd 的 MAP_SHARED 视图，关闭用于交接的描述符。Windows 同一可执行程序的 Worker 使用 Init 快照重算计划，按命名空间重开分页文件映射和内核互斥量。挂接时用 Acquire 检查头，不重建锁。 |
 | 平滑 reload | Master 比较预算、完整的有序计划和区头。模块或名称、容量、类型、版本、分片数、关键参数、根长度或键语义变化均拒绝。预检通过后启动候选代，待其就绪再接流量，新旧 Worker 同步读写同一映射。失败回收候选，原代继续服务。 |
-| 二进制热升级 | 新 Master 按新配置创建独立映射，可更换布局。原 Worker 使用旧映射完成排空。两个 Master 分别计算连接和缓冲用量。 |
-| 退出 | Master 记录已确认退出的 slot 和 incarnation，发 RemovePeer，并为补拉进程提供退出快照。HTTP 只归还已退出实例的租约和负载。进程退出通知不操作共享锁。每进程最后一个句柄或守卫释放本进程视图，进程退出由 OS 兜底。Master 保留句柄直到子进程回收完毕。最后一个使用者退出后由内核释放资源。 |
+| 二进制热升级 | Linux 经 SCM_RIGHTS 传递已封定长度的 memfd，Windows 传递原映射和互斥量的命名空间。新 Master 用本地声明计算物理布局，核对预算、原生 ABI、布局摘要及区域头，直接挂接。校验失败则取消交接。旧 Worker 排空期间仍计入连接和缓冲总量。 |
+| 退出 | Master 在确认子进程退出后更新共享退出目录，并向本地 Worker 发 RemovePeer。HTTP 只归还已退出实例的租约和负载。进程退出通知不操作共享锁。每进程最后一个句柄或守卫释放本进程视图，进程退出由 OS 兜底。Master 保留句柄直到子进程回收完毕。最后一个使用者退出后由内核释放资源。 |
 
-同一 Master 在 reload 时拒绝不兼容的计划，不复制或就地改写旧布局。候选 Worker 已经执行的业务写入不会由 Core 做全局回滚。模块必须保证启动操作可重复，先检查空间再发布，按实例归还临时资源。HTTP 为有效配置不同的上游组分配独立记录。保留组、活跃连接、IP 限额、缓冲占用、健康状态、调度权重和最少连接计数沿用现有规则。运行中调限额不会重置已有租约。进程内的连接、回调、定时器、Rust 所有权和 HTTP 缓存响应不进入这块映射。
+reload 和带映射交接的 upgrade 都拒绝不兼容的计划，不复制或就地改写旧布局。候选 Worker 已经执行的业务写入不会由 Core 做全局回滚。模块必须保证启动操作可重复，先检查空间再发布，按实例归还临时资源。HTTP 为有效配置不同的上游组分配独立记录。保留组、活跃连接、IP 限额、缓冲占用、健康状态、调度权重和最少连接计数沿用现有规则。运行中调限额不会重置已有租约。进程内的连接、回调、定时器、Rust 所有权和本地 LRU 不进入映射。
 
-[HTTP 缓存失效计数器](../modules/http/src/cache/shared.rs)放在原子区 `http::cache_epochs`。目标摘要包含明文或 TLS、Host 和 URI，同一目标的响应变体共用版本。独立路由按监听端点和目标摘要选槽，TCP 与 UDP 分别计数。默认路由覆盖所有继承端点，另保留模块级槽，以便全部换址后仍能跨代失效。写请求先递增相关计数器，再按目标摘要发布变更通知。其他 Worker 在查找和填充时核对计数器之和。涉及多个计数器时，Worker 在发布前先读取变更通知，再校验完整版本。未过期的内存副本在通知值未变时可跳过逐端点检查。缓存未命中、过期和回填仍需核对完整版本。其他独立监听对同一目标的写入会触发复查，只有相关计数器变化才会使该副本失效。这样，reload 前后同一端点在不同路由表间切换时，旧 Worker 完成的写请求仍能撤销新缓存。同槽的其他目标也可能失效。槽数为 `clamp(floor(region_bytes / 256), 1, 65536)`，每槽 8 字节，默认 4096 槽。计数器在 reload 与补拉时保留。新 master 使用独立映射，磁盘缓存的命名空间随映射更换。
+[HTTP 缓存失效计数器](../modules/http/src/cache/shared.rs)放在原子区 `http::cache_epochs`。目标摘要包含明文或 TLS、Host 和 URI，同一目标的响应变体共用版本。独立路由按监听端点和目标摘要选槽，TCP 与 UDP 分别计数。默认路由覆盖所有继承端点，另保留模块级槽，以便全部换址后仍能跨代失效。写请求先递增相关计数器，再按目标摘要发布变更通知。其他 Worker 在查找和填充时核对计数器之和。涉及多个计数器时，Worker 在发布前先读取变更通知，再校验完整版本。未过期的内存副本在通知值未变时可跳过逐端点检查。缓存未命中、过期和回填仍需核对完整版本。其他独立监听对同一目标的写入会触发复查，只有相关计数器变化才会使该副本失效。这样，reload 前后同一端点在不同路由表间切换时，旧 Worker 完成的写请求仍能撤销新缓存。同槽的其他目标也可能失效。槽数为 `clamp(floor(region_bytes / 256), 1, 65536)`，每槽 8 字节，默认 4096 槽。计数器在 reload 与补拉时保留。只要沿用共享映射，兼容配置下的磁盘和共享响应仍可复用。
+
+[HTTP 共享缓存区](../modules/http/src/cache/hot.rs) `http::cache_hot` 使用定长目录和有界环形区，保存回源登记和完整响应记录。只有本地未命中才查目录。读者检查完整键、逻辑偏移、过期时间和记录校验和，再通过本地缓存准入和写入版本校验。持锁进程死亡时清空可重建的目录，保留令牌序号。回源期间不持锁，持有者退出或租期届满后可接手。参见 [HTTP 容量规划](../modules/http/README.md#http-容量规划)。
 
 ## 布局与偏移
 
 ```text
 Master mapping
 ├─ Accept Mutex
-├─ Zone[0..N)  按声明顺序
+├─ Zone[0..N)  普通声明区、Core 退出目录和统计槽
 │  ├─ Header (96 B)
 │  │  ready | MAIAZN01 | identity | version | bytes/shard | root_offset
 │  │  stride | shards | compatibility | parameter | layout | seed
@@ -35,7 +37,11 @@ Master mapping
 └─ AtomicU64[0..]  原公共槽，0 是 Echo shared
 ```
 
-三种 payload 互斥。头部用本机固定宽度整数，仅面向同一程序、同一平台。identity 是种子、业务键标识、所属模块名长度和完整名称的摘要前 64 位，用于发现意外不匹配。Master 还逐项比较私有计划。偏移以私有计划为准，不能从待验证的数据计算裸指针。第 i 个分片根相对 Zone 头为 `root_offset + i × stride`。分片内的偏移从该根算起。单次检查覆盖下标、加乘溢出、区间和对齐。Header 的 layout 区分原始、原子和带根长度的 Slab。容量预算包含实际锁开销和填充。总长为 `shared_bytes + minimum_zone_bytes(plan) - minimum_zone_bytes([])`，增量须落在 `region_bytes` 内。
+三种 payload 互斥。头部使用本机固定宽度整数，升级双方必须兼容平台、锁 ABI 和区域格式。identity 是种子、业务键标识、所属模块名长度和完整名称的摘要前 64 位，用于发现意外不匹配。Master 还逐项比较私有计划。偏移以私有计划为准，不能从待验证的数据计算裸指针。第 i 个分片根相对 Zone 头为 `root_offset + i × stride`。分片内的偏移从该根算起。单次检查覆盖下标、加乘溢出、区间和对齐。Header 的 layout 区分原始、原子和带根长度的 Slab。容量预算包含实际锁开销和填充。模块预算按 `minimum_zone_bytes(声明计划) - minimum_zone_bytes([])` 计算，须落在 `region_bytes` 内。运行时总长为 `shared_bytes + minimum_zone_bytes(物理计划) - minimum_zone_bytes([])`。
+
+[Core](../src/process/ownership.rs) 另预留约 2 MiB，包含 132096 个进程槽、Master 序号、退出版本和 16 个独立统计槽。前 16 个没有额外键语义的标准 `Counter` 按模块名和区域名绑定统计槽，允许不同装配增减 Echo 等统计模块。模块看到的区域名称和顺序与声明一致，无法通过区域名访问 Core 的私有槽。新名称在升级提交后才永久绑定。正常回滚在候选 Worker 退出后清空并归还新槽。如果候选 Master 在清理前被强制终止，预留槽可能保留至映射销毁。可用槽耗尽时拒绝新增绑定。其余区域仍须按相同顺序声明并保持布局兼容。
+
+各 Master 分配互不重叠的进程序号范围。持有共享租约的模块使用 `ctx.peers.shared_slot(ctx.slot)` 和 `ctx.incarnation` 标识进程，使用 `ctx.peers.shared_reaped()` 核对已退出实例。目录只在监督进程确认退出后释放槽位。若原 Master 被强制杀死，其他 Master 按批检查跨进程租约的持有者。Linux 通过 pidfd 检查退出，内核不支持时退回进程存在性检查。Windows 使用零等待的进程句柄。每次归还前再次核对实例序号。PID 已被复用或无法确认退出时会推迟回收。跨 Master 发布数据时用 `ctx.shared.generation_id(ctx.generation)` 区分同号代。控制消息、peer 路由和状态查询仍使用原本的本地代号与槽位。
 
 原始字节只在 `RegionGuard::with_bytes` 的高阶生命周期闭包中有效。`read` 返回副本，`write` 复制输入，支持 1、2、4、8 字节对齐。Raw 模块自己制定记录发布、恢复和过期规则。只允许定长编码、整数、偏移和经过检查的句柄。禁止在共享布局存放普通指针、默认分配的 String、Vec、HashMap、Arc 和进程私有 Mutex。Atomic 区没有可变字节入口，`Region::atomic` 仅返回由映射生命周期约束的原子引用。原生指针和同步集中在 [memory.rs](../src/memory.rs) 和 [shared](../src/memory/shared/) 中。
 
@@ -106,7 +112,7 @@ fn reserve(ids: &Dict, key: &[u8]) -> Result<bool, Error> {
 
 1. 旧 `RegionSpec { name, bytes }`、`Module::shared_regions` 和单分片原始区 `try_region` 继续有效。新宿主使用 `Registry::zone_plan` 和 `SharedMemory::create_with_zones`。旧 `shared_plan` 与 `region_specs` 只展示名称和每片容量，不能从中重建类型和分片。无需变更 IPC 或新增配置节。
 2. 使用新装配执行 `aeg-maia check -c <配置路径>`。每个 Zone 多出 96 字节头，每片多 8 字节状态及可能的填充。紧预算配置须先增大 `memory.region_bytes` 并重新检查。HTTP 的容量也随预算变化。Echo 的 `module_shared` 现在每次回复都原子累加，原来的可选统计遇到锁忙会跳过。原 `shared` 计数槽保留，两次加法不构成事务。
-3. 保留旧二进制与匹配的配置。符合 [二进制热升级](../README.md#二进制热升级) 条件时，可用目标版本执行 `-s upgrade` 升级或回滚。否则需先排空并完整停止当前 Master，再启动目标版本。新 Master 总会建立独立映射，临时计数和健康状态从头开始。若同一 Master 拒绝了布局不兼容的 reload，恢复原配置即可，旧 Worker 继续服务。
+3. 保留旧二进制与匹配的配置。符合 [二进制热升级](../README.md#二进制热升级) 条件时，可用目标版本执行 `-s upgrade` 升级或回滚。否则需先排空并完整停止当前 Master，再启动目标版本。首次从无法传递映射的旧版升级时会记录警告并重新初始化共享区，后续兼容升级保留计数与健康状态。不支持新交接帧的旧版无法直接接手新程序。若同一 Master 拒绝了布局不兼容的 reload，恢复原配置即可，旧 Worker 继续服务。
 
 ## 验证
 

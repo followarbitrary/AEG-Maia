@@ -1,9 +1,10 @@
-//! Route-local response caching with master-wide invalidation.
+//! Route-local response caching with invalidation across workers sharing a mapping.
 //! Only enable on public routes. The handler may be skipped entirely on a hit.
 
 mod disk;
 mod flight;
 mod freshness;
+pub(crate) mod hot;
 mod refresh;
 pub(crate) use refresh::Refreshes;
 pub(crate) mod shared;
@@ -119,9 +120,9 @@ pub(crate) struct Cache {
     flights: flight::Flights,
     refreshes: OnceLock<Weak<Refreshes>>,
     disk: Option<disk::Disk>,
-    disk_scope: OnceLock<Target>,
-    route: (usize, usize),
-    listener_key: Option<Arc<str>>,
+    scope: OnceLock<Target>,
+    hot: OnceLock<Arc<hot::Hot>>,
+    route: Target,
 }
 
 impl Cache {
@@ -140,22 +141,22 @@ impl Cache {
         response_headers: Option<Arc<crate::response::HeaderRules>>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            route: (site, index),
+            route: scope.route(site, index),
             response_headers,
-            listener_key: scope.listener_key.clone(),
             flights: flight::Flights::default(),
             refreshes: OnceLock::new(),
             disk: options.disk_path.as_deref().map(|path| {
                 disk::Disk::new(path, options.disk_max_bytes, options.max_object_bytes)
             }),
-            disk_scope: OnceLock::new(),
+            scope: OnceLock::new(),
+            hot: OnceLock::new(),
             options: options.clone(),
             state: Mutex::new(State::default().with_endpoints(scope.endpoints.clone())),
         })
     }
 
     fn namespace(&self, worker: &ExchangeContext) -> Target {
-        // Never carry entries into a different master or configuration.
+        // Reuse only within the same mapping and matching route policy.
         // Standalone routers have no shared invalidation channel.
         use ring::rand::{SecureRandom, SystemRandom};
         let mut hash = Context::new(&SHA256);
@@ -168,19 +169,12 @@ impl Cache {
             |epochs| epochs.nonce(),
         );
         hash.update(&nonce);
-        hash.update(&worker.cache_generation.to_be_bytes());
-        hash.update(&self.route.0.to_be_bytes());
-        hash.update(&self.route.1.to_be_bytes());
-        // Two independent listeners can have the same site and route indices
-        // in the same generation and use the same disk directory.
-        if let Some(key) = &self.listener_key {
-            field(&mut hash, key);
-        }
+        hash.update(&self.route);
         hash.finish().as_ref().try_into().unwrap()
     }
 
-    fn disk_id(&self, key: Key, generation: u64) -> Option<Target> {
-        let scope = self.disk_scope.get()?;
+    fn shared_id(&self, key: Key, generation: u64) -> Option<Target> {
+        let scope = self.scope.get()?;
         let mut hash = Context::new(&SHA256);
         hash.update(scope);
         hash.update(&key.0);

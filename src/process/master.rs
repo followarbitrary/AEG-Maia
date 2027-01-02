@@ -373,10 +373,6 @@ impl Bindings {
         self.udp.get(&slot).map_or(0, Vec::len) + self.managed_udp.get(&slot).map_or(0, Vec::len)
     }
 
-    fn supports_udp_upgrade(&self) -> bool {
-        self.managed.is_empty() && self.plain_groups.is_empty()
-    }
-
     fn check_managed_reload(&self, next: &Self) -> Result<()> {
         if self.managed.len() != next.managed.len() {
             return Err("changing managed UDP listeners requires a master restart".into());
@@ -866,6 +862,7 @@ struct Master {
     poller: Poller,
     // Every generation and replacement worker uses this same mapping.
     shared: Arc<SharedMemory>,
+    backing: upgrade::Backing,
     next_health: Instant,
     reported_zones: std::collections::BTreeSet<(String, usize)>,
     listeners: BTreeMap<SocketAddr, TcpListener>,
@@ -910,18 +907,6 @@ pub(super) fn run(path: &Path, registry: Registry, upgrade_from: Option<&Path>) 
     let loaded = Config::load_with_sources(&path, &mut sources)?;
     let fingerprint = loaded.fingerprint;
     let (config, variables, tls) = crate::validate_loaded(loaded, &registry, &mut sources)?;
-    if upgrade_from.is_some()
-        && registry
-            .udp_receive_plan(&config)?
-            .iter()
-            .any(|(_, plan)| !plan.supports_upgrade())
-    {
-        // Reject before contacting the predecessor. The v1 listener exchange
-        // cannot convey queue purpose, managed sessions or source leases.
-        return Err(
-            "binary upgrade does not support managed or grouped plain UDP listeners".into(),
-        );
-    }
     let config = Arc::new(config);
     // Block control signals before the PID/lock becomes externally visible,
     // including slow log preparation. Restore the caller's mask only after the
@@ -959,16 +944,38 @@ pub(super) fn run(path: &Path, registry: Registry, upgrade_from: Option<&Path>) 
         &poller,
     )?;
     let upgrade = upgrade::Endpoint::prepare(&poller, &pid_file, upgrade_from)?;
-    let (bytes, regions) = crate::shared_layout(&config, &registry)?;
+    let mut inherited = if let Some(source) = &upgrade.source {
+        // Validate listener identity before attaching any shared state. No
+        // temporary mapping or new mutexes are created by a compatible peer.
+        let slots: Vec<_> = (0..config.process.workers).collect();
+        let bindings = Bindings::plan(&registry, &config, &slots, |_| None)?;
+        Some(source.receive_listeners(
+            &bindings,
+            config.process.startup_timeout_ms,
+            #[cfg(target_os = "linux")]
+            &signals,
+            #[cfg(windows)]
+            &poller,
+        )?)
+    } else {
+        None
+    };
+    let offered = inherited
+        .as_mut()
+        .and_then(|resources| resources.shared.take());
+    let attached = offered.is_some();
+    if inherited.is_some() && !attached {
+        logger.report(
+            Level::Warn,
+            "master",
+            format_args!(
+                "master: legacy upgrade peer has no transferable shared state, starting fresh"
+            ),
+        );
+    }
+    let (backing, shared) = upgrade::Backing::prepare(&config, &registry, offered)?;
+    let next_incarnation = shared.generation_base + 1;
     let peer_namespace = PeerNamespace::new()?;
-    #[cfg(target_os = "linux")]
-    let shared = Arc::new(SharedMemory::create_with_zones(bytes, &regions)?);
-    #[cfg(windows)]
-    let shared = Arc::new(SharedMemory::create_named_zones(
-        &peer_namespace.0,
-        bytes,
-        &regions,
-    )?);
     let mut master = Master {
         logs,
         peer_namespace,
@@ -985,6 +992,7 @@ pub(super) fn run(path: &Path, registry: Registry, upgrade_from: Option<&Path>) 
         job: Job::new()?,
         poller,
         shared,
+        backing,
         next_health: Instant::now(),
         reported_zones: Default::default(),
         listeners: BTreeMap::new(),
@@ -1001,7 +1009,7 @@ pub(super) fn run(path: &Path, registry: Registry, upgrade_from: Option<&Path>) 
         pending: None,
         draining: BTreeMap::new(),
         next_generation: 1,
-        next_incarnation: 1,
+        next_incarnation,
         stopping: false,
         ever_active: false,
         deferred_reload: None,
@@ -1013,13 +1021,16 @@ pub(super) fn run(path: &Path, registry: Registry, upgrade_from: Option<&Path>) 
         supervisor_inbox: Arc::new(Mutex::new(VecDeque::new())),
         pid_file: Some(pid_file),
     };
-    master.begin_generation(Candidate {
-        sources,
-        tls: generation_tls(tls),
-        config,
-        fingerprint,
-        logger,
-    })?;
+    master.start_generation(
+        Candidate {
+            sources,
+            tls: generation_tls(tls),
+            config,
+            fingerprint,
+            logger,
+        },
+        inherited,
+    )?;
     master.event_loop()?;
     if upgrade_from.is_some() && !master.ever_active {
         return Err("binary upgrade cancelled before commit".into());
@@ -1039,8 +1050,8 @@ impl Master {
         if candidate.memory.region_bytes != self.config.memory.region_bytes {
             return Err("region_bytes is immutable until master restart".into());
         }
-        let (_, regions) = crate::shared_layout(candidate, &self.registry)?;
-        self.shared.check_zones(&regions)?;
+        let (_, declared) = crate::shared_layout(candidate, &self.registry)?;
+        self.shared.check_zones(&declared)?;
         Ok(())
     }
 
@@ -1079,33 +1090,35 @@ impl Master {
         Ok((slots, bindings))
     }
 
-    fn begin_generation(&mut self, mut candidate: Candidate) -> Result<()> {
+    fn begin_generation(&mut self, candidate: Candidate) -> Result<()> {
+        self.start_generation(candidate, None)
+    }
+
+    fn start_generation(
+        &mut self,
+        mut candidate: Candidate,
+        inherited: Option<upgrade::Inherited>,
+    ) -> Result<()> {
         let config = candidate.config.clone();
         self.check_shared_layout(&config)?;
-        let (slots, mut bindings) = self.plan_generation(&config)?;
+        if self.next_generation >= super::ownership::EPOCH {
+            return Err("generation identity space exhausted".into());
+        }
         let mut inherited_logs = None;
-        if let Some(source) = &self.upgrade.source {
-            let inherited = source.receive_listeners(
-                &bindings,
-                config.process.startup_timeout_ms,
-                #[cfg(target_os = "linux")]
-                &self.signals,
-                #[cfg(windows)]
-                &self.poller,
-            )?;
+        let mut sessions = Vec::new();
+        if let Some(inherited) = inherited {
+            if let Some(bank) = inherited.bank {
+                self.broker.inherit_bank(bank);
+                sessions = inherited.sessions;
+            }
             self.listeners = inherited.tcp;
             inherited_logs = Some(inherited.logs);
             self.udp_listeners = inherited.udp;
             self.upgrade.routes = inherited.routes;
-            // Socket group widths survive a binary upgrade, just as on
-            // reload. Plan again before forking: the old worker count and
-            // spare queues can differ from the successor's configuration.
-            if !self.udp_listeners.is_empty() {
-                bindings = Bindings::plan(&self.registry, &config, &slots, |addr| {
-                    self.udp_listeners.get(&addr).map(Vec::len)
-                })?;
-            }
         }
+        // Plan against the actual widths, including queues inherited from
+        // a predecessor with a different worker count.
+        let (slots, mut bindings) = self.plan_generation(&config)?;
         // The predecessor may have rotated between our first open and
         // accepting the upgrade. It now defers rotations until the decision.
         if self.upgrade.source.is_some() {
@@ -1192,7 +1205,7 @@ impl Master {
                 .values()
                 .fold(0usize, |sum, p| sum.saturating_add(p.max_sessions));
             let needed = open
-                .saturating_add(capacity.saturating_sub(self.broker.retained()))
+                .saturating_add(capacity.saturating_sub(self.broker.retained() + sessions.len()))
                 .saturating_add(bindings.managed.len())
                 .saturating_add(config.process.workers.saturating_mul(channels))
                 .saturating_add(bindings.tcp.len())
@@ -1212,6 +1225,9 @@ impl Master {
             }
         }
         self.broker.begin(&self.shared, &bindings.managed)?;
+        for (meta, socket) in sessions {
+            self.broker.import_session(meta, socket, false)?;
+        }
         self.listeners.extend(added);
         self.udp_listeners.extend(added_udp);
         let generation = self.next_generation;
@@ -1485,6 +1501,7 @@ impl Master {
             self.poller.as_raw_fd(),
             self.pid_file().file.as_raw_fd(),
             self.upgrade.listener.as_raw_fd(),
+            self.backing.file.as_raw_fd(),
         ];
         close_fds.extend(upgrade_tx.iter().map(|tx| tx.as_raw_fd()));
         close_fds.extend(self.children.values().map(|c| c.channel.as_raw_fd()));
@@ -1605,6 +1622,9 @@ impl Master {
         if Some(generation) == self.active {
             self.broker.reset()?;
         }
+        if self.next_incarnation >= self.shared.generation_base + super::ownership::EPOCH {
+            return Err("worker identity space exhausted".into());
+        }
         let incarnation = self.next_incarnation;
         self.next_incarnation += 1;
         #[cfg(target_os = "linux")]
@@ -1644,6 +1664,7 @@ impl Master {
             let spawned = super::spawn_worker(
                 &self.job,
                 &self.peer_namespace,
+                &self.backing.namespace,
                 incarnation,
                 bindings.tls,
                 bindings.cpus.get(&slot).copied(),
@@ -2129,7 +2150,7 @@ impl Master {
         })
     }
 
-    fn progress_pending(&mut self, accept_gate: &mut Option<crate::memory::AcceptGuard<'_>>) {
+    fn progress_pending(&mut self) {
         let Some(pending) = &self.pending else {
             return;
         };
@@ -2159,11 +2180,28 @@ impl Master {
         if !pending.activating && members.iter().all(|s| self.children[s].ready) {
             self.pending.as_mut().unwrap().activating = true;
             for slot in &members {
-                self.queue(*slot, Wire::Activate);
+                self.queue(
+                    *slot,
+                    if self.upgrade.source.is_some() {
+                        Wire::PrepareUpgrade
+                    } else {
+                        Wire::Activate
+                    },
+                );
             }
         }
         if !members.iter().all(|s| self.children[s].activated) {
             return;
+        }
+        if let Some(source) = &mut self.upgrade.source {
+            match source.receive_changes(&mut self.broker, members.len()) {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(e) => {
+                    self.abort_pending(&format!("UDP upgrade failed: {e}"));
+                    return;
+                }
+            }
         }
         match self.broker.prepare(generation, members.len()) {
             Ok(true) => {}
@@ -2179,6 +2217,7 @@ impl Master {
             self.abort_pending("startup timeout");
             return;
         }
+        let upgrading = self.upgrade.source.is_some();
         if let Some(mut source) = self.upgrade.source.take() {
             let deadline = self.pending.as_ref().unwrap().startup_deadline;
             match source.commit(self, deadline) {
@@ -2234,6 +2273,7 @@ impl Master {
         self.bindings = pending.bindings;
         self.listeners_dirty = true;
         self.udp_changed = !self.bindings.udp.is_empty();
+        self.backing.commit();
         self.ever_active = true;
         for module in self.registry.modules() {
             module.on_generation_committed(generation, &self.shared);
@@ -2242,7 +2282,11 @@ impl Master {
             self.status
                 .finish(ReloadResult::Success, Some(generation), None);
         }
-        drop(accept_gate.take());
+        if upgrading {
+            for slot in &members {
+                self.queue(*slot, Wire::Activate);
+            }
+        }
         if let Some(old) = previous {
             let now = Instant::now();
             let slots: Vec<_> = self
@@ -2528,6 +2572,7 @@ impl Master {
             // A replacement can be the only survivor; it cannot rely on
             // seeing the RemovePeer frame sent to already-running workers.
             self.reaped.insert(slot, child.info.incarnation);
+            super::ownership::exited(&self.shared, child.info.incarnation);
             self.udp_changed |= !child.udp_granted.is_empty()
                 && (!child.quiesced || !child.udp_retained.is_empty());
             child.cancel_timers(&self.timers);
@@ -2680,7 +2725,7 @@ impl Master {
             .bindings
             .managed_layout(slot, self.broker.bank(child.info.generation))
             .ok_or_else(|| std::io::Error::other("missing UDP repair plan"))?;
-        let access = self.next_incarnation;
+        let access = super::udp::Broker::repair_access(previous, self.next_incarnation)?;
         #[cfg(target_os = "linux")]
         let (tx, rx) = Channel::pair()?;
         #[cfg(target_os = "linux")]
@@ -3005,20 +3050,7 @@ impl Master {
         }
     }
     fn event_loop(&mut self) -> Result<()> {
-        // The upgrade generation can fully register its listeners and report
-        // Activated, but must not take connections that rollback would sever.
-        // Hold only the new mapping's mutex, after all initial forks and until
-        // commit. The serving master and its workers use a separate mapping.
-        let shared = self.shared.clone();
-        let mut accept_gate = if self.upgrade.source.is_some() {
-            Some(
-                shared
-                    .try_accept_lock()?
-                    .ok_or("upgrade accept mutex busy")?,
-            )
-        } else {
-            None
-        };
+        let mut exit_watch = super::ownership::ExitWatch::new(&self.shared)?;
         loop {
             self.flush();
             // next_timeout returns zero for due/unfinished timer work, including
@@ -3028,6 +3060,7 @@ impl Master {
                 .as_nanos()
                 .div_ceil(1_000_000)
                 .min(self.broker.wait_limit_ms())
+                .min(self.upgrade.wait_limit_ms())
                 .min(if self.deferred_udp_quit.is_some() {
                     1
                 } else {
@@ -3102,6 +3135,7 @@ impl Master {
                 }
             }
             self.reap();
+            exit_watch.poll();
             for (slot, error) in self.broker.service_with_clock(&mut self.next_incarnation) {
                 match self.reconnect_registry(slot) {
                     Ok(true) => continue,
@@ -3181,7 +3215,7 @@ impl Master {
             // still contain its hard startup timeout. Drain the backlog with
             // zero-wait turns, keeping control I/O and reaping ahead of timers.
             if !self.dispatch_supervisor() {
-                self.progress_pending(&mut accept_gate);
+                self.progress_pending();
             }
             self.grant_udp();
             self.release_udp_quit();
@@ -3223,19 +3257,27 @@ impl Drop for Master {
         for child in self.children.values_mut() {
             child.kill();
         }
-        #[cfg(windows)]
+        // A supervisor error can bypass the normal reap loop. The other
+        // master may still be using this mapping after we return.
         for child in self.children.values_mut() {
-            child.channel.wait();
-        }
-        #[cfg(target_os = "linux")]
-        for child in self.children.values() {
-            loop {
+            #[cfg(windows)]
+            let exited = {
+                child.channel.wait();
+                child.exit_status().is_some()
+            };
+            #[cfg(target_os = "linux")]
+            let exited = loop {
                 let rc = unsafe { libc::waitpid(child.info.pid, std::ptr::null_mut(), 0) };
-                if rc >= 0
-                    || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-                {
-                    break;
+                if rc > 0 {
+                    break true;
                 }
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    break error.raw_os_error() == Some(libc::ECHILD);
+                }
+            };
+            if exited {
+                super::ownership::exited(&self.shared, child.info.incarnation);
             }
         }
         #[cfg(target_os = "linux")]
@@ -3300,7 +3342,8 @@ mod udp_binding_tests {
             .unwrap()
         };
         let full = build(&[8, 2, 9, 11], &Bindings::default());
-        assert!(!full.supports_udp_upgrade());
+        assert_eq!(full.plain_groups.len(), 1);
+        assert_eq!(full.managed.len(), 1);
         let mut shrunk = build(&[1, 13], &full);
         let grown = build(&[3, 5, 6, 12, 14, 16], &shrunk);
         full.check_managed_reload(&shrunk).unwrap();
@@ -3629,6 +3672,7 @@ mod tests {
         )
         .unwrap();
         let upgrade = upgrade::Endpoint::prepare(&poller, &pid_file, None).unwrap();
+        let (backing, shared) = upgrade::Backing::prepare(&config, &Registry::new(), None).unwrap();
         let mut master = Master {
             logs: logs::Management::default(),
             peer_namespace: PeerNamespace::new().unwrap(),
@@ -3641,7 +3685,8 @@ mod tests {
             status: status::Service::bind(&pid_file, &poller).unwrap(),
             upgrade,
             poller,
-            shared: Arc::new(SharedMemory::create(4096).unwrap()),
+            shared,
+            backing,
             next_health: Instant::now(),
             reported_zones: Default::default(),
             listeners: BTreeMap::new(),
@@ -4436,8 +4481,8 @@ mod tests {
         }
         with_test_master(crate::timer::TimerBackend::Wheel, |master| {
             master.registry.register(Arc::new(Probe)).unwrap();
-            let (bytes, plan) = crate::shared_layout(&master.config, &master.registry).unwrap();
-            master.shared = Arc::new(SharedMemory::create_with_zones(bytes, &plan).unwrap());
+            (master.backing, master.shared) =
+                upgrade::Backing::prepare(&master.config, &master.registry, None).unwrap();
             master.check_shared_layout(&master.config).unwrap();
             let mut incompatible = (*master.config).clone();
             incompatible.process.workers += 1;
@@ -4874,7 +4919,7 @@ mod tests {
             // G1 has not acknowledged revocation yet. G3 removes the
             // listener, so G2 needs its grant before G3 can take over.
             assert!(!master.awaiting_removed_relay(&master.bindings));
-            master.progress_pending(&mut None);
+            master.progress_pending();
             master.flush();
             assert!(next.recv::<Wire>().unwrap().is_none());
             assert!(relay.recv::<Wire>().unwrap().is_none());
@@ -4882,7 +4927,7 @@ mod tests {
             old.send(&Wire::Quiesced, None).unwrap();
             master.receive(0);
             master.grant_udp();
-            master.progress_pending(&mut None);
+            master.progress_pending();
             master.flush();
             assert!(matches!(
                 next.recv::<Wire>().unwrap().unwrap().message,
@@ -4890,7 +4935,7 @@ mod tests {
             ));
             next.send(&Wire::Activated, None).unwrap();
             master.receive(2);
-            master.progress_pending(&mut None);
+            master.progress_pending();
             master.flush();
             assert_eq!(master.active, Some(3));
             assert_eq!(master.children[&1].udp_retained, BTreeSet::from([0]));
@@ -4986,7 +5031,7 @@ mod tests {
                 bindings: master.children[&1].bindings.clone(),
                 activating: true,
             });
-            master.progress_pending(&mut None);
+            master.progress_pending();
             master.grant_udp();
             master.flush();
             assert!(matches!(
@@ -5266,7 +5311,7 @@ mod tests {
                     bindings: master.bindings.clone(),
                     activating: true,
                 });
-                master.progress_pending(&mut None);
+                master.progress_pending();
                 assert_eq!(master.active, Some(2));
                 assert_eq!(master.fingerprint, [2; 32]);
                 assert!(Arc::ptr_eq(&master.shared, &original));
@@ -5302,7 +5347,7 @@ mod tests {
                 bindings: master.bindings.clone(),
                 activating: true,
             });
-            master.progress_pending(&mut None);
+            master.progress_pending();
             assert_eq!(master.active, Some(1));
             assert!(master.pending.is_none());
             wait_child_exit(master, 0);
@@ -5338,7 +5383,7 @@ mod tests {
                     activating: true,
                 });
                 assert!(!master.dispatch_supervisor());
-                master.progress_pending(&mut None);
+                master.progress_pending();
                 assert_eq!(master.active, Some(1));
                 assert_eq!(master.fingerprint, [1; 32]);
                 assert!(Arc::ptr_eq(&master.shared, &original));
@@ -5357,6 +5402,25 @@ mod tests {
                 assert!(master.restarts.is_empty());
             });
         }
+    }
+
+    #[test]
+    fn supervisor_drop_reports_exits_to_the_surviving_master() {
+        if isolated_test("supervisor_drop_reports_exits_to_the_surviving_master") {
+            return;
+        }
+        use crate::process::ownership::Owner;
+        let (observer, slot, incarnation) =
+            with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+                let _channel = insert_test_child(master, 0);
+                let incarnation = master.children[&0].info.incarnation;
+                let slot = Owner::enter(&master.shared, incarnation).unwrap().slot;
+                let observer = Owner::enter(&master.shared, incarnation + 1).unwrap();
+                (observer, slot, incarnation)
+            });
+        let mut snapshot = Arc::default();
+        observer.refresh(&mut None, &mut snapshot);
+        assert_eq!(snapshot.get(&slot), Some(&incarnation));
     }
 
     #[test]

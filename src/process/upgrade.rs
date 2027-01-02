@@ -1,10 +1,11 @@
 //! Binary upgrade. Masters exchange versioned frames and private QUIC
-//! relay endpoints. Each keeps its own worker ABI, mappings and peers.
+//! relay endpoints. Each keeps its own worker ABI and peer directory.
 //!
 //! successor <- running master     Welcome / Busy      (authenticated local peer)
 //! successor -> running master     Request
-//! successor <- running master     LogDeadline* Listener* (Datagram Route+)* End
-//! successor -> running master     Activated           (all workers confirmed)
+//! successor <- running master     Shared LogDeadline* Listener* (Datagram Route+)* Plain* Install* End
+//! successor -> running master     Activated or ManagedActivated (all workers confirmed)
+//! successor <- running master     (changes and standby leases, Seal) for managed UDP
 //! successor <- running master     Lock                (UDP reads revoked)
 //! successor -> running master     Commit              (lock verified)
 //! successor <- running master     Committed           (PID published, drain)
@@ -14,6 +15,9 @@
 #[cfg(target_os = "linux")]
 #[path = "upgrade/predecessor.rs"]
 mod predecessor;
+#[path = "upgrade/shared.rs"]
+mod shared;
+pub(super) use shared::Backing;
 #[path = "upgrade/udp.rs"]
 mod udp;
 #[cfg(windows)]
@@ -26,6 +30,7 @@ use super::Poller as Signals;
 use super::Signals;
 use super::logs::LogDeadline;
 use super::{Bindings, Channel, Level, Master, PidFile, Poller, Result, UdpAssignment, UdpGroups};
+use crate::process::udp::{Broker, Change, Meta};
 use crate::{
     ipc::Packet,
     process::{MAX_PID_BYTES, running_master},
@@ -85,6 +90,11 @@ impl AsRawFd for Resource<'_> {
 enum Frame {
     Welcome,
     Request,
+    Shared {
+        signature: [u8; 32],
+        #[cfg(windows)]
+        namespace: String,
+    },
     LogDeadline(LogDeadline),
     Listener,
     End,
@@ -94,6 +104,9 @@ enum Frame {
     Committed,
     Busy,
     UdpUnsupported,
+    Plain(Box<udp::Plain>),
+    Managed(Box<Change>),
+    ManagedActivated(usize),
     // Each nonblocking UDP socket is followed by its private relay rights.
     // The address comes from getsockname, never from the sender's payload.
     Datagram {
@@ -113,6 +126,7 @@ impl Packet for Frame {
             Self::Welcome => 0,
             Self::Request => 1,
             Self::LogDeadline(_) => 13,
+            Self::Shared { .. } => 14,
             Self::Listener => 2,
             Self::End => 3,
             Self::Activated => 4,
@@ -121,6 +135,9 @@ impl Packet for Frame {
             Self::Committed => 7,
             Self::Busy => 8,
             Self::UdpUnsupported => 9,
+            Self::Plain(_) => 16,
+            Self::Managed(_) => 17,
+            Self::ManagedActivated(_) => 18,
             // Preserve the original single-socket wire format. An older
             // successor must reject a multi-queue group before activation.
             Self::Datagram { queues: 1, .. } => 10,
@@ -129,7 +146,19 @@ impl Packet for Frame {
         };
         let mut bytes = vec![b'M', b'U', 1, kind];
         match self {
+            Self::Shared {
+                signature,
+                #[cfg(windows)]
+                namespace,
+            } => {
+                bytes.extend_from_slice(signature);
+                #[cfg(windows)]
+                bytes.extend_from_slice(namespace.as_bytes());
+            }
             Self::LogDeadline(value) => serde_json::to_writer(&mut bytes, value)?,
+            Self::Plain(value) => serde_json::to_writer(&mut bytes, value)?,
+            Self::Managed(value) => serde_json::to_writer(&mut bytes, value)?,
+            Self::ManagedActivated(workers) => serde_json::to_writer(&mut bytes, workers)?,
             Self::Datagram {
                 module,
                 queue,
@@ -162,6 +191,17 @@ impl Packet for Frame {
             (13, body) if body.len() <= 1024 => Self::LogDeadline(
                 serde_json::from_slice(body).map_err(|_| io::ErrorKind::InvalidData)?,
             ),
+            #[cfg(target_os = "linux")]
+            (14, body) if body.len() == 32 => Self::Shared {
+                signature: body.try_into().unwrap(),
+            },
+            #[cfg(windows)]
+            (14, body) if body.len() == 64 && body[32..].iter().all(u8::is_ascii_hexdigit) => {
+                Self::Shared {
+                    signature: body[..32].try_into().unwrap(),
+                    namespace: String::from_utf8(body[32..].to_vec()).unwrap(),
+                }
+            }
             (2, []) => Self::Listener,
             (3, []) => Self::End,
             (4, []) => Self::Activated,
@@ -170,6 +210,15 @@ impl Packet for Frame {
             (7, []) => Self::Committed,
             (8, []) => Self::Busy,
             (9, []) => Self::UdpUnsupported,
+            (16, body) => Self::Plain(serde_json::from_slice(body)?),
+            (17, body) => Self::Managed(serde_json::from_slice(body)?),
+            (18, body) => {
+                let workers = serde_json::from_slice(body)?;
+                if !(1..=256).contains(&workers) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                Self::ManagedActivated(workers)
+            }
             (10, bytes) if !bytes.is_empty() => Self::Datagram {
                 module: std::str::from_utf8(bytes)
                     .map_err(|_| io::ErrorKind::InvalidData)?
@@ -196,9 +245,20 @@ impl Packet for Frame {
     }
 
     fn descriptor_count(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        if matches!(self, Self::Shared { .. }) {
+            return 1;
+        }
+        if let Self::Managed(change) = self {
+            return usize::from(matches!(**change, Change::Install(_)));
+        }
         usize::from(matches!(
             self,
-            Self::Listener | Self::Lock | Self::Datagram { .. } | Self::Route { .. }
+            Self::Listener
+                | Self::Lock
+                | Self::Datagram { .. }
+                | Self::Plain(_)
+                | Self::Route { .. }
         ))
     }
 }
@@ -286,6 +346,19 @@ impl Endpoint {
         self.routes = udp::Routes::default();
     }
 
+    pub(super) fn wait_limit_ms(&self) -> u128 {
+        if self.offer.as_ref().is_some_and(|o| {
+            matches!(
+                o.stage,
+                Stage::Sending(_) | Stage::Snapshot | Stage::Freezing | Stage::Releasing
+            )
+        }) {
+            1
+        } else {
+            20
+        }
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.offer.is_some() || self.source.is_some()
     }
@@ -298,9 +371,12 @@ impl Endpoint {
 
 #[derive(Default)]
 pub(super) struct Inherited {
+    pub(super) shared: Option<Backing>,
     pub(super) logs: BTreeMap<crate::logging::archive::FileId, LogDeadline>,
     pub(super) tcp: BTreeMap<SocketAddr, TcpListener>,
     pub(super) udp: UdpGroups,
+    pub(super) bank: Option<usize>,
+    pub(super) sessions: Vec<(Meta, UdpSocket)>,
     pub(super) routes: udp::Routes,
 }
 
@@ -428,11 +504,6 @@ impl Source {
         timeout_ms: u64,
         signals: &Signals,
     ) -> Result<Inherited> {
-        if !bindings.supports_udp_upgrade() {
-            return Err(
-                "binary upgrade does not support managed or grouped plain UDP listeners".into(),
-            );
-        }
         let mut expected: BTreeMap<_, _> = bindings
             .tcp
             .iter()
@@ -441,9 +512,14 @@ impl Source {
         let mut expected_udp: BTreeMap<_, _> = bindings
             .udp
             .values()
+            .chain(bindings.managed_udp.values())
             .flatten()
             .map(|b| (listener_key(b.binding.address), (b, None)))
             .collect();
+        let capacity = bindings
+            .managed
+            .values()
+            .fold(0usize, |n, p| n.saturating_add(p.max_sessions));
         let mut listeners = Inherited::default();
         let mut current_udp = None;
         #[cfg(target_os = "linux")]
@@ -459,16 +535,66 @@ impl Source {
             _ => return Err("invalid binary upgrade greeting".into()),
         }
         self.channel.send(&Frame::Request, None)?;
+        let mut first = true;
         loop {
             let packet = self.receive(deadline, signals)?;
-            match packet.message {
+            let initial = std::mem::take(&mut first);
+            let (frame, plain) = match packet.message {
+                Frame::Plain(plain) => (
+                    Frame::Datagram {
+                        module: plain.binding.module.clone(),
+                        queue: plain.queue,
+                        queues: plain.queues,
+                    },
+                    Some(plain),
+                ),
+                frame => (frame, None),
+            };
+            match frame {
+                Frame::Shared {
+                    signature,
+                    #[cfg(windows)]
+                    namespace,
+                } if initial => {
+                    listeners.shared = Some(Backing {
+                        pending: None,
+                        signature,
+                        #[cfg(target_os = "linux")]
+                        file: File::from(packet.fd.ok_or("missing upgrade mapping")?),
+                        #[cfg(windows)]
+                        namespace,
+                    });
+                }
                 Frame::End if !expected.is_empty() => {
                     return Err("missing TCP listener for binary upgrade".into());
                 }
                 Frame::End if !expected_udp.is_empty() || !listeners.routes.complete() => {
                     return Err("missing UDP listener or QUIC route for binary upgrade".into());
                 }
+                Frame::End if listeners.bank.is_some() && listeners.shared.is_none() => {
+                    return Err("managed UDP upgrade requires the original shared mapping".into());
+                }
                 Frame::End => return Ok(listeners),
+                Frame::Managed(change)
+                    if listeners.bank.is_some()
+                        && expected.is_empty()
+                        && expected_udp.is_empty() =>
+                {
+                    let Change::Install(meta) = *change else {
+                        return Err("unexpected UDP snapshot operation".into());
+                    };
+                    if listeners.sessions.len() >= capacity
+                        || listeners
+                            .sessions
+                            .last()
+                            .is_some_and(|(last, _)| last.key >= meta.key)
+                    {
+                        return Err("invalid UDP upgrade snapshot order or capacity".into());
+                    }
+                    listeners
+                        .sessions
+                        .push((meta, udp::import_session(packet.fd)?));
+                }
                 Frame::LogDeadline(value) if listeners.tcp.is_empty() && current_udp.is_none() => {
                     // One bounded output collection per level.
                     if listeners.logs.len() >= 5 * crate::ipc::MAX_COLLECTION_ITEMS
@@ -477,7 +603,7 @@ impl Source {
                         return Err("invalid log deadline list during binary upgrade".into());
                     }
                 }
-                Frame::Listener if current_udp.is_none() => {
+                Frame::Listener if listeners.udp.is_empty() => {
                     #[cfg(target_os = "linux")]
                     let socket = Socket::from(packet.fd.unwrap());
                     #[cfg(windows)]
@@ -519,7 +645,18 @@ impl Source {
                     let addr = listener.local_addr()?;
                     let key = listener_key(addr);
                     let (binding, width) = expected_udp.get_mut(&key)
-                        .filter(|(b, _)| b.binding.module == module && (queues == 1 || b.quic))
+                        .filter(|(b, _)| {
+                            let addr = b.binding.address;
+                            let managed = bindings.managed.get(&addr);
+                            let extended = managed.is_some() || bindings.plain_groups.contains(&addr);
+                            if let Some(plain) = &plain {
+                                extended && plain.binding == b.binding && queues == bindings.udp_queues[&addr]
+                                    && plain.bank.is_some() == managed.is_some()
+                                    && plain.plan.as_ref() == managed.filter(|_| queue == 0)
+                            } else {
+                                !extended && b.binding.module == module && (queues == 1 || b.quic)
+                            }
+                        })
                         .ok_or_else(|| format!("unexpected UDP listener {addr} for module {module} during binary upgrade"))?;
                     let addr = binding.binding.address;
                     let group = listeners.udp.entry(addr).or_default();
@@ -540,8 +677,17 @@ impl Source {
                     if group.len() == queues {
                         expected_udp.remove(&key);
                     }
-                    listeners.routes.start((addr, queue), module);
-                    current_udp = Some((addr, queue));
+                    if let Some(plain) = plain {
+                        if let Some(bank) = plain.bank {
+                            if bank > 1 || *listeners.bank.get_or_insert(bank) != bank {
+                                return Err("inconsistent managed UDP bank".into());
+                            }
+                        }
+                        current_udp = None;
+                    } else {
+                        listeners.routes.start((addr, queue), module);
+                        current_udp = Some((addr, queue));
+                    }
                 }
                 Frame::Route { label, index } => {
                     let socket = current_udp.ok_or("QUIC route without UDP listener")?;
@@ -605,7 +751,10 @@ impl Source {
 
 enum Stage {
     Request,
+    Mapping,
     Sending(usize),
+    Snapshot,
+    Freezing,
     Activated,
     Releasing,
     Commit,
@@ -622,10 +771,12 @@ struct Offer {
     stage: Stage,
     logs: Vec<LogDeadline>,
     udp: udp::Snapshot,
+    managed_workers: Option<usize>,
 }
 
 impl Offer {
     fn rollback(&self, master: &mut Master) {
+        master.broker.finish_export(false);
         if matches!(
             self.stage,
             Stage::Releasing | Stage::Commit | Stage::Publishing
@@ -634,22 +785,59 @@ impl Offer {
         }
     }
 
+    fn send_lock(&mut self, pid: &PidFile) -> io::Result<()> {
+        // The final managed UDP changes may still occupy the transport.
+        // Retry just the lock, without replaying Seal or revoking readers
+        // a second time. The offer and handoff deadlines still apply.
+        #[cfg(target_os = "linux")]
+        let sent = self.channel.send(&Frame::Lock, Some(pid.file.as_raw_fd()));
+        #[cfg(windows)]
+        let sent = self.channel.send_lock(pid);
+        match sent {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+            Err(e) => return Err(e),
+            Ok(()) => self.stage = Stage::Commit,
+        }
+        Ok(())
+    }
+
     fn progress(&mut self, master: &mut Master) -> Result<bool> {
         if Instant::now() >= self.deadline {
             return Err("binary upgrade timed out".into());
         }
         let released = self.udp.check(master)?;
+        if let Some(workers) = self.managed_workers {
+            if !master.broker.freeze_export(workers)? {
+                return Ok(false);
+            }
+        }
+        if matches!(self.stage, Stage::Snapshot | Stage::Freezing) {
+            return self.send_sessions(master);
+        }
         if matches!(self.stage, Stage::Publishing) {
             return self.publish(master);
         }
         if matches!(self.stage, Stage::Releasing) && released {
-            #[cfg(target_os = "linux")]
-            self.channel
-                .send(&Frame::Lock, Some(master.pid_file().file.as_raw_fd()))?;
-            #[cfg(windows)]
-            self.channel.send_lock(master.pid_file())?;
-            self.stage = Stage::Commit;
+            self.send_lock(master.pid_file())?;
             return Ok(false);
+        }
+        if matches!(self.stage, Stage::Mapping) {
+            let frame = Frame::Shared {
+                signature: master.backing.signature,
+                #[cfg(windows)]
+                namespace: master.backing.namespace.clone(),
+            };
+            #[cfg(target_os = "linux")]
+            let sent = self
+                .channel
+                .send(&frame, Some(master.backing.file.as_raw_fd()));
+            #[cfg(windows)]
+            let sent = self.channel.send(&frame, None);
+            match sent {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(e) => return Err(e.into()),
+                Ok(()) => self.stage = Stage::Sending(0),
+            }
         }
         if let Stage::Sending(ref mut index) = self.stage {
             let tcp = &master.bindings.tcp;
@@ -673,6 +861,11 @@ impl Offer {
                     )
                 } else if let Some((frame, fd)) = self.udp.descriptor(master, *index - tcp.len()) {
                     (frame, Some(fd))
+                } else if master.broker.enabled() {
+                    master.broker.start_export(master.next_generation)?;
+                    master.next_generation += 1;
+                    self.stage = Stage::Snapshot;
+                    return self.send_sessions(master);
                 } else {
                     (Frame::End, None)
                 };
@@ -701,18 +894,16 @@ impl Offer {
         };
         match (&self.stage, packet.message) {
             (Stage::Request, Frame::Request) => {
-                self.stage = Stage::Sending(0);
+                self.stage = Stage::Mapping;
                 self.progress(master)
             }
-            (Stage::Activated, Frame::Activated) => {
-                // Limit the pause in UDP reads even for configurations with
-                // a very long module startup timeout.
-                if !master.bindings.udp.is_empty() {
-                    self.deadline = self.deadline.min(Instant::now() + Duration::from_secs(1));
-                }
-                self.stage = Stage::Releasing;
-                self.udp.release(master);
+            (Stage::Activated, Frame::ManagedActivated(workers)) if master.broker.enabled() => {
+                self.managed_workers = Some(workers);
+                self.stage = Stage::Freezing;
                 self.progress(master)
+            }
+            (Stage::Activated, Frame::Activated) if !master.broker.enabled() => {
+                self.release_udp(master)
             }
             (Stage::Commit, Frame::Commit) => {
                 self.stage = Stage::Publishing;
@@ -810,15 +1001,8 @@ impl Master {
             self.upgrade.refuse(channel, Frame::Busy);
             return;
         }
-        if !self.bindings.supports_udp_upgrade()
-            || self
-                .children
-                .values()
-                .any(|child| !child.bindings.supports_udp_upgrade())
-        {
-            // A draining or cancelled generation may still own references.
-            // Never snapshot or revoke UDP ownership in this case.
-            self.upgrade.refuse(channel, Frame::UdpUnsupported);
+        if !self.udp_handoff_settled() || self.broker.degraded() {
+            self.upgrade.refuse(channel, Frame::Busy);
             return;
         }
         self.settle_log_deadline();
@@ -855,6 +1039,7 @@ impl Master {
             pid,
             deadline,
             stage: Stage::Request,
+            managed_workers: None,
             logs,
             udp,
         });
@@ -891,6 +1076,7 @@ impl Master {
             Ok(true) => {
                 // The successor holds its lock before we close our reference.
                 // An unlimited old drain must not outlive the new PID lock.
+                self.broker.finish_export(true);
                 self.pid_file.take();
                 // No more forks after commit. Draining workers keep their
                 // own sockets for final sends, independently of this table.
@@ -909,11 +1095,67 @@ impl Master {
     }
 }
 
+#[test]
+fn shared_mapping_frame_requires_an_exact_signature_and_native_rights() {
+    let message = Frame::Shared {
+        signature: [7; 32],
+        #[cfg(windows)]
+        namespace: "0a".repeat(16),
+    };
+    let mut bytes = message.encode().unwrap();
+    assert_eq!(Frame::decode(&bytes).unwrap(), message);
+    assert_eq!(
+        message.descriptor_count(),
+        usize::from(cfg!(target_os = "linux"))
+    );
+    assert!(Frame::decode(&bytes[..bytes.len() - 1]).is_err());
+    bytes.push(0);
+    assert!(Frame::decode(&bytes).is_err());
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::net::ListenerBinding;
     use std::sync::Arc;
+
+    #[test]
+    fn binary_upgrade_retries_lock_after_managed_udp_backpressure() {
+        let (channel, receiver) = Channel::pair().unwrap();
+        let mut offer = Offer {
+            channel,
+            pid: 2,
+            deadline: Instant::now() + Duration::from_secs(1),
+            stage: Stage::Releasing,
+            logs: vec![],
+            udp: udp::Snapshot::default(),
+            managed_workers: Some(1),
+        };
+        let pid = PidFile {
+            file: File::open("/dev/null").unwrap(),
+        };
+        let frame = Frame::Managed(Box::new(Change::Seal(0)));
+        let mut queued = 0;
+        loop {
+            match offer.channel.send(&frame, None) {
+                Ok(()) => queued += 1,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert!(queued > 0);
+        offer.send_lock(&pid).unwrap();
+        assert!(matches!(offer.stage, Stage::Releasing));
+        for _ in 0..queued {
+            assert_eq!(receiver.recv::<Frame>().unwrap().unwrap().message, frame);
+        }
+        offer.send_lock(&pid).unwrap();
+        assert!(matches!(offer.stage, Stage::Commit));
+        let packet = receiver.recv::<Frame>().unwrap().unwrap();
+        assert_eq!(packet.message, Frame::Lock);
+        same_file(&pid.file, &File::from(packet.fd.unwrap())).unwrap();
+        assert!(receiver.recv::<Frame>().unwrap().is_none());
+    }
 
     #[test]
     fn binary_upgrade_shares_one_relay_fd_per_worker_across_udp_listeners() {

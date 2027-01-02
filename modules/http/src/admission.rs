@@ -1,4 +1,4 @@
-//! One set of limits across all HTTP listeners and workers of the same master.
+//! One set of limits across all HTTP listeners and workers sharing a zone.
 mod shared;
 mod table;
 
@@ -9,7 +9,6 @@ use aeg_maia::net::proxy_protocol::{ProxyEndpoints, Version as ProxyVersion};
 use shared::Shared;
 pub(crate) use shared::{capacity, region};
 use std::collections::BTreeMap;
-use std::hash::RandomState;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -279,11 +278,10 @@ impl Admission {
         memory: Arc<SharedMemory>,
         config: &HttpConfig,
         capacity: usize,
-        hash: RandomState,
         slot: usize,
         incarnation: u64,
     ) -> Result<Self, String> {
-        let shared = Shared::new(memory, config, capacity, hash, slot, incarnation)?;
+        let shared = Shared::new(memory, config, capacity, slot, incarnation)?;
         Ok(Self::with_usage(shared))
     }
 

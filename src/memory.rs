@@ -260,6 +260,7 @@ pub struct RegionSpec {
 
 #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
 mod shared {
+    mod upgrade;
     mod zone;
     use super::{LayoutKind, RegionSpec, ZoneSpec};
     use std::io;
@@ -439,7 +440,7 @@ mod shared {
         }
     }
 
-    /// A fixed-capacity mapping shared by workers of one master.
+    /// A fixed-capacity mapping shared across reloads and compatible upgrades.
     ///
     /// The mapping budget covers headers, lock state, payloads, padding, then the
     /// remaining atomic slots. Windows keeps the mutex handles outside the
@@ -467,6 +468,19 @@ mod shared {
     #[derive(Debug)]
     pub struct SharedMemory {
         inner: Arc<Mapping>,
+        // Private to this supervisor and its workers, never read back from
+        // the latest candidate's reservation while an older master drains.
+        pub(crate) generation_base: u64,
+        declared: std::sync::OnceLock<Declarations>,
+    }
+
+    // A registry sees exactly its declaration order and qualified names.
+    // All offsets and payload checks still use the immutable physical plan.
+    #[derive(Debug)]
+    struct Declarations {
+        zones: Vec<ZoneSpec>,
+        specs: Vec<RegionSpec>,
+        by_name: Vec<(usize, usize)>,
     }
 
     // Every pointer, Vec, Arc counter and layout field is process-private.
@@ -571,7 +585,16 @@ mod shared {
         #[cfg(target_os = "linux")]
         pub fn create_with_zones(bytes: usize, zones: &[ZoneSpec]) -> io::Result<Self> {
             let layout = Layout::zones(bytes, zones)?;
-            let attributes = MutexAttributes::new()?;
+            Self::map_zones(bytes, zones, layout, -1, true)
+        }
+        #[cfg(target_os = "linux")]
+        fn map_zones(
+            bytes: usize,
+            zones: &[ZoneSpec],
+            layout: Layout,
+            fd: std::os::fd::RawFd,
+            create: bool,
+        ) -> io::Result<Self> {
             // Clone metadata before publishing/forking; none of it is mapped.
             let region_specs = zones.iter().map(ZoneSpec::legacy).collect();
             // SAFETY: layout validated the nonzero representable total length.
@@ -580,8 +603,8 @@ mod shared {
                     std::ptr::null_mut(),
                     bytes,
                     libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED | libc::MAP_ANONYMOUS,
-                    -1,
+                    libc::MAP_SHARED | if fd == -1 { libc::MAP_ANONYMOUS } else { 0 },
+                    fd,
                     0,
                 )
             };
@@ -594,6 +617,8 @@ mod shared {
                 return Err(io::Error::other("mmap returned a null address"));
             };
             let shared = Self {
+                generation_base: 0,
+                declared: Default::default(),
                 inner: Arc::new(Mapping {
                     mapping,
                     mapped_bytes: bytes,
@@ -609,6 +634,11 @@ mod shared {
                     "mmap base does not satisfy native alignment",
                 ));
             }
+            if !create {
+                shared.check_zones(zones)?;
+                return Ok(shared);
+            }
+            let attributes = MutexAttributes::new()?;
             for offset in std::iter::once(shared.inner.layout.accept).chain(
                 shared
                     .inner
@@ -644,8 +674,17 @@ mod shared {
             Ok(shared)
         }
 
+        /// A monotonic ID for the local generation within this mapping.
+        /// Use it for shared publication fences across binary upgrades.
+        /// Status and peer messages retain the master-local generation.
+        pub fn generation_id(&self, generation: u64) -> u64 {
+            self.generation_base + generation
+        }
+
         pub fn region_specs(&self) -> &[RegionSpec] {
-            &self.inner.region_specs
+            self.declared
+                .get()
+                .map_or(&self.inner.region_specs, |view| &view.specs)
         }
 
         /// Application AtomicU64 slots, including counter zero; excludes the
@@ -797,6 +836,22 @@ mod shared {
         }
 
         fn region_index(&self, name: &str) -> io::Result<usize> {
+            self.lookup_region(name).map(|(_, index)| index)
+        }
+
+        fn lookup_region(&self, name: &str) -> io::Result<(Option<usize>, usize)> {
+            let Some(view) = self.declared.get() else {
+                return self.physical_index(name).map(|index| (None, index));
+            };
+            let pos = view
+                .by_name
+                .binary_search_by(|&(i, _)| view.zones[i].name.as_str().cmp(name))
+                .map_err(|_| invalid("unknown shared region name"))?;
+            let (logical, physical) = view.by_name[pos];
+            Ok((Some(logical), physical))
+        }
+
+        fn physical_index(&self, name: &str) -> io::Result<usize> {
             let layout = &self.inner.layout;
             let index = layout
                 .by_name
@@ -854,7 +909,9 @@ mod shared {
         /// without repair permanently poisons this region.
         pub fn try_region(&self, name: &str) -> io::Result<Option<RegionGuard<'_>>> {
             let index = self.region_index(name)?;
-            if self.zones()[index].shards != 1 || self.zones()[index].kind != LayoutKind::Raw {
+            if self.inner.zones[index].shards != 1
+                || self.inner.zones[index].kind != LayoutKind::Raw
+            {
                 return Err(invalid("try_region requires one raw shard"));
             }
             self.lock_shard::<true>(index, 0)
@@ -1722,6 +1779,9 @@ mod shared {
         }
         pub fn check_zones(&self, _zones: &[ZoneSpec]) -> io::Result<()> {
             Err(unsupported())
+        }
+        pub fn generation_id(&self, generation: u64) -> u64 {
+            generation
         }
         pub fn create_with_zones(_bytes: usize, _zones: &[ZoneSpec]) -> io::Result<Self> {
             Err(unsupported())

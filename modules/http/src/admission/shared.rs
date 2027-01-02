@@ -1,6 +1,6 @@
 //! Worker-private access to the master's admission table. No locks are
 //! held across callbacks, I/O, or a return to the event loop.
-use super::table::{self, Owner, Table};
+use super::table::{self, IpHash, Owner, Table};
 use super::{
     Deferred, Refusals, SMALL_HTTP1_CHARGE, STATIC_HTTP1_CHARGE, StreamAdmission, Transport,
     can_reuse_http1,
@@ -8,7 +8,6 @@ use super::{
 use crate::HttpConfig;
 use aeg_maia::memory::{LayoutKind, Region, RegionSpec, SharedMemory};
 use std::collections::BTreeMap;
-use std::hash::RandomState;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -160,7 +159,6 @@ impl H3Slots {
 pub(super) struct Shared {
     h3: H3Slots,
     storage: Storage,
-    hash: RandomState,
     owner: Owner,
     capacity: usize,
     stream_limit: usize,
@@ -186,7 +184,6 @@ impl Shared {
         memory: Arc<SharedMemory>,
         config: &HttpConfig,
         capacity: usize,
-        hash: RandomState,
         slot: usize,
         incarnation: u64,
     ) -> Result<Self, String> {
@@ -201,7 +198,6 @@ impl Shared {
             Storage::Mapping(region),
             capacity,
             config,
-            hash,
             slot,
             incarnation,
         );
@@ -218,14 +214,12 @@ impl Shared {
         storage: Storage,
         capacity: usize,
         config: &HttpConfig,
-        hash: RandomState,
         slot: usize,
         incarnation: u64,
     ) -> Self {
         Self {
             h3: H3Slots::default(),
             storage,
-            hash,
             owner: Owner {
                 slot,
                 incarnation,
@@ -264,7 +258,6 @@ impl Shared {
             Storage::Fixture(vec![0; table::size(capacity)]),
             capacity,
             &config,
-            RandomState::new(),
             0,
             1,
         )
@@ -472,7 +465,7 @@ impl Shared {
             Storage::Mapping(region) => region,
             Storage::Fixture(_) if self.fixture_busy => return Err(AccessError::Busy),
             Storage::Fixture(bytes) => {
-                return apply(&mut Table::open(bytes, self.capacity, &self.hash, false))
+                return apply(&mut Table::open(bytes, self.capacity, false))
                     .ok_or(AccessError::Busy);
             }
         };
@@ -514,7 +507,8 @@ impl Shared {
             #[cfg(any(windows, all(target_os = "linux", target_pointer_width = "64")))]
             let mut hint = 0;
             let result = guard.with_bytes(|bytes| {
-                let mut table = Table::try_open(bytes, self.capacity, &self.hash, recover)?;
+                let mut table =
+                    Table::try_open(bytes, self.capacity, IpHash::Zone(region), recover)?;
                 let result = apply(&mut table);
                 #[cfg(any(windows, all(target_os = "linux", target_pointer_width = "64")))]
                 {
@@ -546,13 +540,14 @@ impl Shared {
         limit: usize,
         can_defer: bool,
     ) -> Result<bool, Deferred> {
-        #[cfg(target_os = "linux")]
-        let update = {
-            let ip = table::prepare_ip(ip, &self.hash, self.capacity);
-            move |table: &mut Table<'_>| table.admit_prepared(id, ip, limit)
+        // Hash outside the critical section, including across a failed probe.
+        let hash = match &self.storage {
+            Storage::Mapping(region) => IpHash::Zone(region),
+            #[cfg(test)]
+            Storage::Fixture(_) => IpHash::Fixture,
         };
-        #[cfg(not(target_os = "linux"))]
-        let update = |table: &mut Table<'_>| table.admit_head(id, ip, limit);
+        let ip = table::prepare_ip(ip, hash, self.capacity);
+        let update = |table: &mut Table<'_>| table.admit_prepared(id, ip, limit);
         if !can_defer {
             return Ok(self.reserve(update).unwrap_or(false));
         }
@@ -744,7 +739,6 @@ mod layout_tests {
             Storage::Fixture(vec![0; table::size(slots)]),
             slots,
             config,
-            RandomState::new(),
             0,
             1,
         ))
@@ -1080,20 +1074,8 @@ mod tests {
         let memory = Arc::new(
             SharedMemory::create_with_regions(4096 + slots * BYTES_PER_SLOT, &[spec]).unwrap(),
         );
-        #[cfg(not(windows))]
-        let hash = RandomState::new();
         let worker = |slot| {
-            #[cfg(windows)]
-            let hash = RandomState::new();
-            Admission::shared(
-                memory.clone(),
-                &config,
-                slots,
-                hash.clone(),
-                slot,
-                slot as u64 + 1,
-            )
-            .unwrap()
+            Admission::shared(memory.clone(), &config, slots, slot, slot as u64 + 1).unwrap()
         };
         let (first, second) = (worker(10), worker(11));
         (memory, config, first, second)
@@ -1487,12 +1469,8 @@ mod tests {
         let mut spec = region(&config, N * BYTES_PER_SLOT).unwrap();
         spec.name = NAME.into();
         let memory = Arc::new(SharedMemory::create_with_regions(4096, &[spec]).unwrap());
-        let hash = RandomState::new();
         let workers: Vec<_> = (0..N)
-            .map(|i| {
-                Admission::shared(memory.clone(), &config, N, hash.clone(), i, i as u64 + 1)
-                    .unwrap()
-            })
+            .map(|i| Admission::shared(memory.clone(), &config, N, i, i as u64 + 1).unwrap())
             .collect();
         let start = std::sync::Barrier::new(N);
         // Return every successful lease to the test thread. None is released
@@ -1679,8 +1657,7 @@ mod tests {
         spec.name = NAME.into();
         let memory =
             Arc::new(SharedMemory::create_with_regions(SLOTS * BYTES_PER_SLOT, &[spec]).unwrap());
-        let worker =
-            Admission::shared(memory.clone(), &config, SLOTS, RandomState::new(), 0, 1).unwrap();
+        let worker = Admission::shared(memory.clone(), &config, SLOTS, 0, 1).unwrap();
         let peer = "127.0.0.1:8081".parse().unwrap();
         let mut response = worker.acquire(peer, &config).unwrap();
         assert!(response.retain(128));

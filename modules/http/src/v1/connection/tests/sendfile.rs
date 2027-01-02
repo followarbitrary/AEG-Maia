@@ -91,9 +91,7 @@ fn check_contended_static_get<const DIRECT: bool>() {
     spec.name = "http::admission".into();
     let memory =
         Arc::new(aeg_maia::memory::SharedMemory::create_with_regions(4608, &[spec]).unwrap());
-    let admission =
-        crate::admission::Admission::shared(memory.clone(), &cfg, 4, Default::default(), 0, 1)
-            .unwrap();
+    let admission = crate::admission::Admission::shared(memory.clone(), &cfg, 4, 0, 1).unwrap();
     state.lease = Some(
         admission
             .acquire("192.0.2.1:1".parse().unwrap(), &cfg)

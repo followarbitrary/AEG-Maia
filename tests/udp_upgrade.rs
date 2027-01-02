@@ -202,6 +202,7 @@ mod runtime {
         };
         assert_eq!(recv(), 0); // Welcome
         assert_eq!(socket.send(b"MU\x01\x01").unwrap(), 4); // Request
+        assert_eq!(recv(), 14); // Shared mapping
         assert_eq!(recv(), 10); // Datagram
         assert_eq!(recv(), 11); // Route
         assert_eq!(recv(), 3); // End
@@ -371,7 +372,7 @@ mod runtime {
                 for _ in 0..2 {
                     assert!(!Master::spawn(dir, "from-group", address, None).exited_successfully());
                     let log = fs::read_to_string(dir.join("rejection.log")).unwrap();
-                    assert!(log.contains("cannot transfer UDP"), "{log}");
+                    assert!(log.contains("unexpected UDP listener"), "{log}");
                     assert_eq!(
                         fs::read_to_string(&pid).unwrap().trim(),
                         master.0.id().to_string()
@@ -379,8 +380,49 @@ mod runtime {
                 }
             }
         }
+        configure(2);
+        let mut successor = Master::spawn(dir, "group-upgrade", address, None);
+        wait("grouped UDP upgrade", || {
+            assert!(successor.0.try_wait().unwrap().is_none());
+            master
+                .0
+                .try_wait()
+                .unwrap()
+                .map(|exit| assert!(exit.success()))
+        });
+        let mut readers = std::collections::BTreeSet::new();
+        wait("successor grouped UDP readers", || {
+            let status = process::status(&pid).ok()?;
+            assert_eq!(status.master_pid, successor.0.id());
+            let active = status
+                .workers
+                .iter()
+                .map(|w| w.identity.pid as u32)
+                .collect::<std::collections::BTreeSet<_>>();
+            for client in &clients {
+                client.send_to(b"?", address).unwrap();
+                let mut bytes = [0; 64];
+                while let Ok((n, _)) = client.recv_from(&mut bytes) {
+                    let reader = std::str::from_utf8(&bytes[..n])
+                        .unwrap()
+                        .split_once(' ')
+                        .unwrap()
+                        .1
+                        .parse::<u32>()
+                        .unwrap();
+                    if status
+                        .workers
+                        .iter()
+                        .any(|w| w.identity.pid as u32 == reader)
+                    {
+                        readers.insert(reader);
+                    }
+                }
+            }
+            (readers.len() == 2 && readers == active).then_some(())
+        });
         process::control(&pid, Control::Stop).unwrap();
-        assert!(master.exited_successfully());
+        assert!(successor.exited_successfully());
         UdpSocket::bind(address).unwrap();
     }
 
@@ -468,7 +510,7 @@ mod runtime {
         assert!(first.starts_with("old 1 "));
         assert!(!Master::spawn(&dir.0, "group-upgrade", address, None).exited_successfully());
         let rejection = fs::read_to_string(dir.0.join("rejection.log")).unwrap();
-        assert!(rejection.contains("grouped plain UDP"), "{rejection}");
+        assert!(rejection.contains("unexpected UDP listener"), "{rejection}");
         assert_eq!(request().unwrap(), first);
         client
             .set_read_timeout(Some(Duration::from_secs(5)))

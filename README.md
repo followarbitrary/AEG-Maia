@@ -176,11 +176,11 @@ Linux 上的对应命令如下。
 - [Windows](src/process/upgrade/windows.rs) 要求两端有相同的登录标识和 Windows 会话，能查询对端进程并复制句柄。请使用相同位数的程序。双方通过本机命名管道核对进程身份，使用 [`WSADuplicateSocketW`](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsaduplicatesocketw) 传递监听。新旧 master 各自管理独立的 Job Object。
 - Linux 要求相同的有效 UID、PID 命名空间和网络命名空间。两端 PID 都须大于 1，在容器中可由 init 进程启动服务。双方通过抽象 Unix 套接字核对身份，并使用 `SCM_RIGHTS` 传递监听和同一份 `flock`。
 
-1. 新 master 校验配置、日志和 TLS，核对原监听，无需重新绑定端口。**TCP、UDP 地址集合须分别相同，每个 UDP 地址的模块名和协议用途（普通 UDP 或 QUIC）也须保持一致**。可以调整声明顺序、worker 数量、定时器后端和内存布局。只开 UDP 或同端口同时开 TCP 和 UDP 均可。若要增删监听，可在升级前或完成后单独执行 `-s reload`。
-2. 新 worker 完成初始化、注册监听并全部确认激活。旧 master 等待原 UDP 接收方确认停读，双方确认 PID 锁交接后更新 PID，新 worker 开始接收。以旧日志的 `binary upgrade committed`、新日志的 `active generation=1` 和 PID 变化确认成功，再检查业务健康。后续控制命令和再次升级指向新 master。
+1. 新 master 校验配置、日志和 TLS，核对原监听，无需重新绑定端口。**TCP、UDP 地址集合须分别相同，每个 UDP 地址的模块名和协议用途（普通 UDP 或 QUIC）也须保持一致**。可以调整监听声明顺序、worker 数量和定时器后端。共享内存预算、原生 ABI 和[区域布局](docs/shared-memory.md#布局与偏移)必须兼容。只开 UDP 或同端口同时开 TCP 和 UDP 均可。若要增删监听，可在升级前或完成后单独执行 `-s reload`。
+2. 新 worker 完成初始化、注册监听并确认已准备好接管。旧 master 等待原 UDP 接收方确认停读，双方确认 PID 锁交接后更新 PID，新 worker 开始接收。以旧日志的 `binary upgrade committed`、新日志的 `active generation=1` 和 PID 变化确认成功，再检查业务健康。后续控制命令和再次升级指向新 master。
 3. 旧 worker 执行各模块的 `quiesce`，继续处理在途请求。TCP 交接瞬间两边可能短暂同时 accept。旧配置的 `drain_timeout_ms` 和 `kill_timeout_ms` 仍生效，排空期限为 0 时旧进程可能长期存在。各 master 单独计算排空代数。
 
-**普通 UDP 多 Worker 和会话连续性**　模块可选择 Linux 多队列、Windows 同代并发接收，或由 Core 托管会话。采用托管策略时，兼容的配置重载可保留上游 socket、源端口和后端，后续数据报和迟到的响应由新代处理。以上新增策略仅支持同一 master 下的 reload，启用时会拒绝二进制 upgrade。详见[接入与运维](docs/udp-sessions.md)、[R4 设计与复审](docs/udp/maia-udp-review.md#实现复审)、[Linux 十万会话压测](docs/udp/linux-performance.md)和[Windows 直收验收](docs/udp/windows-udp-feasibility.md)。
+**普通 UDP 多 Worker 和会话连续性**　模块可选择 Linux 多队列、Windows 同代并发接收，或由 Core 托管会话。分组和托管监听都支持兼容的 reload 和 upgrade。两端须保留监听名、策略和队列数。托管策略还需保持整个会话计划一致，升级时交接原上游 socket、源端口和后端，后续数据报和迟到响应由新进程处理。详见[接入与运维](docs/udp-sessions.md)、[R4 设计与复审](docs/udp/maia-udp-review.md#实现复审)、[Linux 十万会话压测](docs/udp/linux-performance.md)和[Windows 直收验收](docs/udp/windows-udp-feasibility.md)。
 
 **UDP 与 HTTP/3**　交接间隙由原套接字的内核队列暂存数据报，提交前失败会恢复旧接收方。默认策略 `PlainSingle` 每个地址只有一个接收方，后续数据报交给新 worker，模块私有会话状态不会迁移。自定义模块仍可用旧句柄发送最后的响应，完整重启前需等待持有该端口的旧 worker 退出。
 
@@ -190,11 +190,13 @@ QUIC 新连接由新 worker 接纳。已接纳的 HTTP/3 流保留在旧 worker�
 
 Windows 在激活 worker 时尝试为每个 UDP 监听套接字申请 2 MiB 的内核接收缓冲，QUIC 接管后尝试申请 8 MiB。已有的较大缓冲会保留。二进制升级时，若能按服务端连接 ID 定位到原 worker，原连接最多可再等 200 毫秒接纳首个请求流。详见 [Windows 连续升级压测](docs/windows-upgrade.md)。
 
-**超时与回滚**　旧 master 从接受升级连接起按自己的 `startup_timeout_ms` 限制整个交接，有 UDP 时从请求停读到提交另设 1 秒上限。新 master 用新配置的 `startup_timeout_ms` 分别限制监听接收和 worker 启动，最后的提交确认最多等待 1 秒，且不超过启动期限。升级期间拒绝并发升级和重载。配置不兼容、启动失败或提交前超时，原服务继续运行。若候选进程被外部暂停，需恢复或终止它才能释放其持有的监听副本。提交后如需回退，用支持同一协议的旧二进制及其匹配配置再次执行 `-s upgrade`。
+**超时与回滚**　旧 master 从接受升级连接起按自己的 `startup_timeout_ms` 限制整个交接，默认 UDP、分组 UDP 和 QUIC 从请求停读到提交另设 1 秒上限。托管 UDP 的停读期限取各监听最短的 `handoff_timeout_ms`。新 master 用新配置的 `startup_timeout_ms` 分别限制监听接收和 worker 启动，最后的提交确认最多等待 1 秒，且不超过启动期限。升级期间拒绝并发升级和重载。配置不兼容、启动失败或提交前超时，原服务继续运行。若候选进程被外部暂停，需恢复或终止它才能释放其持有的监听副本。提交后如需回退，用支持同一协议的旧二进制及其匹配配置再次执行 `-s upgrade`。
 
 **取消与停服**　`-s stop` 按 PID 文件选择要停止的 master。交接前执行会停止原服务，交接后执行会停止新服务。若只想取消升级，请在候选进程等待监听或启动 worker 时，在 Windows 的候选进程独立控制台按 Ctrl+C，或在 Linux 上直接向候选 master 发送 `SIGTERM`。提交前成功取消时，候选进程以非零状态退出，原服务继续运行。若交接已成功，该操作会停止新服务。
 
-**状态边界**　新 master 建立独立的共享内存和 peer 目录。计数、HTTP 限流、上游健康与负载状态从头开始，重叠期两个 master 的限额分别计算。需要延续共享状态时优先用配置重载。
+**状态边界**　兼容的二进制升级会继承[共享映射](#跨代共享区)。排空中的连接、IP 和缓冲占用继续计入总量，配置相同的上游组沿用健康状态、调度进度和在途负载。每个 master 保留自己的 peer 目录和本地代号。布局校验失败时取消交接，原服务继续运行。
+
+**首次迁移**　双方都支持共享映射交接时才能延续状态。旧版 master 无法导出原映射，首次从这类旧版升级时，新程序记录 `legacy upgrade peer` 警告并创建新映射。旧版不支持的 UDP 策略、回退到不识别新交接帧的版本或更改不兼容布局时，请排空后完整重启。
 
 ### 用 Echo 观察换代
 
@@ -463,7 +465,7 @@ sequenceDiagram
 - Linux 排空超时后发送 SIGTERM，等待 `kill_timeout_ms` 后仍未退出再发送 SIGKILL。退役 worker 关闭控制通道时，若仍有未读的成员变更通知，master 可能先遇到连接重置或写入失败。master 会读取已排队的确认消息，只有收到 `Quiesced` 后才等待 waitpid 的退出状态，并保留 `kill_timeout_ms` 兜底。活跃 worker 或未确认退役的 worker 异常断开仍按故障处理。
 - 需要换代且达到排空代数上限时，`reject` 拒绝重载。`terminate_oldest` 从最老的排空代开始强制终止，**确认退出后**才继续建立新代。强制策略可能丢连接。
 - 监听地址可增删。旧 worker 在 QUIT 时移除 TCP 监听，master 收到 Quiesced 确认后可释放不再使用的 TCP 监听。旧 worker 保留 UDP 句柄以继续发送数据报，未交接的 QUIC 地址还可接收在途请求数据和 ACK。每代保留独立的监听归属计划，路由变更不改变旧连接所属模块。
-- 更改 `pid_file` 需完整重启。新增、更改或删除 `worker_identity` 需要新 master。更改 `memory.shared_bytes`、`memory.region_bytes` 或[跨代共享区](#跨代共享区)的名称、大小、顺序也需要新 master。HTTP 在预留容量内增删监听、调整限额或更换上游配置可直接 reload。
+- 更改 `pid_file` 需完整重启。新增、更改或删除 `worker_identity` 需要新 master。更改 `memory.shared_bytes`、`memory.region_bytes` 或[跨代共享区](#跨代共享区)的名称、大小、顺序通常需要完整重启。HTTP 在预留容量内增删监听、调整限额或更换上游配置可直接 reload。
 - Linux 上 Stop 发送 SIGQUIT，所有代优雅排空；SIGTERM/SIGINT 对 master 表示快速停止，按 kill_timeout_ms 兜底。停止阶段不 reload、不补拉。
 - master 正常结束回收所有直属 worker；Linux 使用 PDEATHSIG，Windows 使用 Job Object 清理 master 异常退出时遗留的 worker。
 
@@ -761,11 +763,11 @@ Linux 发送 `SIGUSR2`，Windows 触发独立命名事件。命令异步返回�
 
 worker 在 epoll 报告控制通道就绪后才接收消息，每轮优先处理最多 64 帧，剩余帧由水平触发事件继续唤醒。Linux 的 `Channel::recv` 每个接收线程复用一组 256 KiB 帧缓冲和辅助数据缓冲，同一线程上的多个通道共用这组缓冲。
 
-master 与 worker 使用非阻塞 Unix SOCK_SEQPACKET socketpair 和 epoll。外部配置仍为 TOML。[控制协议 v11](src/ipc.rs) 使用 20 字节小端头（magic、version、kind、payload_len、fd_count、保留位），头与 payload 合计最多 256 KiB。Init 配置快照在 `workers` 之后用一个小端 u64 编码 `network_event_batch`，随后编码 CPU 亲和性、可选身份和六项可选进程限额。限额之后紧接 `pid_file`，监听地址随各模块配置传递。快照保留定时器后端标记，并按顺序用两个小端 u64 编码 `shared_bytes` 和 `region_bytes`。`UdpOwnership(bool)` 控制帧使用类型 10，载荷为一个字节，0 收回、1 授予全部 UDP 接收权。`UdpRelease(indices)` 使用类型 11，传递严格递增的监听索引，worker 释放对应队列的接收权后原样回执。若优雅停机与接收权交接重叠，类型 12 的 `QuitAwaitUdp` 要求已提交的新接收方先停止接纳请求，等旧代释放监听后只为旧 QUIC 流转交数据。类型 13 的 `UdpGrant(indices)` 可提前授予部分已完成交接的队列。以上消息均不携带 FD。Init 在日志输出列表后依次编码大小阈值、时间间隔、单字节的 `daily` 开关、可选字符串 `daily_at` 和 `cron`、保留份数和压缩开关。两项可选字符串各以 0 或 1 标记是否存在，存在时紧跟小端 u32 字节数及 UTF-8 内容。随后用小端 u32 编码 `logging.worker_queue_records`，再用小端 u64 编码 `logging.worker_queue_wait_ms`。Linux 的 `ReopenLog`（类型 14）按文件首次出现的顺序传递索引和一个 `SCM_RIGHTS` 描述符。Windows 的 `ReopenHandle`（类型 15）携带索引、master PID、句柄值和文件身份。worker 使用 `LogReopened`（类型 16）确认结果。共享映射由 fork 继承。控制帧不传递映射内容、定时器对象、TimerId、节点或回调。
+master 与 worker 使用非阻塞 Unix SOCK_SEQPACKET socketpair 和 epoll。外部配置仍为 TOML。[控制协议 v11](src/ipc.rs) 使用 20 字节小端头（magic、version、kind、payload_len、fd_count、保留位），头与 payload 合计最多 256 KiB。Init 配置快照在 `workers` 之后用一个小端 u64 编码 `network_event_batch`，随后编码 CPU 亲和性、可选身份和六项可选进程限额。限额之后紧接 `pid_file`，监听地址随各模块配置传递。快照保留定时器后端标记，并按顺序用两个小端 u64 编码 `shared_bytes` 和 `region_bytes`。`UdpOwnership(bool)` 控制帧使用类型 10，载荷为一个字节，0 收回、1 授予全部 UDP 接收权。`UdpRelease(indices)` 使用类型 11，传递严格递增的监听索引，worker 释放对应队列的接收权后原样回执。若优雅停机与接收权交接重叠，类型 12 的 `QuitAwaitUdp` 要求已提交的新接收方先停止接纳请求，等旧代释放监听后只为旧 QUIC 流转交数据。类型 13 的 `UdpGrant(indices)` 可提前授予部分已完成交接的队列。以上消息均不携带 FD。Init 在日志输出列表后依次编码大小阈值、时间间隔、单字节的 `daily` 开关、可选字符串 `daily_at` 和 `cron`、保留份数和压缩开关。两项可选字符串各以 0 或 1 标记是否存在，存在时紧跟小端 u32 字节数及 UTF-8 内容。随后用小端 u32 编码 `logging.worker_queue_records`，再用小端 u64 编码 `logging.worker_queue_wait_ms`。Linux 的 `ReopenLog`（类型 14）按文件首次出现的顺序传递索引和一个 `SCM_RIGHTS` 描述符。Windows 的 `ReopenHandle`（类型 15）携带索引、master PID、句柄值和文件身份。worker 使用 `LogReopened`（类型 16）确认结果。二进制升级使用 `PrepareUpgrade`（类型 22）准备监听，提交后再用 `Activate` 开始接收。共享映射由 fork 继承。控制帧不传递映射内容、定时器对象、TimerId、节点或回调。
 
 协议分别编码固定宽度整数、布尔和枚举标记、带长度前缀的 UTF-8 字符串、路径及有界递归 TOML 值。模块配置保留整数、浮点和日期时间等类型，拒绝 nan 和 inf，编码不依赖 Rust 结构体布局、指针或主机字长。单集合最多 4096 项，整帧 TOML 最多 8192 个节点，嵌套深度最多 32 层，超限直接报错。
 
-InitFrame/WorkerIdentity、RemovePeerFrame/PeerKey、FailureFrame 和 FrameHeader 封装相关字段。解码拒绝错误的 magic、版本或类型、非零保留位、异常长度、尾随字节、无效 UTF-8、过深嵌套、重复键和错误的 FD 声明。除类型 14 外，所有运行时控制消息（包括 AddPeer）必须携带 0 个 FD。Channel 核验实际收到的 FD 数，遇到解码、截断或数量错误就释放 OwnedFd。Linux worker 因描述符耗尽未收到新日志 FD 时保留原文件并请求重试。旧版控制帧及旧 JSON 帧都会被拒绝。
+InitFrame/WorkerIdentity、RemovePeerFrame/PeerKey、FailureFrame 和 FrameHeader 封装相关字段。解码拒绝错误的 magic、版本或类型、非零保留位、异常长度、尾随字节、无效 UTF-8、过深嵌套、重复键和错误的 FD 声明。Linux 上类型 14、19 和 21 各携带一个 FD，其余控制消息（包括 AddPeer 和 PrepareUpgrade）必须携带 0 个 FD。Channel 核验实际收到的 FD 数，遇到解码、截断或数量错误就释放 OwnedFd。Linux worker 因描述符耗尽未收到新日志 FD 时保留原文件并请求重试。旧版控制帧及旧 JSON 帧都会被拒绝。
 
 worker 在 fork 后从 master 继承 peer 身份快照和各槽位最近一次确认退出的启动序号，运行中通过不带 FD 的 AddPeer/RemovePeer 更新目录。`WorkerContext::incarnation` 标识本次启动，`PeerDirectory::reaped()` 只记录 master 确认的退出。单凭 peer 目录中没有某个身份，无法判断它已退出。每个worker仅保留自己的master-worker控制端，不建立两两socketpair网格，也不借用其他worker的channel。退出/补拉通知带incarnation，避免slot复用后的旧通知误删新身份；peer目录仍覆盖活跃代与排空代。核心管理控制fd与跨worker共享监听fd；连接fd由worker侧Acceptor接受或Connector主动创建，再交给模块安全I/O包装。业务不直接调用raw socket接口，master不是所有网络FD的创建者。
 
@@ -788,7 +790,7 @@ BufferPool 在 worker 启动后创建，不在 master 建带锁缓存。2次幂�
 
 ### 跨代共享区
 
-Linux master 在首次 fork 前创建一块 `MAP_SHARED | MAP_ANONYMOUS` 映射。Windows master 创建命名文件映射，worker 启动时通过名称打开。**同一 master 下的所有 worker 使用同一块映射**，包括补拉进程、reload 创建的新代和正在排空的旧代。完整重启和二进制热升级都会创建新映射。热升级期间，排空中的旧 worker 继续使用原映射。
+Linux master 在首次 fork 前创建禁止调整大小的 memfd，以 `MAP_SHARED` 映射并在升级时传递文件描述符。Windows master 创建命名文件映射，交接时传递映射和互斥量的原命名空间。**补拉、reload 和兼容二进制升级的所有 worker 共用同一块映射**，包括正在排空的旧代。完整重启会创建新映射。
 
 模块通过 `Module::shared_zones` 声明 `ZoneSpec`，Registry 为名称添加 `module::` 前缀。原 `Module::shared_regions` 和 `RegionSpec { name, bytes }` 仍可声明单分片原始区。Worker 通过 `ctx.shared.region("module::name")` 挂接。名称、顺序、容量、版本、分片参数和键语义在 Master 生命周期内固定。详见[布局、恢复、模块示例与迁移说明](docs/shared-memory.md)。
 
@@ -803,11 +805,11 @@ region_bytes = 1048576
 | `shared_bytes` | 1 MiB | 映射的基础空间，至少 4096 字节，包括 Accept Mutex 和原子计数槽。 |
 | `region_bytes` | 1 MiB | 所有模块的具名区域共用的额外预算，包括区域头、分片锁、状态和对齐开销。只在没有具名区域时才可设为 0。 |
 
-映射大小为 `shared_bytes` 加上具名区域实际所需的额外空间。Linux 和 Windows 的 `check`、启动和 reload 都会检查布局。任一参数变更都需要新 master 和新映射。旧配置中的 `generation_shared_bytes` 仍可作为 `region_bytes` 的别名，两者请只写一个。升级时请按下述容量要求核对旧值。
+映射大小包含 `shared_bytes`、具名区域所需的额外空间和 Core 单独预留的[进程退出目录及统计槽](docs/shared-memory.md#布局与偏移)（约 2 MiB）。Linux 和 Windows 的 `check`、启动和 reload 都会检查布局。任一参数变更都需要完整重启。旧配置中的 `generation_shared_bytes` 仍可作为 `region_bytes` 的别名，两者请只写一个。升级时请按下述容量要求核对旧值。
 
 #### HTTP 容量规划
 
-HTTP 在首次启动时预留准入表 `http::admission`、上游池 `http::upstream_pool` 和缓存失效计数器 `http::cache_epochs`。即使最初没有监听或未启用缓存，这三个区域也会占用 `region_bytes`。缓存失效计数器默认占 32 KiB，另计区域头、锁和对齐开销。从只预留前两个区域的版本升级时，须使用新 master，并按[容量公式和跨代占用](modules/http/README.md#http-容量规划)重新核对预算。
+HTTP 在首次启动时预留准入表 `http::admission`、上游池 `http::upstream_pool`、缓存失效计数器 `http::cache_epochs` 和共享缓存区 `http::cache_hot`。即使最初没有监听或未启用缓存，这四个区域也会占用 `region_bytes`。新共享缓存区为并发回源和兼容 reload 保留响应，默认上游池容量从 384 KiB 调整为 256 KiB。布局变更需要完整重启，升级前请按[容量公式和跨代占用](modules/http/README.md#http-容量规划)重新核对预算。
 
 ### 共享区访问与恢复
 

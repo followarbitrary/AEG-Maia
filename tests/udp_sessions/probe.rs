@@ -61,6 +61,21 @@ impl Module for Probe {
         "probe"
     }
 
+    fn start(&self, ctx: &aeg_maia::module::WorkerContext) -> Result<(), String> {
+        let gate = Path::new("hold-upgrade");
+        if ctx.slot == 0 && gate.exists() {
+            File::create("snapshot-loaded").map_err(|e| e.to_string())?;
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while gate.exists() {
+                if std::time::Instant::now() >= end {
+                    return Err("test upgrade gate timed out".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        Ok(())
+    }
+
     fn listeners(&self, config: &Config) -> Result<Vec<ListenerSpec>, String> {
         let Some(value) = config.modules["probe"].get("tcp").and_then(|t| t.as_str()) else {
             return Ok(vec![]);

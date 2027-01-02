@@ -1,11 +1,13 @@
 //! Real foreground replacements, with independent binaries and worker jobs.
 use super::{
-    DrainingMaster, Runtime, address, binary, connect, echo, echo_config, echo_pid, windows,
+    DrainingMaster, Runtime, address, binary, connect, echo, echo_config, echo_pid, origin_stream,
+    read_head, windows,
 };
 use aeg_maia::process::{Control, is_master_running};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
+    net::TcpListener,
     os::windows::{fs::FileExt, io::AsRawHandle},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -150,6 +152,15 @@ fn binary_upgrade_keeps_tcp_connections_and_pid_lock_across_two_handoffs() {
     let pid = rt.dir.join("aeg-maia.pid");
     let config = echo_config(addr, 1, "drain_timeout_ms=0");
     rt.start(&config);
+    let counters = |line: &str| {
+        ["shared=", "module_shared="].map(|name| {
+            line.split_whitespace()
+                .find_map(|word| word.strip_prefix(name))
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        })
+    };
     let mut draining = Vec::new();
     for name in ["second", "third"] {
         let mut held = connect(addr);
@@ -175,10 +186,8 @@ fn binary_upgrade_keeps_tcp_connections_and_pid_lock_across_two_handoffs() {
         let snapshot = rt.status(&["status", "--json"]);
         assert_eq!(snapshot["active_generation"], 1);
         assert_eq!(snapshot["workers"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            snapshot["workers"][0]["pid"],
-            echo_pid(&echo(&mut connect(addr)))
-        );
+        let fresh = echo(&mut connect(addr));
+        assert_eq!(snapshot["workers"][0]["pid"], echo_pid(&fresh));
         assert!(fs::write(&pid, "1\n").is_err());
         assert!(!rt.command().arg("run").output().unwrap().status.success());
         held.write_all(b"lo\n").unwrap();
@@ -186,6 +195,9 @@ fn binary_upgrade_keeps_tcp_connections_and_pid_lock_across_two_handoffs() {
         BufReader::new(&mut held).read_line(&mut reply).unwrap();
         assert!(reply.ends_with("request=hello\n"), "{reply}");
         assert_eq!(echo_pid(&reply), worker);
+        assert_eq!(counters(&reply), counters(&fresh).map(|value| value + 1));
+        let after = echo(&mut connect(addr));
+        assert_eq!(counters(&after), counters(&reply).map(|value| value + 1));
         draining.push((previous, held, worker));
     }
 
@@ -208,6 +220,61 @@ fn binary_upgrade_keeps_tcp_connections_and_pid_lock_across_two_handoffs() {
 }
 
 #[test]
+fn binary_upgrade_keeps_upstream_rotation_and_a_late_failure_from_the_draining_worker() {
+    let mut rt = Runtime::new();
+    let first = TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = address();
+    rt.start(&format!(
+        r#"[process]
+workers = 1
+[modules.http]
+listen = ['{addr}']
+[modules.http.upstreams.api]
+backends = [{{address='{}', weight=2}}, {{address='{}'}}]
+health = {{interval_ms = 30000}}
+[[modules.http.routes]]
+path = '/api'
+proxy_upstream = 'api'
+"#,
+        first.local_addr().unwrap(),
+        second.local_addr().unwrap(),
+    ));
+    let begin = |rt: &Runtime, origin: &TcpListener| {
+        let mut client = BufReader::new(connect(addr));
+        client
+            .get_mut()
+            .write_all(b"GET /api HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut peer = origin_stream(rt, origin);
+        assert!(read_head(&mut peer).starts_with("GET /api HTTP/1.1"));
+        (client, peer)
+    };
+    let hit_second = |rt: &Runtime| {
+        let (mut client, mut peer) = begin(rt, &second);
+        peer.get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        assert!(read_head(&mut client).starts_with("HTTP/1.1 200 "));
+    };
+    let (mut old, mut peer) = begin(&rt, &first);
+    let previous = rt.upgrade_http("http-only");
+    rt.wait_log("master: quiesced generation=1");
+    // A fresh pool would start at the first backend instead.
+    hit_second(&rt);
+    peer.get_mut()
+        .write_all(b"HTTP/1.1 503 Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    assert!(read_head(&mut old).starts_with("HTTP/1.1 503 "));
+    previous.wait();
+
+    // A healthy 2:1 pool would send both of these to the first backend.
+    hit_second(&rt);
+    hit_second(&rt);
+    rt.stop();
+}
+
+#[test]
 fn failed_binary_upgrades_preserve_the_original_pid_and_service() {
     let mut rt = Runtime::new();
     let addr = address();
@@ -227,6 +294,10 @@ fn failed_binary_upgrades_preserve_the_original_pid_and_service() {
         (
             echo_config(addr, 1, "pid_file='other.pid'"),
             "same PID file",
+        ),
+        (
+            format!("{config}\n[memory]\nregion_bytes=2097152\n"),
+            "incompatible shared memory layout",
         ),
         (
             echo_config(addr, 1, "startup_timeout_ms=400") + "startup_delay_ms=2000\n",

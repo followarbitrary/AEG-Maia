@@ -56,7 +56,7 @@ impl VirtualHost {
         }
         // During reload, an in-flight write can finish on a worker whose
         // configuration has no cache for this target. A single write-only
-        // wrapper per table still publishes the master-wide epoch change.
+        // wrapper per table still publishes the shared epoch change.
         let mut writes = None;
         for (index, (route, response_headers)) in configured.iter().zip(rules).enumerate() {
             allow.insert(&route.method);

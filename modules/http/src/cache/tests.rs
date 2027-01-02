@@ -693,3 +693,93 @@ fn purge_is_opt_in_and_cannot_shadow_a_configured_route() {
         assert!(config.validate().unwrap_err().contains("PURGE"));
     }
 }
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn two_workers_share_one_fill_and_reload_respects_route_and_upstream_changes() {
+    use aeg_maia::{config::Config, memory::SharedMemory, module::Registry};
+    let mut registry = Registry::new();
+    crate::register(&mut registry).unwrap();
+    let zones = registry.zone_plan(&Config::default()).unwrap();
+    let bytes = SharedMemory::minimum_zone_bytes(&zones).unwrap();
+    let memory = Arc::new(SharedMemory::create_with_zones(bytes, &zones).unwrap());
+    let origin = Arc::new(Streams(AtomicU8::new(0)));
+    let worker = |generation, backend, policy| {
+        let config: HttpConfig = toml::from_str(&format!(
+            "[upstreams.api]\nbackends=[{{address='127.0.0.1:{backend}'}}]\n[[routes]]\nproxy_upstream='api'\ncache={{coalesce=true, ttl_secs={policy}}}",
+        )).unwrap();
+        let router = Router::with_handler_factory(&config, |_| Ok(origin.clone())).unwrap();
+        let mut worker = crate::ExchangeContext::new(
+            aeg_maia::net::Connector::new(),
+            aeg_maia::timer::TimerService::new(),
+            &config,
+        );
+        worker.cache_generation = generation;
+        worker.cache_epochs = Some(super::shared::Epochs::attach(&memory).unwrap());
+        worker.cache_hot = Some(super::hot::Hot::attach(&memory, generation, 0, 1, None).unwrap());
+        router.on_worker_start(&worker).unwrap();
+        (router, worker)
+    };
+    let (one, a) = worker(1, 8000, 60);
+    let (two, b) = worker(1, 8000, 60);
+    let req = request("GET", "/", "Host: a");
+    let first = one.respond(&req);
+    let second = two.respond(&req);
+    assert_eq!(
+        origin.0.load(Ordering::Relaxed),
+        1,
+        "duplicate cross-worker fetch"
+    );
+    assert!(matches!(second, Reply::Pending(_)));
+    assert_eq!(collect(first, &a), [0]);
+    assert_eq!(collect(second, &b), [0]);
+    // A contended publication must not release the flight and lose a
+    // complete result. Hold the zone through the last read, then retry.
+    let busy = request("GET", "/?busy", "Host: a");
+    let first = one.respond(&busy);
+    let second = two.respond(&busy);
+    let lock = memory.try_region("http::cache_hot").unwrap().unwrap();
+    assert_eq!(collect(first, &a), [1]);
+    drop(lock);
+    std::thread::sleep(std::time::Duration::from_millis(4));
+    a.timers.dispatch(8);
+    assert_eq!(collect(second, &b), [1]);
+    assert_eq!(origin.0.load(Ordering::Relaxed), 2);
+    drop((one, two, a, b));
+    for (generation, backend, policy, expected) in
+        [(2, 8000, 60, 0), (3, 8001, 60, 2), (4, 8001, 30, 3)]
+    {
+        let (router, worker) = worker(generation, backend, policy);
+        assert_eq!(collect(router.respond(&req), &worker), [expected]);
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn shared_namespace_survives_reload_and_changes_with_origin_or_listener() {
+    use super::{
+        Cache,
+        shared::{self, Epochs},
+    };
+    let memory = shared::tests::mapping();
+    let namespace = |generation, port, backend| {
+        let config: HttpConfig = toml::from_str(&format!(
+            "listen=['127.0.0.1:{port}']\n[[routes]]\nproxy_pass='127.0.0.1:{backend}'\ncache={{disk_path='cache'}}",
+        )).unwrap();
+        let route = &config.routes[0];
+        let scope = shared::Scope::new(&config, config.default_routing(), None);
+        let cache = Cache::for_route(route.cache.as_ref().unwrap(), 0, 0, &scope, None);
+        let mut worker = crate::ExchangeContext::new(
+            aeg_maia::net::Connector::new(),
+            aeg_maia::timer::TimerService::new(),
+            &config,
+        );
+        worker.cache_generation = generation;
+        worker.cache_epochs = Some(Epochs::attach(&memory).unwrap());
+        cache.namespace(&worker)
+    };
+    let first = namespace(1, 8000, 9000);
+    assert_eq!(namespace(2, 8000, 9000), first);
+    assert_ne!(namespace(2, 8000, 9001), first);
+    assert_ne!(namespace(2, 8001, 9000), first);
+}

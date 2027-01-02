@@ -1,6 +1,8 @@
 //! A single writer owns the mapping of logical IDs to retained descriptors.
 //! Snapshot and delta share the same ordered pipe. The cursor separates the
 //! copied prefix (which needs deltas) from the still-live suffix.
+mod handoff;
+pub(in crate::process) use handoff::Change;
 mod leases;
 mod partition;
 mod record;
@@ -159,9 +161,19 @@ struct Barrier {
     seal: bool,
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum Incoming {
+    #[default]
+    None,
+    Snapshot,
+    Sealed,
+}
+
 #[derive(Default)]
 pub(in crate::process) struct Broker {
     timing: timing::Timing,
+    export: Option<handoff::Export>,
+    incoming: Incoming,
     members: BTreeMap<usize, Member>,
     stores: BTreeMap<SocketAddr, Store>,
     records: BTreeMap<Key, BrokerRecord>,
@@ -427,7 +439,11 @@ impl Broker {
             #[cfg(windows)]
             {
                 let region = shared.region(&format!("{}/forward", name(addr)))?;
-                plan.forward().reset(&region, 1 - self.bank)?;
+                // A delayed, cancelled successor must never reset a bank
+                // that the serving master may already have reused.
+                if self.incoming == Incoming::None {
+                    plan.forward().reset(&region, 1 - self.bank)?;
+                }
                 self.forwarding.insert(addr, region);
             }
         }
@@ -457,8 +473,10 @@ impl Broker {
     }
     pub fn add(&mut self, slot: usize, generation: u64, layout: Layout, channel: UdpChannel) {
         self.checkpoint();
-        for store in self.stores.values() {
-            store.fence(layout.bank, layout.reader, false);
+        if self.incoming == Incoming::None {
+            for store in self.stores.values() {
+                store.fence(layout.bank, layout.reader, false);
+            }
         }
         if Some(generation) != self.active {
             self.candidates.resize(layout.workers, usize::MAX);
@@ -592,6 +610,15 @@ impl Broker {
     pub fn cancel_repair(&mut self, slot: usize) {
         self.repairs.remove(&slot);
     }
+    // Reinstall and partition repair both consume the supervisor's worker
+    // clock. A reader may only receive a new credential from its own epoch.
+    pub fn repair_access(previous: u64, next: u64) -> io::Result<u64> {
+        use crate::process::ownership::EPOCH;
+        if next <= previous || next >= 1 << 62 || next / EPOCH != previous / EPOCH {
+            return Err(invalid("UDP repair identity space exhausted"));
+        }
+        Ok(next)
+    }
     pub fn reinstall(
         &mut self,
         slot: usize,
@@ -624,7 +651,7 @@ impl Broker {
         // candidate in that slot must not revoke the active roster's proof.
         if self.active == Some(generation) && self.parked.remove(&slot) {
             self.repairs.remove(&slot);
-            self.interrupted |= !self.candidates.is_empty();
+            self.interrupted |= !self.candidates.is_empty() || self.export.is_some();
         }
         if self
             .members
@@ -649,9 +676,14 @@ impl Broker {
             }
         }
         if let Some(mut m) = self.members.remove(&slot) {
-            m.release_leases(&self.stores);
+            // Before binary commit the predecessor owns every reservation.
+            // A candidate killed midway through retraction could otherwise
+            // leave an endpoint marked busy beyond the predecessor's rollback.
+            if self.incoming == Incoming::None {
+                m.release_leases(&self.stores);
+            }
             if Some(m.generation) == self.active {
-                self.interrupted |= !self.candidates.is_empty();
+                self.interrupted |= !self.candidates.is_empty() || self.export.is_some();
                 for store in self.stores.values() {
                     store.recover(m.access)
                 }
@@ -661,6 +693,9 @@ impl Broker {
         }
     }
     fn delta(&mut self, meta: Meta, msg: Msg, socket: Option<&Arc<UdpSocket>>) {
+        if let Some(export) = &mut self.export {
+            self.interrupted |= !export.track(meta, socket);
+        }
         if self.candidates.is_empty() {
             return;
         }
@@ -947,7 +982,10 @@ impl Broker {
                 }
                 let meta = self.records.remove(&key).unwrap().meta(key);
                 self.delta(meta, Msg::Remove(key), None);
-                if self.candidates.is_empty() && key.1 > self.inherited_through[&key.0] {
+                if self.export.is_none()
+                    && self.candidates.is_empty()
+                    && key.1 > self.inherited_through[&key.0]
+                {
                     self.stores[&key.0].release(meta);
                 } else {
                     self.closing.push_back(meta);
@@ -1162,7 +1200,7 @@ impl Broker {
                 _ => {}
             }
         }
-        if can_release {
+        if can_release && self.export.is_none() {
             for _ in 0..BATCH {
                 let Some(meta) = self.closing.pop_front() else {
                     break;
@@ -1226,7 +1264,9 @@ impl Broker {
                 return Ok(false);
             }
             self.preflight_deadline = None;
-            self.timing.pause = timing::now_us();
+            if self.export.is_none() {
+                self.timing.pause = timing::now_us();
+            }
             self.barrier = Some(Barrier {
                 generation: g,
                 deadline: Instant::now() + Duration::from_millis(ms),
@@ -1292,12 +1332,18 @@ impl Broker {
         self.workers = workers;
         for m in self.members.values_mut() {
             if m.generation == g {
+                if self.incoming != Incoming::None {
+                    for store in self.stores.values() {
+                        store.fence(m.layout.bank, m.layout.reader, false);
+                    }
+                }
                 m.command(Phase::Granting, Msg::Grant, false);
             } else {
                 m.release_leases(&self.stores);
                 m.phase = Phase::Retired
             }
         }
+        self.incoming = Incoming::None;
     }
     pub fn abort(&mut self, g: u64) {
         if self.barrier.as_ref().is_some_and(|b| b.generation != g) {
@@ -1311,7 +1357,9 @@ impl Broker {
             // A reader that stopped responding before Pause must also
             // prove it can still serve. Cancel is ordered before the probe.
             let verify = !resume && m.awaiting_preflight(g);
-            m.abort_handoff_leases(&self.stores, g);
+            if self.incoming == Incoming::None {
+                m.abort_handoff_leases(&self.stores, g);
+            }
             if m.generation == g {
                 m.phase = Phase::Retired;
                 m.failed = true;

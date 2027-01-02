@@ -1,19 +1,12 @@
-//! Fixed-size, pointer-free accounting across the entire master. Indices start at
+//! Fixed-size, pointer-free accounting across masters and workers. Indices start at
 //! one (zero is null). Live records, the worker identities and the IP keys they
 //! reference are authoritative. All other indices can be rebuilt after a crash.
-use std::hash::{BuildHasher, RandomState};
+use aeg_maia::memory::Region;
 use std::net::IpAddr;
 use std::sync::atomic::{Ordering, fence};
 
 // Header: initialized byte, free lists, retained bytes, rejection counters.
-#[cfg(not(windows))]
 const HEADER: usize = 48;
-// Windows workers construct independent registries. Store the current IP
-// index's salt with the table so all workers compute the same bucket.
-#[cfg(windows)]
-const HASH_SEED: usize = 48;
-#[cfg(windows)]
-const HEADER: usize = HASH_SEED + 8;
 // Bytes 2..4 were reserved. Half of max_connections (at most 65,536)
 // fits in u16 without changing the layout shared across reloads.
 const UNVERIFIED: usize = 2;
@@ -82,12 +75,36 @@ fn ip_key(ip: IpAddr) -> [u8; 16] {
     }
 }
 
-// Forked workers retain the same immutable hash state and physical capacity,
-// including during index recovery. Windows reads the salt under the lock.
-#[cfg(any(target_os = "linux", all(test, not(windows))))]
-pub(super) fn prepare_ip(ip: IpAddr, hash: &RandomState, capacity: usize) -> IpLookup {
+// Every attachment verifies the same immutable zone seed. Both prepared
+// lookups and recovery use Region::hash over canonical 16-byte addresses.
+// Changing that algorithm requires a new admission compatibility tag.
+#[derive(Clone, Copy)]
+pub(super) enum IpHash<'a> {
+    Zone(&'a Region),
+    #[cfg(test)]
+    Fixture,
+}
+
+impl IpHash<'_> {
+    fn bucket(self, key: &[u8], capacity: usize) -> usize {
+        let hash = match self {
+            Self::Zone(region) => region.hash(key),
+            #[cfg(test)]
+            Self::Fixture => {
+                // Byte-only unit tests also run without a shared-memory backend.
+                use std::hash::{DefaultHasher, Hasher};
+                let mut hash = DefaultHasher::new();
+                hash.write(key);
+                hash.finish()
+            }
+        };
+        bucket_start(capacity) + (hash as usize % capacity) * BUCKET
+    }
+}
+
+pub(super) fn prepare_ip(ip: IpAddr, hash: IpHash<'_>, capacity: usize) -> IpLookup {
     let key = ip_key(ip);
-    let bucket = bucket_offset(capacity, hash.hash_one(key.as_slice()));
+    let bucket = hash.bucket(&key, capacity);
     IpLookup { key, bucket }
 }
 
@@ -95,32 +112,23 @@ fn bucket_start(capacity: usize) -> usize {
     HEADER + capacity * (CONNECTION + ADDRESS)
 }
 
-fn bucket_offset(capacity: usize, hash: u64) -> usize {
-    bucket_start(capacity) + (hash as usize % capacity) * BUCKET
-}
-
 pub(super) struct Table<'a> {
     bytes: &'a mut [u8],
     capacity: usize,
-    hash: &'a RandomState,
+    hash: IpHash<'a>,
 }
 
 impl<'a> Table<'a> {
     #[cfg(test)]
-    pub(super) fn open(
-        bytes: &'a mut [u8],
-        capacity: usize,
-        hash: &'a RandomState,
-        owner_died: bool,
-    ) -> Self {
-        Self::try_open(bytes, capacity, hash, owner_died).expect("valid admission table")
+    pub(super) fn open(bytes: &'a mut [u8], capacity: usize, owner_died: bool) -> Self {
+        Self::try_open(bytes, capacity, IpHash::Fixture, owner_died).expect("valid admission table")
     }
 
     #[inline]
     pub(super) fn try_open(
         bytes: &'a mut [u8],
         capacity: usize,
-        hash: &'a RandomState,
+        hash: IpHash<'a>,
         recover: bool,
     ) -> Option<Self> {
         let mut table = Self {
@@ -142,8 +150,7 @@ impl<'a> Table<'a> {
         // The first lease also records an incarnation outside the header.
         // That identity is never cleared, even after its last lease closes.
         // Interrupted updates always require a complete reconstruction.
-        if cfg!(not(windows))
-            && !interrupted
+        if !interrupted
             && self.bytes[..HEADER].iter().all(|&b| b == 0)
             && (self.capacity == 0 || self.read(self.workers().start + INCARNATION) == 0)
         {
@@ -266,17 +273,7 @@ impl<'a> Table<'a> {
     }
 
     fn bucket(&self, key: &[u8]) -> usize {
-        #[cfg(not(windows))]
-        let hash = self.hash.hash_one(key);
-        #[cfg(windows)]
-        let hash = {
-            use std::hash::{DefaultHasher, Hasher};
-            let mut hash = DefaultHasher::new();
-            hash.write_u64(self.read(HASH_SEED));
-            hash.write(key);
-            hash.finish()
-        };
-        bucket_offset(self.capacity, hash)
+        self.hash.bucket(key, self.capacity)
     }
 
     // A writer may only edit its own lease or one confirmed dead by waitpid.
@@ -296,9 +293,6 @@ impl<'a> Table<'a> {
 
     fn rebuild(&mut self) {
         self.bytes[0] = 0;
-        // Only the worker rebuilding *all* chains can choose a new salt.
-        #[cfg(windows)]
-        self.write(HASH_SEED, self.hash.hash_one(()));
         self.set_index(FREE, 0);
         self.set_index(FREE_IP, 0);
         let buckets = bucket_start(self.capacity);
@@ -405,9 +399,7 @@ impl<'a> Table<'a> {
     }
 
     fn lookup_ip(&self, ip: IpAddr) -> IpLookup {
-        let key = ip_key(ip);
-        let bucket = self.bucket(&key);
-        IpLookup { key, bucket }
+        prepare_ip(ip, self.hash, self.capacity)
     }
 
     // At most one IP per lease. A new distinct IP always fits when an
@@ -590,7 +582,7 @@ impl<'a> Table<'a> {
         self.publish(entry);
     }
 
-    #[cfg(any(test, not(target_os = "linux")))]
+    #[cfg(test)]
     pub(super) fn admit_head(&mut self, id: usize, ip: IpAddr, limit: usize) -> bool {
         self.admit_prepared(id, self.lookup_ip(ip), limit)
     }
@@ -711,10 +703,8 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    #[cfg(not(windows))]
     #[test]
     fn fresh_table_leaves_unused_lease_and_address_storage_zeroed() {
-        let hash = RandomState::new();
         let capacity = 8192;
         let mut bytes = vec![0; size(capacity)];
         let mut owner = Owner {
@@ -722,7 +712,7 @@ mod tests {
             incarnation: 1,
             offset: 0,
         };
-        let mut table = Table::open(&mut bytes, capacity, &hash, false);
+        let mut table = Table::open(&mut bytes, capacity, false);
         let ip = IpAddr::from([192, 0, 2, 1]);
         let parent = table.acquire(&mut owner, Some(ip), 1, capacity).unwrap();
         let child = table.stream(parent, 1).unwrap();
@@ -744,7 +734,6 @@ mod tests {
     #[test]
     fn both_free_lists_reuse_released_slots_before_the_unused_tail() {
         for recover in [false, true] {
-            let hash = RandomState::new();
             let mut bytes = vec![0; size(5)];
             let mut first = Owner {
                 slot: 0,
@@ -757,11 +746,11 @@ mod tests {
                 offset: 0,
             };
             let ip = |n| IpAddr::from([192, 0, 2, n]);
-            let mut table = Table::open(&mut bytes, 5, &hash, false);
+            let mut table = Table::open(&mut bytes, 5, false);
             let freed = table.acquire(&mut first, Some(ip(1)), 1, 5).unwrap();
             let live = table.acquire(&mut first, Some(ip(2)), 1, 5).unwrap();
             table.release(freed, true);
-            let mut table = Table::open(&mut bytes, 5, &hash, recover);
+            let mut table = Table::open(&mut bytes, 5, recover);
             assert!(table.acquire(&mut second, Some(ip(2)), 1, 5).is_none());
             assert_eq!(table.acquire(&mut second, Some(ip(3)), 1, 5), Some(freed));
             let stream = table.stream(live, 1).unwrap();
@@ -785,7 +774,6 @@ mod tests {
 
     #[test]
     fn zeroed_header_still_recovers_live_records_beyond_the_first_slot() {
-        let hash = RandomState::new();
         let mut bytes = vec![0; size(3)];
         let mut first = Owner {
             slot: 0,
@@ -797,7 +785,7 @@ mod tests {
             incarnation: 2,
             offset: 0,
         };
-        let mut table = Table::open(&mut bytes, 3, &hash, false);
+        let mut table = Table::open(&mut bytes, 3, false);
         let ip = IpAddr::from([192, 0, 2, 1]);
         let old = table.acquire(&mut first, None, 0, 3).unwrap();
         let live = table.acquire(&mut second, Some(ip), 1, 3).unwrap();
@@ -806,7 +794,7 @@ mod tests {
         for interrupted in [true, false] {
             bytes[..HEADER].fill(0);
             let mut copy = bytes.clone();
-            let mut table = Table::open(&mut copy, 3, &hash, interrupted);
+            let mut table = Table::open(&mut copy, 3, interrupted);
             assert_eq!(table.free_bytes(100), 70);
             assert!(table.acquire(&mut first, Some(ip), 1, 3).is_none());
             table.release(live, true);
@@ -816,48 +804,45 @@ mod tests {
 
     #[test]
     fn interrupted_ip_reservation_does_not_consume_a_slot() {
-        let hash = RandomState::new();
         let mut bytes = vec![0; size(2)];
         let mut owner = Owner {
             slot: 0,
             incarnation: 1,
             offset: 0,
         };
-        let mut table = Table::open(&mut bytes, 2, &hash, false);
+        let mut table = Table::open(&mut bytes, 2, false);
         let ip = |n| IpAddr::from([192, 0, 2, n]);
         assert_eq!(table.reserve_ip(table.lookup_ip(ip(1)), 1), Some(1));
         assert_eq!(bytes[0], 1);
-        let mut table = Table::open(&mut bytes, 2, &hash, true);
+        let mut table = Table::open(&mut bytes, 2, true);
         assert!(table.acquire(&mut owner, Some(ip(1)), 1, 2).is_some());
         assert!(table.acquire(&mut owner, Some(ip(2)), 1, 2).is_some());
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn prepared_ip_matches_locked_lookup_across_recovery() {
         for capacity in [3, 17, 256] {
-            let hash = RandomState::new();
             let mut original = vec![0; size(capacity)];
             let mut owner = Owner {
                 slot: 1,
                 incarnation: 2,
                 offset: 0,
             };
-            let mut table = Table::open(&mut original, capacity, &hash, false);
+            let mut table = Table::open(&mut original, capacity, false);
             let first = table.acquire(&mut owner, None, 0, capacity).unwrap();
             let second = table.acquire(&mut owner, None, 0, capacity).unwrap();
             let mut prepared = original.clone();
             for text in ["192.0.2.7", "::ffff:192.0.2.7", "2001:db8::17", "::1"] {
                 let ip = text.parse().unwrap();
-                let lookup = prepare_ip(ip, &hash, capacity);
-                let mut a = Table::open(&mut original, capacity, &hash, false);
+                let lookup = prepare_ip(ip, IpHash::Fixture, capacity);
+                let mut a = Table::open(&mut original, capacity, false);
                 assert_eq!(lookup.bucket, a.bucket(&lookup.key));
                 assert!(a.admit_head(first, ip, 1));
-                let mut b = Table::open(&mut prepared, capacity, &hash, false);
+                let mut b = Table::open(&mut prepared, capacity, false);
                 assert!(b.admit_prepared(first, lookup, 1));
                 assert_eq!(original, prepared);
-                let mut a = Table::open(&mut original, capacity, &hash, true);
-                let mut b = Table::open(&mut prepared, capacity, &hash, true);
+                let mut a = Table::open(&mut original, capacity, true);
+                let mut b = Table::open(&mut prepared, capacity, true);
                 assert!(!a.admit_head(second, ip, 1));
                 assert!(!b.admit_prepared(second, lookup, 1));
                 assert!(a.admit_head(second, ip, 0));
@@ -871,9 +856,17 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn independently_started_workers_share_ip_buckets_even_after_recovery() {
+        use aeg_maia::memory::{RegionSpec, SharedMemory};
+        use std::sync::Arc;
+        let spec = RegionSpec {
+            name: "http::admission".into(),
+            bytes: size(128),
+        };
+        let memory = Arc::new(SharedMemory::create_with_regions(16384, &[spec]).unwrap());
+        let attach = || memory.region("http::admission").unwrap();
         let mut storage = vec![0; size(128)];
         let mut owner = Owner {
             slot: 1,
@@ -886,14 +879,15 @@ mod tests {
             offset: 0,
         };
         let ip = |n| IpAddr::from([192, 0, 2, n]);
-        let first = RandomState::new();
-        let mut table = Table::open(&mut storage, 128, &first, false);
+        let first = attach();
+        let mut table = Table::try_open(&mut storage, 128, IpHash::Zone(&first), false).unwrap();
         for n in 1..=32 {
             table.acquire(&mut owner, Some(ip(n)), 1, 128).unwrap();
         }
         for rebuild in [false, true, false] {
-            let next = RandomState::new();
-            let mut table = Table::open(&mut storage, 128, &next, rebuild);
+            let next = attach();
+            let mut table =
+                Table::try_open(&mut storage, 128, IpHash::Zone(&next), rebuild).unwrap();
             for n in 1..=32 {
                 assert!(table.acquire(&mut other, Some(ip(n)), 1, 128).is_none());
             }
@@ -904,14 +898,13 @@ mod tests {
 
     #[test]
     fn recovery_refuses_unprovable_leases_before_rewriting_indices() {
-        let hash = RandomState::new();
         let mut storage = vec![0; size(4)];
         let mut owner = Owner {
             slot: 1,
             incarnation: 3,
             offset: 0,
         };
-        let mut table = Table::open(&mut storage, 4, &hash, false);
+        let mut table = Table::open(&mut storage, 4, false);
         let a = table
             .acquire(&mut owner, Some("192.0.2.1".parse().unwrap()), 1, 4)
             .unwrap();
@@ -941,7 +934,7 @@ mod tests {
             bad[offset..offset + value.len()].copy_from_slice(&value);
             let before = bad.clone();
             assert!(
-                Table::try_open(&mut bad, 4, &hash, true).is_none(),
+                Table::try_open(&mut bad, 4, IpHash::Fixture, true).is_none(),
                 "offset {offset}"
             );
             assert_eq!(bad, before);
@@ -950,14 +943,13 @@ mod tests {
 
     #[test]
     fn migration_reuses_the_last_address_record_and_survives_rebuild() {
-        let hash = RandomState::new();
         let mut storage = vec![0; size(2)];
         let mut owner = Owner {
             slot: 1,
             incarnation: 1,
             offset: 0,
         };
-        let mut table = Table::open(&mut storage, 2, &hash, false);
+        let mut table = Table::open(&mut storage, 2, false);
         let first = IpAddr::from([192, 0, 2, 1]);
         let second = IpAddr::from([192, 0, 2, 2]);
         let third = IpAddr::from([192, 0, 2, 3]);
@@ -972,7 +964,7 @@ mod tests {
         assert!(!table.migrate(a, second, 1));
         assert_eq!(table.index(FREE_IP), 0);
         assert!(table.migrate(a, third, 1));
-        let mut table = Table::open(&mut storage, 2, &hash, true);
+        let mut table = Table::open(&mut storage, 2, true);
         assert_eq!(table.index(ACTIVE), 2);
         assert_eq!(table.free_bytes(1024), 960);
         table.release(b, true);
@@ -985,9 +977,8 @@ mod tests {
 
     #[test]
     fn handshake_subquota_survives_validation_owner_death_and_slot_reuse() {
-        let hash = RandomState::new();
         let mut storage = vec![0; size(8)];
-        let mut table = Table::open(&mut storage, 8, &hash, false);
+        let mut table = Table::open(&mut storage, 8, false);
         let mut alive = Owner {
             slot: 1,
             incarnation: 10,
@@ -1017,7 +1008,7 @@ mod tests {
         table.begin(table.connection(interrupted));
         table.set_handshakes(0);
 
-        let mut table = Table::open(&mut storage, 8, &hash, true);
+        let mut table = Table::open(&mut storage, 8, true);
         assert_eq!(table.handshakes(), 2);
         assert_eq!(table.index(ACTIVE), 3);
         // A new generation sees the surviving claims under a lower limit.
@@ -1053,9 +1044,8 @@ mod tests {
 
     #[test]
     fn rebuild_and_reap_preserve_separate_tcp_and_stream_limits() {
-        let hash = RandomState::new();
         let mut storage = vec![0; size(5)];
-        let mut table = Table::open(&mut storage, 5, &hash, false);
+        let mut table = Table::open(&mut storage, 5, false);
         let mut proxy = Owner {
             slot: 10,
             incarnation: 15,
@@ -1086,7 +1076,7 @@ mod tests {
         assert_eq!(table.available(second, 1024), 0);
         // An interrupted stream mutation cannot turn a stream slot into TCP.
         table.begin(table.connection(b));
-        let mut table = Table::open(&mut storage, 5, &hash, true);
+        let mut table = Table::open(&mut storage, 5, true);
         assert_eq!(table.available(second, 1024), 200);
         assert!(table.acquire(&mut direct, Some(ip), 0, 2).is_none());
         let recycled = table.stream(first, 3).unwrap();
@@ -1114,7 +1104,6 @@ mod tests {
 
     #[test]
     fn interrupted_reuse_of_an_empty_owner_list_cannot_reclaim_a_live_slot() {
-        let hash = RandomState::new();
         let mut storage = vec![0; size(3)];
         let mut first = Owner {
             slot: 16,
@@ -1122,12 +1111,12 @@ mod tests {
             offset: 0,
         };
         let ip = "192.0.2.80".parse().unwrap();
-        let mut table = Table::open(&mut storage, 3, &hash, false);
+        let mut table = Table::open(&mut storage, 3, false);
         let id = table.acquire(&mut first, Some(ip), 1, usize::MAX).unwrap();
         table.release(id, true);
         // The writer died after replacing the slot but before the incarnation.
         table.set_index(first.offset + SLOT, 42);
-        let mut table = Table::open(&mut storage, 3, &hash, true);
+        let mut table = Table::open(&mut storage, 3, true);
         table.acquire(&mut first, Some(ip), 1, usize::MAX).unwrap();
         assert!(table.reap(&BTreeMap::from([(42, 18)])));
         assert!(table.acquire(&mut first, Some(ip), 1, usize::MAX).is_none());
@@ -1135,7 +1124,6 @@ mod tests {
 
     #[test]
     fn rebuild_restores_counts_and_lists_after_an_interrupted_charge() {
-        let hash = RandomState::new();
         let mut storage = vec![0; size(4)];
         let mut first = Owner {
             slot: 72,
@@ -1148,7 +1136,7 @@ mod tests {
             offset: 0,
         };
         let ip = "192.0.2.80".parse().unwrap();
-        let mut table = Table::open(&mut storage, 4, &hash, false);
+        let mut table = Table::open(&mut storage, 4, false);
         let good = table.acquire(&mut first, Some(ip), 2, usize::MAX).unwrap();
         let interrupted = table.acquire(&mut other, Some(ip), 2, usize::MAX).unwrap();
         assert!(table.retain(good, 1024, 100));
@@ -1159,7 +1147,7 @@ mod tests {
         table.write(USED, u64::MAX);
         table.set_index(FREE, u32::MAX as usize);
         table.set_index(ACTIVE, u32::MAX as usize);
-        let mut table = Table::open(&mut storage, 4, &hash, true);
+        let mut table = Table::open(&mut storage, 4, true);
         assert!(table.acquire(&mut first, None, 0, 1).is_none());
         let next = table.acquire(&mut first, Some(ip), 2, 2).unwrap();
         assert_eq!(table.available(next, 1024), 924);
@@ -1175,9 +1163,8 @@ mod tests {
 
     #[test]
     fn lower_limits_apply_to_existing_usage_without_preventing_shrinks() {
-        let hash = RandomState::new();
         let mut storage = vec![0; size(3)];
-        let mut table = Table::open(&mut storage, 3, &hash, false);
+        let mut table = Table::open(&mut storage, 3, false);
         let mut owner = Owner {
             slot: 1,
             incarnation: 1,
@@ -1203,9 +1190,8 @@ mod tests {
 
     #[test]
     fn reap_runs_in_bounded_batches_and_preserves_survivors_and_new_incarnations() {
-        let hash = RandomState::new();
         let mut storage = vec![0; size(512)];
-        let mut table = Table::open(&mut storage, 512, &hash, false);
+        let mut table = Table::open(&mut storage, 512, false);
         let mut alive = Owner {
             slot: 41,
             incarnation: 2,

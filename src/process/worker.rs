@@ -32,6 +32,8 @@ use {
 
 #[derive(Default)]
 struct PeerState {
+    revision: Option<u64>,
+    exits: Arc<BTreeMap<usize, u64>>,
     entries: BTreeMap<usize, PeerInfo>,
     reaped: Arc<BTreeMap<usize, u64>>,
 }
@@ -46,6 +48,7 @@ impl PeerState {
 
 #[derive(Default)]
 pub(super) struct PeerTable {
+    owner: Option<super::ownership::Owner>,
     state: Mutex<PeerState>,
 }
 impl PeerTable {
@@ -54,9 +57,11 @@ impl PeerTable {
         reaped: BTreeMap<usize, u64>,
     ) -> Self {
         Self {
+            owner: None,
             state: Mutex::new(PeerState {
                 entries: snapshot.into_iter().map(|info| (info.slot, info)).collect(),
                 reaped: Arc::new(reaped),
+                ..Default::default()
             }),
         }
     }
@@ -100,6 +105,22 @@ impl PeerTable {
     }
 }
 impl PeerDirectory for PeerTable {
+    fn shared_slot(&self, local: usize) -> usize {
+        self.owner.as_ref().map_or(local, |owner| owner.slot)
+    }
+
+    fn shared_reaped(&self) -> Arc<BTreeMap<usize, u64>> {
+        let Some(owner) = &self.owner else {
+            return self.reaped();
+        };
+        let mut state = self.state();
+        let PeerState {
+            revision, exits, ..
+        } = &mut *state;
+        owner.refresh(revision, exits);
+        exits.clone()
+    }
+
     fn peers(&self) -> Vec<PeerInfo> {
         self.state().entries.values().cloned().collect()
     }
@@ -241,6 +262,8 @@ pub(super) fn run(
             },
     } = init;
     config.validate()?;
+    let mut inherited_peers = inherited_peers;
+    inherited_peers.owner = Some(super::ownership::Owner::enter(&shared, incarnation)?);
     let peers = Arc::new(inherited_peers);
     let identity = PeerInfo {
         slot,
@@ -355,6 +378,7 @@ pub(super) fn run(
     ctx.connector.register_udp(&poller, UDP_TOKEN)?;
     let managed_layout = listeners.managed.as_ref().map(|s| s.layout.clone());
     let mut udp_access = incarnation;
+    let mut prepared_upgrade = false;
     let mut dormant = None;
     let mut managed = listeners
         .managed
@@ -468,7 +492,11 @@ pub(super) fn run(
                             });
                         }
                     },
-                    Wire::Activate if !draining => {
+                    Wire::Activate if !draining && prepared_upgrade => {
+                        prepared_upgrade = false;
+                        ctx.accepting.store(true, Ordering::Release);
+                    }
+                    Wire::Activate | Wire::PrepareUpgrade if !draining => {
                         acceptor.activate(
                             #[cfg(target_os = "linux")]
                             &poller,
@@ -478,7 +506,10 @@ pub(super) fn run(
                             ctx.connector.prepare_windows_udp();
                             waiting_for_udp = upgrade_inbox.is_some();
                         }
-                        ctx.accepting.store(true, Ordering::Release);
+                        // The old master still needs the shared accept mutex.
+                        // Only the successor is gated, including its health checks.
+                        prepared_upgrade = matches!(message, Wire::PrepareUpgrade);
+                        ctx.accepting.store(!prepared_upgrade, Ordering::Release);
                         outgoing.push_back(Wire::Activated);
                     }
                     Wire::StopManagedUdp(access) if access == udp_access => {

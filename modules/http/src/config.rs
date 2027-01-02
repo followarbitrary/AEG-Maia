@@ -97,7 +97,7 @@ pub struct HttpConfig {
     pub websocket_routes_compiled: bool,
     /// Enabled instances, in declaration order within a priority.
     pub phase_modules: Vec<crate::PhaseConfig>,
-    /// Named groups share scheduling and health across routes and workers of the same master.
+    /// Named groups share scheduling and health across routes and workers sharing a mapping.
     pub upstreams: BTreeMap<String, UpstreamConfig>,
     /// Maximum simultaneous proxy exchanges in this worker.
     pub proxy_max_in_flight: usize,
@@ -108,7 +108,7 @@ pub struct HttpConfig {
     /// Wait for a complete upstream response head, then each body read.
     /// Defaults to idle_timeout_ms, independently of idle pool expiry.
     pub proxy_response_timeout_ms: Option<u64>,
-    /// Concurrent TCP and QUIC connections across all workers of one master.
+    /// Concurrent TCP and QUIC connections across all workers sharing a mapping.
     pub max_connections: usize,
     /// Concurrent streams per HTTP/2 or HTTP/3 connection, including
     /// upstream connections regardless of the listener protocol.
@@ -125,7 +125,7 @@ pub struct HttpConfig {
     pub max_hpack_bytes_per_sec: u32,
     /// Encoded HTTP/3 field sections and QPACK instructions per second.
     pub max_qpack_bytes_per_sec: u32,
-    /// Master-wide IP quota for direct connections and active requests via trusted
+    /// Shared IP quota for direct connections and active requests via trusted
     /// proxies, counted together (zero disables the default quota).
     pub max_connections_per_ip: usize,
     /// Per-client exceptions, for example a shared NAT address. Never grants proxy trust.
@@ -432,7 +432,7 @@ pub struct CacheConfig {
     pub max_bytes: usize,
     /// Maximum response body size eligible for storage.
     pub max_object_bytes: usize,
-    /// Collapse concurrent cache misses on this worker.
+    /// Collapse concurrent GET misses across workers sharing a cache namespace.
     pub coalesce: bool,
     pub coalesce_timeout_ms: u64,
     /// Stale windows after freshness expires. Zero disables each policy.

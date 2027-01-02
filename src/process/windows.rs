@@ -4,6 +4,7 @@
 mod acceptor;
 #[path = "master.rs"]
 mod master;
+pub(crate) mod ownership;
 pub use master::status::{
     ManagedUdpStatus, MasterState, ReloadMode, ReloadResult, ReloadStatus, RuntimeStatus, UdpPhase,
     WorkerState, WorkerStatus, status,
@@ -463,6 +464,7 @@ type RelaySender = crate::platform::windows::relay::Sender;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
+    memory_namespace: String,
     cpu: Option<usize>,
     tls_certificates: [u8; 32],
     namespace: String,
@@ -488,6 +490,7 @@ struct WorkerStart {
 fn spawn_worker<'a>(
     job: &Job,
     namespace: &Namespace,
+    memory_namespace: &str,
     incarnation: u64,
     tls_certificates: [u8; 32],
     cpu: Option<usize>,
@@ -538,6 +541,7 @@ fn spawn_worker<'a>(
         (Some(token), Some(relay))
     };
     let snapshot = serde_json::to_vec(&Snapshot {
+        memory_namespace: memory_namespace.to_owned(),
         cpu,
         tls_certificates,
         namespace: namespace.0.clone(),
@@ -760,8 +764,12 @@ fn bootstrap_worker(channel: &Channel, pid: u32, registry: Registry) -> Result<i
         );
     }
     listeners.tls = tls;
-    let (bytes, regions) = crate::shared_layout(&init.config, &registry)?;
-    let memory = SharedMemory::open_named_zones(&snapshot.namespace, bytes, &regions)?;
+    let plan = ownership::layout(&init.config, &registry)?;
+    let mut memory =
+        SharedMemory::open_named_zones(&snapshot.memory_namespace, plan.bytes, &plan.zones)?;
+    memory.generation_base = init.worker.incarnation & !(ownership::EPOCH - 1);
+    let memory = Arc::new(memory);
+    ownership::bind_counters(&memory, plan.declared, plan.counters, false)?;
     let logger = worker_logger(pid, &init, variables, snapshot.logs)?;
     let peers = worker::PeerTable::new(snapshot.peers, snapshot.reaped);
     Ok(master::run_worker(channel, logger, |logger| {
@@ -773,7 +781,7 @@ fn bootstrap_worker(channel: &Channel, pid: u32, registry: Registry) -> Result<i
                 init,
             },
             listeners,
-            Arc::new(memory),
+            memory,
             &registry,
             logger,
         )

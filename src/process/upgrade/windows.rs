@@ -229,7 +229,12 @@ impl Packet for Transfer {
         };
         let message = Frame::decode(frame)?;
         let expected = match message {
-            Frame::Listener | Frame::Datagram { .. } => Some(size_of::<WSAPROTOCOL_INFOW>()),
+            Frame::Listener | Frame::Datagram { .. } | Frame::Plain(_) => {
+                Some(size_of::<WSAPROTOCOL_INFOW>())
+            }
+            Frame::Managed(_) if message.descriptor_count() == 1 => {
+                Some(size_of::<WSAPROTOCOL_INFOW>())
+            }
             Frame::Route { .. } => Some(WORD),
             Frame::Lock => Some(WORD + 4 + TOKEN_BYTES),
             _ => None,
@@ -623,6 +628,70 @@ impl Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_udp_retries_the_same_winsock_record_on_a_full_pipe() {
+        use crate::ipc::{ControlMessage, FailureFrame, HEADER_SIZE, MAX_FRAME_SIZE};
+        use std::net::UdpSocket;
+
+        let pid = std::process::id();
+        let name = Namespace::new().unwrap().0;
+        let channel = Rc::new(Channel::listen(&name).unwrap());
+        let client = Channel::connect(&name, pid).unwrap();
+        assert_eq!(channel.accept_client(Ok).unwrap(), Some(pid));
+        // SAFETY: keep a private non-inherited handle to the test process.
+        let peer = unsafe { owned(OpenProcess(PROCESS_SYNCHRONIZE, 0, pid)).unwrap() };
+        let mut session = Session {
+            channel,
+            peer: Peer(peer),
+            pending: None,
+            decision: Decision::create().unwrap(),
+        };
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let backend = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = backend.local_addr().unwrap();
+        socket.connect(addr).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let source = socket.local_addr().unwrap();
+        let install: super::super::Change = serde_json::from_value(serde_json::json!({
+            "Install": {
+                "key": [addr, 7], "slot": 0, "partition": 0,
+                "client": addr, "local": addr, "source": source, "backend": addr
+            }
+        }))
+        .unwrap();
+        let send = |s: &mut Session| {
+            s.send_resource(
+                Frame::Managed(Box::new(install.clone())),
+                Some(&Resource::Udp(&socket)),
+                pid,
+            )
+        };
+        let fill = ControlMessage::Failed(FailureFrame {
+            message: "x".repeat(MAX_FRAME_SIZE - HEADER_SIZE - 4),
+        });
+        session.send(&fill, None).unwrap();
+        assert_eq!(
+            send(&mut session).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let cached = session.pending.as_ref().unwrap().fd.clone();
+        assert_eq!(
+            send(&mut session).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(client.recv::<ControlMessage>().unwrap().is_some());
+        send(&mut session).unwrap();
+        assert!(session.pending.is_none());
+        let packet = client.recv::<Transfer>().unwrap().unwrap().message;
+        assert_eq!(packet.message, Frame::Managed(Box::new(install)));
+        assert_eq!(packet.fd, cached);
+        assert!(Transfer::decode(&packet.message.encode().unwrap()).is_err());
+        let imported = super::super::udp::import_session(packet.fd).unwrap();
+        assert_eq!(imported.local_addr().unwrap(), source);
+        assert_eq!(imported.peer_addr().unwrap(), addr);
+        assert!(client.recv::<Transfer>().unwrap().is_none());
+    }
 
     #[test]
     fn only_one_side_can_decide_the_handoff() {

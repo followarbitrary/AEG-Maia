@@ -128,6 +128,24 @@ fn capacity_applies_to_the_directory_and_only_complete_responses_are_replaced() 
 }
 
 #[test]
+fn a_lost_lease_before_rename_preserves_the_replacement_record() {
+    let dir = Dir::new();
+    let directory = Directory::new(&dir.0, 4096, 1024);
+    let id = [1; 32];
+    directory.write(id, &entry(b"new")).unwrap();
+    let temp = dir.file(1).with_file_name("incoming.tmp");
+    let mut staged = false;
+    let result = directory.write_if_current(id, &entry(b"old"), || {
+        staged |= temp.exists();
+        !staged
+    });
+    assert!(staged);
+    assert!(result.is_none());
+    assert!(!temp.exists());
+    assert_eq!(directory.read(id).unwrap().0.body.as_ref(), b"new");
+}
+
+#[test]
 fn a_reload_cannot_spend_the_directory_budget_under_two_shard_layouts() {
     const MIB: usize = 1024 * 1024;
     let dir = Dir::new();

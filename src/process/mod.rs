@@ -1,6 +1,7 @@
 //! Linux supervisor. The master is deliberately single-threaded: no fork+exec.
 mod acceptor;
 mod master;
+pub(crate) mod ownership;
 pub use master::status::{
     ManagedUdpStatus, MasterState, ReloadMode, ReloadResult, ReloadStatus, RuntimeStatus, UdpPhase,
     WorkerState, WorkerStatus, status,

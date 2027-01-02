@@ -1,5 +1,5 @@
 //! Real HTTP workers, including overlap during reload and a same-slot restart.
-use super::{Runtime, address, connect, windows};
+use super::{Runtime, address, connect, read_head, windows};
 use aeg_maia::process::Control;
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -44,14 +44,22 @@ fn upload(addr: SocketAddr, fields: &str) -> Client {
     client
 }
 
-fn get(addr: SocketAddr, ip: &str, status: u16) {
+fn request(addr: SocketAddr, ip: &str) -> Client {
     let mut client = Client::new(connect(addr));
     write!(
         client.get_mut(),
         "GET / HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: {ip}\r\nConnection: close\r\n\r\n"
     )
     .unwrap();
-    response(&mut client, status, if status == 200 { "new" } else { "" });
+    client
+}
+
+fn get(addr: SocketAddr, ip: &str, status: u16) {
+    response(
+        &mut request(addr, ip),
+        status,
+        if status == 200 { "new" } else { "" },
+    );
 }
 
 fn response(client: &mut Client, status: u16, body: &str) {
@@ -122,6 +130,42 @@ fn new_generation_respects_a_forwarded_ip_held_by_the_draining_worker() {
     response(&mut old, 200, "old");
     runtime.wait_log("master: reaped generation=1");
     get(addr, "192.0.2.11", 200);
+    runtime.stop();
+}
+
+#[test]
+fn binary_upgrade_preserves_ip_charges_and_recovers_when_the_draining_master_dies() {
+    let limits = "max_connections = 4\ntrusted_proxies = ['127.0.0.1']";
+    let mut runtime = Runtime::new();
+    let addr = address();
+    runtime.start(&config(addr, "old", limits));
+    let _old = upload(addr, "X-Forwarded-For: 192.0.2.11\r\n");
+    runtime.write(&config(addr, "new", limits));
+    let mut previous = runtime.upgrade_http("http-only");
+    runtime.wait_log("master: quiesced generation=1");
+    previous.assert_running();
+    get(addr, "192.0.2.11", 503);
+    let mut new = upload(addr, "X-Forwarded-For: 192.0.2.12\r\n");
+
+    // Both masters call their sole worker generation 1, slot 0. Closing
+    // the old job must release only its lease, even without a reap message.
+    previous.0.kill().unwrap();
+    assert!(!previous.status().success());
+    runtime.wait_for("release of the predecessor's IP charge", || {
+        let mut client = request(addr, "192.0.2.11");
+        let reply = read_head(&mut client);
+        if reply.starts_with("HTTP/1.1 503 ") {
+            return false;
+        }
+        assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+        let mut body = [0; 3];
+        client.read_exact(&mut body).unwrap();
+        assert_eq!(&body, b"new");
+        true
+    });
+    get(addr, "192.0.2.12", 503);
+    new.get_mut().write_all(b"x").unwrap();
+    response(&mut new, 200, "new");
     runtime.stop();
 }
 

@@ -103,9 +103,11 @@ max_backoff_ms = 5000
 # protocol roles and receive queues. Both versions must support the queue layout.
 # Check worker_identity and upstream Unix socket permissions before upgrading.
 # New QUIC connections use the new binary. Accepted HTTP/3 streams drain in the old one.
-# Shared memory starts fresh. Plain UDP modules own their session state.
-# Changing pid_file requires a full restart. Changes to worker_identity, timer.backend,
-# memory.shared_bytes, memory.region_bytes or the shared region layout need a new master.
+# Compatible upgrades retain shared memory and managed UDP sessions. Both
+# binaries must support mapping transfer. A legacy source starts a fresh mapping.
+# Keep group names, queue counts and managed UDP plans unchanged.
+# Changing pid_file, memory budgets or incompatible shared layouts requires
+# a full restart. Changing worker_identity or timer.backend needs a new master.
 
 # ============================================================================
 # 2. Worker-private memory pool and one shared mapping
@@ -117,18 +119,18 @@ max_backoff_ms = 5000
 # pool_max_cached_bytes = 8388608
 # Idle pooled-block retention: 1..86400000; default 30000 ms.
 # pool_idle_ms = 30000
-# One mapping spans all workers and reloads under the same master.
+# One mapping spans workers, reloads and compatible binary upgrades.
+# Core separately reserves about 2 MiB for worker identities and counters.
 # The base size covers the accept mutex and atomic slots (4096..isize::MAX bytes).
 shared_bytes = 1048576
 # All modules share this additional budget for named regions, locks and padding.
 # Both budgets default to 1 MiB. region_bytes accepts 0..isize::MAX, but the
 # registered modules must fit. The master allocates only the space they need.
 # Use either region_bytes or its legacy alias generation_shared_bytes.
-# Registering HTTP reserves space for admission, upstream state and cache
-# invalidation even before enabling listeners.
+# Registering HTTP reserves space for admission, upstream state, cache
+# invalidation and shared responses even before enabling listeners.
 # The admission table holds C = min(floor(region_bytes / 128),
-# 131072) records. Budget 72 * C bytes plus 48 bytes on Linux or 56 bytes
-# on Windows, plus locks and alignment.
+# 131072) records. Budget 72 * C bytes plus 48 bytes, locks and alignment.
 # Each TCP or QUIC connection and each in-flight v2 or v3 request stream uses
 # one record. Reserving max_connections records leaves C - max_connections for
 # streams (8192 - 1024 = 7168 by default), including draining generations.
@@ -137,7 +139,9 @@ shared_bytes = 1048576
 # request or session. Ordinary requests then reserve 256 KiB of headroom.
 # Active v2/v3 probes need a worker record. If all records are in use,
 # a probe skips that round without changing the node's health state.
-# The upstream state pool uses 3/8 of region_bytes across all generations.
+# The shared response zone takes H = clamp(floor(region_bytes / 8) - 256,
+# 512, 33554432) bytes. The upstream state pool takes
+# 3 * floor(region_bytes / 8) - H - 256 bytes (256 KiB by default).
 # The cache uses clamp(floor(region_bytes / 256), 1, 65536) shared 8-byte
 # counters (32 KiB by default), plus a zone header, lock and alignment.
 # Each registered Echo instance also needs 8 bytes for counters plus lock
@@ -313,8 +317,8 @@ tcp_nodelay = true
 # an explicit port must match. IPv6 is a STRING with brackets. No DNS/IDNA/wildcard suffixes.
 # [] denies all hosts; '*' is the sole wildcard. Invalid Host returns 400; denied Host 403.
 allowed_hosts = ["localhost", "127.0.0.1", "[::1]"]
-# Connection, IP and buffer limits span all listeners and workers under one master,
-# including draining generations.
+# Connection, IP and buffer limits span all listeners and workers sharing the
+# mapping, including draining workers from a previous binary.
 # On reload, new workers apply the new limits to the combined usage.
 # In-flight TCP requests and accepted QUIC streams keep their original
 # settings and continue to count against the shared limits while draining.
@@ -619,11 +623,12 @@ include = "listeners/http.toml"  # Import this listener's default routes.
 # Budget for headers, indexes and in-flight data as well as cached bodies.
 # Streamed fills need free bytes until complete. A failed fill preserves old hits.
 # Hits skip the handler. Successful writes to the same route invalidate all
-# variants for that Host, scheme and URI across workers of the same master.
+# variants for that Host, scheme and URI across workers sharing the mapping.
 # Cache settings apply per route. ttl_secs controls freshness, max_entries caps
 # the entry count, max_bytes limits total bytes and max_object_bytes limits one body.
 # To set individual cache options, use the cache table below instead of the inline value.
-# Keep a dedicated directory outside static roots. Reload starts cold.
+# Keep a dedicated directory outside static roots. Reload can reuse shared
+# and disk entries for unchanged routes. PURGE changed files at the same path.
 # Only enable for content that all clients can share.
 # BEGIN OPTIONAL STATIC
 # [[modules.http.listeners.routes]]
@@ -639,7 +644,7 @@ include = "listeners/http.toml"  # Import this listener's default routes.
 # Optional on the GET route above, up to 256 KiB per file.
 # cache = { ttl_secs = 60, max_entries = 1024, max_bytes = 8388608, max_object_bytes = 262144 }
 # [modules.http.listeners.routes.cache]
-# coalesce = true                 # Share a cache fill across concurrent GETs per worker.
+# coalesce = true                 # Share one cache fill across workers.
 # coalesce_timeout_ms = 1000      # Limit how long other requests wait for a fill.
 # stale_if_error_secs = 60        # Serve stale data for this long on an upstream failure.
 # stale_while_revalidate_secs = 5 # Serve stale data during a background refresh.

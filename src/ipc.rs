@@ -21,6 +21,7 @@
 //! Kinds 14 and (on Linux) 19 and 21 take one FD. All other kinds require zero FDs, including
 //! metadata-only AddPeer. Earlier versions are rejected. Header size and other
 //! payload layouts are unchanged.
+//! Kind 22 registers upgrade listeners but keeps acceptance off until Activate.
 //! Kinds 20 and 21 negotiate a replacement registry channel and watermark. Payloads use fixed-width scalar fields, u32 byte/collection
 //! lengths and recursively tagged TOML values. Strings
 //! are UTF-8. Paths additionally support native Unix bytes and Windows UTF-16LE,
@@ -91,6 +92,7 @@ pub enum ControlMessage {
     Init(InitFrame),
     Ready,
     Activate,
+    PrepareUpgrade,
     Activated,
     Quit,
     Quiesced,
@@ -167,7 +169,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 fn expected_descriptors(kind: u16) -> io::Result<u16> {
     match kind {
-        1..=13 | 15..=18 | 20 => Ok(0),
+        1..=13 | 15..=18 | 20 | 22 => Ok(0),
         14 => Ok(1),
         19 | 21 => Ok(u16::from(cfg!(target_os = "linux"))),
         _ => Err(invalid("unknown control message kind")),
@@ -292,6 +294,7 @@ impl Packet for ControlMessage {
             Self::Init(_) => unreachable!(),
             Self::Ready => 2,
             Self::Activate => 3,
+            Self::PrepareUpgrade => 22,
             Self::Activated => 4,
             Self::Quit => 5,
             Self::Quiesced => 6,
@@ -421,6 +424,7 @@ impl Packet for ControlMessage {
             }
             2 => Self::Ready,
             3 => Self::Activate,
+            22 => Self::PrepareUpgrade,
             4 => Self::Activated,
             5 => Self::Quit,
             6 => Self::Quiesced,
@@ -1229,6 +1233,10 @@ mod tests {
             assert_eq!(usize::from(header.kind), index + 1);
             assert_eq!(header.fd_count, 0);
         }
+        assert_eq!(
+            roundtrip(&ControlMessage::PrepareUpgrade).descriptor_count(),
+            0
+        );
         let restore = ControlMessage::RestoreManagedUdp {
             previous: 3,
             access: 101,

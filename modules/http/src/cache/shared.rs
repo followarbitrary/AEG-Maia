@@ -1,4 +1,4 @@
-//! Master-wide write barriers shared across worker generations.
+//! Write barriers shared across worker generations and compatible binary upgrades.
 
 use crate::{HttpConfig, config::RoutingScope};
 use aeg_maia::memory::{LayoutKind, Region, RegionSpec, SharedMemory, ZoneSpec};
@@ -24,26 +24,42 @@ pub(crate) fn zone(spec: RegionSpec) -> ZoneSpec {
     ZoneSpec::atomic(spec.name, spec.bytes).schema(1, SCHEMA)
 }
 
-/// Disk entries are local to a routing table. Write barriers must also
+/// Shared responses are local to a routing table. Write barriers must also
 /// reach workers whose table previously served any of the same endpoints.
-pub(crate) struct Scope {
-    pub(super) listener_key: Option<Arc<str>>,
+pub(crate) struct Scope<'a> {
+    config: &'a HttpConfig,
+    routing: RoutingScope<'a>,
+    identity: super::Target,
     pub(super) endpoints: Arc<[u64]>,
 }
 
-impl Scope {
-    pub(crate) fn new(config: &HttpConfig, routing: RoutingScope<'_>, key: Option<&str>) -> Self {
+impl<'a> Scope<'a> {
+    pub(crate) fn new(
+        config: &'a HttpConfig,
+        routing: RoutingScope<'a>,
+        key: Option<&str>,
+    ) -> Self {
         let mut endpoints = Vec::new();
-        let mut add = |address: &str, tcp: bool, udp: bool, tls: bool| {
+        let mut policies = Vec::<super::Target>::new();
+        let mut add = |address: &str,
+                       tcp: bool,
+                       udp: bool,
+                       tls: Option<&crate::HttpTlsConfig>,
+                       proxy: bool| {
             let address = address.parse::<SocketAddr>().expect("validated listener");
             // One inherited table may serve both schemes. A later switch
             // from cleartext to TLS must not link two unrelated TLS ports.
-            let scheme = if tls { "https" } else { "http" };
+            let scheme = if tls.is_some() { "https" } else { "http" };
             for (transport, enabled) in [("tcp", tcp), ("udp", udp)] {
                 if enabled {
                     let endpoint = format!("{scheme}/{transport}/{address}");
                     let digest = ring::digest::digest(&ring::digest::SHA256, endpoint.as_bytes());
                     endpoints.push(u64::from_le_bytes(digest.as_ref()[..8].try_into().unwrap()));
+                    // Policy changes isolate content but must not break
+                    // invalidation from writes still running on old workers.
+                    let policy = format!("{endpoint} {proxy} {tls:?}");
+                    let digest = ring::digest::digest(&ring::digest::SHA256, policy.as_bytes());
+                    policies.push(digest.as_ref().try_into().unwrap());
                 }
             }
         };
@@ -52,7 +68,8 @@ impl Scope {
                 &listener.address,
                 routing.supports("v1") || routing.supports("v2"),
                 routing.supports("v3"),
-                listener.effective_tls(config).is_some(),
+                listener.effective_tls(config),
+                listener.proxy_protocol || routing.sites.iter().any(|site| site.proxy_protocol),
             );
         } else {
             for group in config
@@ -64,7 +81,8 @@ impl Scope {
                         address,
                         group.tcp_mode().is_some(),
                         group.supports("v3"),
-                        group.tls.is_some(),
+                        group.tls,
+                        group.proxy_protocol(),
                     );
                 }
             }
@@ -72,10 +90,67 @@ impl Scope {
             // changes and for standalone routers with no configured listener.
             endpoints.push(0);
         }
+        // Keep the endpoint set in the key. Dropping an endpoint could
+        // otherwise roll a sum of write counters back to an older value.
+        policies.sort_unstable();
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        super::field(&mut hash, key.unwrap_or_default());
+        // Relative static roots, disk paths and credentials resolve under
+        // the launching process's cwd, which can change across an exec.
+        if let Ok(path) = std::env::current_dir() {
+            let bytes = path.as_os_str().as_encoded_bytes();
+            hash.update(&bytes.len().to_be_bytes());
+            hash.update(bytes);
+        } else {
+            // Without a stable directory identity keep this scope private.
+            use ring::rand::{SecureRandom, SystemRandom};
+            let mut nonce = [0; 16];
+            SystemRandom::new()
+                .fill(&mut nonce)
+                .expect("cache scope nonce");
+            hash.update(&nonce);
+        }
+        super::field(
+            &mut hash,
+            &format!(
+                "{:?} {:?} {:?}",
+                config.allowed_hosts, config.trusted_proxies, config.phase_modules
+            ),
+        );
+        for policy in &policies {
+            hash.update(policy);
+        }
         Self {
-            listener_key: key.map(Into::into),
+            config,
+            routing,
+            identity: hash.finish().as_ref().try_into().unwrap(),
             endpoints: endpoints.into(),
         }
+    }
+
+    // Hash parsed settings once at startup. A route can move within its
+    // table without losing its entries. Local upstream names shadow globals.
+    pub(super) fn route(&self, site: usize, index: usize) -> super::Target {
+        let site = site.checked_sub(1).map(|i| &self.routing.sites[i]);
+        let route = site.map_or(self.routing.routes, |s| &s.routes).get(index);
+        let upstream = route
+            .and_then(|r| r.proxy_upstream.as_ref())
+            .and_then(|name| {
+                site.and_then(|s| s.upstreams.get(name))
+                    .or_else(|| self.config.upstreams.get(name))
+            });
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        hash.update(&self.identity);
+        super::field(
+            &mut hash,
+            &format!(
+                "{:?}",
+                site.map(|s| (&s.server_names, s.proxy_protocol, &s.tls))
+            ),
+        );
+        super::field(&mut hash, &format!("{route:?}"));
+        super::field(&mut hash, &format!("{upstream:?}"));
+        hash.finish().as_ref().try_into().unwrap()
     }
 }
 

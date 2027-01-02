@@ -133,6 +133,7 @@ impl Mailbox {
 }
 
 pub(crate) struct Distribution {
+    peer_generation: u64,
     mailbox: Mailbox,
     peers: Arc<dyn PeerDirectory>,
     transport: Arc<dyn PeerTransport>,
@@ -186,8 +187,9 @@ impl Distribution {
                     .shared
                     .region("acme::certificates")
                     .map_err(|e| e.to_string())?,
-                generation: ctx.generation,
+                generation: ctx.shared.generation_id(ctx.generation),
             },
+            peer_generation: ctx.generation,
             peers: ctx.peers.clone(),
             transport: ctx.peer_transport.clone(),
             slot: ctx.slot,
@@ -234,7 +236,7 @@ impl Distribution {
         self.mailbox.write(index, identity, chain, key)?;
         self.wake.notify_one();
         for peer in self.peers.peers() {
-            if peer.slot != self.slot && peer.generation == self.mailbox.generation {
+            if peer.slot != self.slot && peer.generation == self.peer_generation {
                 // Lost hints are harmless. Every worker also polls the selector.
                 let _ = self.transport.try_send(&peer, "acme", HINT);
             }

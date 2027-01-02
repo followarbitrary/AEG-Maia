@@ -209,8 +209,18 @@ impl Directory {
         Some((record, charge))
     }
 
+    #[cfg(test)]
     pub(super) fn write(&self, id: Id, record: &Record) -> Option<()> {
-        if record.body.len() > self.max_body {
+        self.write_if_current(id, record, || true)
+    }
+
+    pub(super) fn write_if_current(
+        &self,
+        id: Id,
+        record: &Record,
+        mut current: impl FnMut() -> bool,
+    ) -> Option<()> {
+        if record.body.len() > self.max_body || !current() {
             return None;
         }
         let metadata = record.metadata()?;
@@ -231,6 +241,9 @@ impl Directory {
             return None;
         }
         let _guard = self.lock_shard(&dir)?;
+        if !current() {
+            return None;
+        }
         let target = dir.join(name(id));
         trim(&dir, available, Some(&target)).ok()?;
         let temp = dir.join(TEMP);
@@ -243,6 +256,11 @@ impl Directory {
             // The checksummed record itself is authoritative on reads.
             file.set_modified(expires)?;
             drop(file);
+            // The write can outlive a lease. Recheck with the shard still
+            // locked so a late writer cannot replace its successor's file.
+            if !current() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             fs::rename(&temp, target)
         })();
         if result.is_err() {

@@ -113,12 +113,21 @@ pub struct RegionHeader {
 pub struct Region {
     pub(super) memory: Arc<SharedMemory>,
     pub(super) index: usize,
+    #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
+    pub(super) declaration: Option<usize>,
     pub(super) seed: u64,
 }
 
 impl Region {
     pub fn spec(&self) -> &ZoneSpec {
-        &self.memory.zones()[self.index]
+        #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
+        {
+            self.memory.region_spec(self.index, self.declaration)
+        }
+        #[cfg(not(all(any(target_os = "linux", windows), target_has_atomic = "64")))]
+        {
+            &self.memory.zones()[self.index]
+        }
     }
     /// FNV-1a with a per-zone salt and a final avalanche. Stable across workers.
     pub fn hash(&self, key: &[u8]) -> u64 {

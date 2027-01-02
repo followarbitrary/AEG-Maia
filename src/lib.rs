@@ -88,7 +88,7 @@ fn validate_loaded(
     .map_err(|e| format!("configuration snapshot: {e}"))?;
     let (variables, tls) = registry.prepare_contexts(&config, sources)?;
     #[cfg(any(target_os = "linux", windows))]
-    shared_layout(&config, registry)?;
+    process::ownership::layout(&config, registry)?;
     Ok((config, variables, tls))
 }
 

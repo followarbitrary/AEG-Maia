@@ -442,6 +442,31 @@ fn newly_queued_control_runs_once_before_backoff_and_ack_wait() {
 }
 
 #[test]
+fn reinstall_and_partition_repair_stay_in_the_readers_master_epoch() {
+    use crate::process::ownership::EPOCH;
+    let (mut b, _peer, meta, _socket) = registry();
+    let access = EPOCH + 1;
+    let last = 2 * EPOCH - 1;
+    b.identify(0, access);
+    assert_eq!(Broker::repair_access(access, last).unwrap(), last);
+    assert!(Broker::repair_access(access, last + 1).is_err());
+    let request = Partition {
+        addr: meta.key.0,
+        q: 0,
+        access,
+        attempt: 0,
+    };
+    b.partition_clock = last;
+    assert!(b.partition(0, request, RepairStep::Request).is_err());
+    assert_eq!(b.partition_clock, last);
+    assert!(b.members[&0].part.is_none());
+    b.partition_clock = last - 1;
+    b.partition(0, request, RepairStep::Request).unwrap();
+    assert_eq!(b.partition_clock, last);
+    assert!(b.members[&0].part.is_some());
+}
+
+#[test]
 fn lease_offer_must_be_confirmed_for_exact_attempt_epoch_and_partition() {
     use store::{Kind, LeaseMsg};
     let mut b = Broker {
@@ -670,4 +695,111 @@ fn compact_registry_checks_narrow_fields_before_publication() {
         meta.slot = slot;
         assert!(BrokerRecord::checked(meta, Some(socket)).is_err());
     }
+}
+
+#[test]
+fn a_delayed_upgrade_candidate_cannot_reopen_a_revoked_reader() {
+    let (store, meta) = store::tests::setup();
+    let mut successor = Broker::default();
+    successor.inherit_bank(0);
+    store.fence(1, 0, true);
+    successor.stores.insert(meta.key.0, store);
+    let _worker = member(&mut successor, 0, 1, Phase::Prepared);
+    assert!(successor.stores[&meta.key.0].fenced(1, 0));
+    successor.commit(1, 1);
+    assert!(!successor.stores[&meta.key.0].fenced(1, 0));
+}
+
+#[test]
+fn only_the_serving_master_retracts_uncommitted_upgrade_leases() {
+    for abort_before_reap in [false, true] {
+        let (store, meta) = store::tests::setup();
+        let addr = meta.key.0;
+        let mut successor = Broker::default();
+        successor.inherit_bank(0);
+        let rows: Vec<_> = (0..store.plan.owner_partitions)
+            .step_by(2)
+            .map(|q| (q, store.plan.candidate_floor()))
+            .collect();
+        let batch = store.reserve(store::Kind::Candidate, 0, 2, &rows).unwrap();
+        successor.stores.insert(addr, store);
+        let _worker = member(&mut successor, 0, 1, Phase::Loaded);
+        let m = successor.members.get_mut(&0).unwrap();
+        m.import_lease(&successor.stores, addr, batch.clone())
+            .unwrap();
+        m.seal_leases(&successor.stores).unwrap();
+        if abort_before_reap {
+            successor.abort(1);
+        }
+        successor.reap(0, 1);
+        assert!(batch.valid(&successor.stores[&addr]));
+        batch.retract(&successor.stores[&addr]);
+        assert!(!batch.valid(&successor.stores[&addr]));
+    }
+}
+
+#[test]
+fn upgrade_backpressure_pins_the_original_socket_until_the_release_is_ordered() {
+    let (mut broker, _peer, meta, socket) = registry();
+    broker
+        .message(0, Msg::Register(meta), Some(socket))
+        .unwrap();
+    broker.start_export(2).unwrap();
+    let (change, socket) = broker.export_next().unwrap().unwrap();
+    assert_eq!(change, Change::Install(meta));
+    broker.message(0, Msg::Release(meta.key), None).unwrap();
+    let (retry, duplicate) = broker.export_next().unwrap().unwrap();
+    assert_eq!(retry, change);
+    assert!(Arc::ptr_eq(&socket.unwrap(), &duplicate.unwrap()));
+    broker.export_sent();
+    assert!(broker.export_next().unwrap().is_none());
+    assert!(broker.service().is_empty());
+    assert!(broker.stores[&meta.key.0].admitted(meta));
+    broker.finish_export(false);
+    assert!(broker.service().is_empty());
+    assert!(!broker.stores[&meta.key.0].admitted(meta));
+}
+
+#[test]
+fn upgrade_recreated_flow_follows_the_release_instead_of_duplicating_the_snapshot() {
+    let (mut broker, _peer, old, socket) = registry();
+    broker.message(0, Msg::Register(old), Some(socket)).unwrap();
+    broker.start_export(2).unwrap();
+    assert_eq!(
+        broker.export_next().unwrap().unwrap().0,
+        Change::Install(old)
+    );
+    broker.export_sent();
+    broker.message(0, Msg::Release(old.key), None).unwrap();
+
+    let (id, slot, socket) = broker.stores[&old.key.0]
+        .create(old.backend, 1, now_ms())
+        .unwrap();
+    let new = Meta {
+        key: (old.key.0, id),
+        slot,
+        source: socket.local_addr().unwrap(),
+        ..old
+    };
+    broker.message(0, Msg::Register(new), Some(socket)).unwrap();
+    assert!(new.key > old.key);
+    assert!(broker.export_next().unwrap().is_none());
+
+    broker.barrier = Some(Barrier {
+        generation: 2,
+        deadline: Instant::now() + Duration::from_secs(1),
+        freeze: true,
+        seal: true,
+    });
+    assert!(broker.freeze_export(1).unwrap());
+    assert_eq!(
+        broker.export_next().unwrap().unwrap().0,
+        Change::Remove(old.key)
+    );
+    broker.export_sent();
+    assert_eq!(
+        broker.export_next().unwrap().unwrap().0,
+        Change::Install(new)
+    );
+    broker.finish_export(false);
 }

@@ -1,7 +1,6 @@
 //! Hold the real process-shared lock across a tick, independently of scheduling.
 use super::*;
 use aeg_maia::memory::SharedMemory;
-use std::hash::RandomState;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Wake;
 
@@ -28,15 +27,8 @@ fn setup() -> (Client, Arc<SharedMemory>, Admission) {
     let mut spec = crate::admission::region(cfg, bytes).unwrap();
     spec.name = REGION.into();
     let memory = Arc::new(SharedMemory::create_with_regions(4096 + bytes, &[spec]).unwrap());
-    let admission = Admission::shared(
-        memory.clone(),
-        cfg,
-        crate::admission::capacity(bytes),
-        RandomState::new(),
-        0,
-        1,
-    )
-    .unwrap();
+    let admission =
+        Admission::shared(memory.clone(), cfg, crate::admission::capacity(bytes), 0, 1).unwrap();
     client.session.lease = admission
         .acquire("127.0.0.1:1".parse().unwrap(), cfg)
         .unwrap();

@@ -125,9 +125,6 @@ type HandlerFactory =
 /// definitions are available even when a record has no HTTP request context.
 #[derive(Default)]
 pub struct HttpModule {
-    // Inherited across fork. On Windows the worker rebuilding the admission
-    // table derives its shared IP hash salt from this private seed.
-    admission_hash: std::hash::RandomState,
     handler_factory: Option<Box<HandlerFactory>>,
     submodules: Vec<Box<dyn HttpSubmodule>>,
     early_handlers: Vec<phase::EarlyHandlerFactory>,
@@ -148,6 +145,7 @@ pub struct ExchangeContext {
     cache_refreshes: Arc<cache::Refreshes>,
     cache_generation: u64,
     cache_epochs: Option<Arc<cache::shared::Epochs>>,
+    cache_hot: Option<Arc<cache::hot::Hot>>,
     files: static_files::Files,
     timers: TimerService,
     phases: phase::PhaseEngine,
@@ -185,6 +183,7 @@ impl ExchangeContext {
             cache_refreshes: cache::Refreshes::new(config),
             cache_generation: 0,
             cache_epochs: None,
+            cache_hot: None,
             files: static_files::Files::new(config, workers),
         }
     }
@@ -571,9 +570,12 @@ impl Module for HttpModule {
         // worker counts and live limits. Older workers may still be draining.
         let bytes = config.memory.region_bytes;
         let admission = admission::region(&http, bytes)?;
-        let mut regions = reverse_proxy::regions(&http, bytes / 8 * 3, config.process.workers)?;
+        let hot = cache::hot::region(bytes);
+        let pool = (bytes / 8 * 3).saturating_sub(hot.bytes + 256);
+        let mut regions = reverse_proxy::regions(&http, pool, config.process.workers)?;
         regions.push(admission);
         regions.push(cache::shared::region(bytes));
+        regions.push(hot);
         Ok(regions)
     }
 
@@ -585,9 +587,14 @@ impl Module for HttpModule {
             .into_iter()
             .map(|spec| {
                 let keys = match spec.name.as_str() {
-                    "admission" => *b"LEASEIP1",
+                    "admission" => *b"LEASEIP2",
                     "upstream_pool" => *b"UPGROUP1",
                     cache::shared::NAME => return Ok(cache::shared::zone(spec)),
+                    cache::hot::NAME => {
+                        return Ok(
+                            aeg_maia::memory::ZoneSpec::from(spec).schema(1, cache::hot::SCHEMA)
+                        );
+                    }
                     _ => return Err(format!("unknown HTTP shared region {:?}", spec.name)),
                 };
                 Ok(aeg_maia::memory::ZoneSpec::from(spec).schema(1, u64::from_le_bytes(keys)))
@@ -696,8 +703,15 @@ impl Module for HttpModule {
         );
         exchanges.phases = phases;
         let memory = ctx.shared.clone();
-        exchanges.cache_generation = ctx.generation;
+        exchanges.cache_generation = memory.generation_id(ctx.generation);
         exchanges.cache_epochs = Some(cache::shared::Epochs::attach(&memory)?);
+        exchanges.cache_hot = Some(cache::hot::Hot::attach(
+            &memory,
+            exchanges.cache_generation,
+            ctx.peers.shared_slot(ctx.slot),
+            ctx.incarnation,
+            Some(ctx.peers.clone()),
+        )?);
         exchanges.shared = Some(reverse_proxy::SharedWorker::new(
             memory.clone(),
             &config,
@@ -709,13 +723,12 @@ impl Module for HttpModule {
             memory,
             &config,
             admission::capacity(ctx.config.memory.region_bytes),
-            self.admission_hash.clone(),
-            ctx.slot,
+            ctx.peers.shared_slot(ctx.slot),
             ctx.incarnation,
         )?;
         let config = worker_config(config);
         // A replacement may be the first survivor to see a confirmed exit.
-        admission.flush(ctx.peers.reaped())?;
+        admission.flush(ctx.peers.shared_reaped())?;
         exchanges.files.budget = Some(admission.buffer_hint());
         exchanges.upstream_buffers = Some(admission.buffer_hint());
         let _ = exchanges
@@ -918,7 +931,7 @@ impl Module for HttpModule {
             let state = guard.as_mut().ok_or("HTTP module has not started")?;
             #[cfg(windows)]
             state.flush_rejections();
-            let reaped = ctx.peers.reaped();
+            let reaped = ctx.peers.shared_reaped();
             if let Some(shared) = &state.exchanges.shared {
                 shared.reap(&reaped)?;
                 shared.flush()?;
@@ -1227,7 +1240,7 @@ mod tests {
         register(&mut registry).unwrap();
         let mut config = Config::default();
         let zones = registry.zone_plan(&config).unwrap();
-        assert_eq!(zones.len(), 3);
+        assert_eq!(zones.len(), 4);
         assert_eq!(zones[2].kind, aeg_maia::memory::LayoutKind::Atomic);
         assert_ne!(zones[0].compatibility, zones[1].compatibility);
         assert_ne!(zones[0].compatibility, zones[2].compatibility);
@@ -1262,11 +1275,12 @@ mod tests {
         register(&mut registry).unwrap();
         let mut config = Config::default();
         let plan = registry.shared_plan(&config).unwrap();
-        assert_eq!(plan.len(), 3);
+        assert_eq!(plan.len(), 4);
         assert_eq!(plan[0].name, "http::upstream_pool");
         assert_eq!(plan[1].name, "http::admission");
         assert_eq!(plan[2].name, "http::cache_epochs");
         assert_eq!(plan[2].bytes, 32 * 1024);
+        assert_eq!(plan[3].name, "http::cache_hot");
         assert!(plan.iter().map(|s| s.bytes).sum::<usize>() < config.memory.region_bytes);
         for (workers, limit) in [(1, 1), (2, 1024), (8, 8192), (1, 8193), (2, 65536)] {
             config.process.workers = workers;

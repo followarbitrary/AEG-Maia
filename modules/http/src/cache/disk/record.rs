@@ -13,7 +13,7 @@ const PREFIX: usize = MAGIC.len() + 4 * 8 + 2;
 pub(super) const DIGEST: usize = 32;
 pub(super) const OVERHEAD: usize = PREFIX + MAX_RESPONSE_HEADER_BYTES + DIGEST;
 
-pub(super) fn checksum(id: Id, metadata: &[u8], body: &[u8]) -> Digest {
+pub(in crate::cache) fn checksum(id: Id, metadata: &[u8], body: &[u8]) -> Digest {
     let mut hash = Context::new(&SHA256);
     hash.update(&id);
     hash.update(metadata);
@@ -51,7 +51,7 @@ impl Record {
             && self.stored.elapsed().is_ok_and(|age| age < self.retention)
     }
 
-    pub(super) fn metadata(&self) -> Option<Vec<u8>> {
+    pub(in crate::cache) fn metadata(&self) -> Option<Vec<u8>> {
         if !self.live() || self.headers.len() > MAX_HEADERS {
             return None;
         }
@@ -80,7 +80,7 @@ impl Record {
         Some(data)
     }
 
-    pub(super) fn decode(id: Id, bytes: &[u8], max_body: usize) -> Option<Self> {
+    pub(in crate::cache) fn decode(id: Id, bytes: &[u8], max_body: usize) -> Option<Self> {
         let (mut data, digest) = bytes.split_at_checked(bytes.len().checked_sub(DIGEST)?)?;
         if checksum(id, data, &[]).as_ref() != digest || take(&mut data, MAGIC.len())? != MAGIC {
             return None;

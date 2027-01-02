@@ -191,6 +191,38 @@ fn echo_pid(line: &str) -> i32 {
         .parse()
         .unwrap()
 }
+fn read_head(reader: &mut impl BufRead) -> String {
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        assert!(reader.read_line(&mut head).unwrap() > 0, "{head}");
+        assert!(head.len() <= 16384);
+    }
+    head
+}
+
+fn origin_stream(runtime: &Runtime, origin: &TcpListener) -> BufReader<TcpStream> {
+    let mut stream = None;
+    origin.set_nonblocking(true).unwrap();
+    runtime.wait_for("request at the origin", || match origin.accept() {
+        Ok((socket, _)) => {
+            stream = Some(socket);
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+        Err(e) => panic!("accept origin: {e}"),
+    });
+    let socket = stream.unwrap();
+    // Winsock inherits nonblocking mode from the listener.
+    socket.set_nonblocking(false).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    socket
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    BufReader::new(socket)
+}
+
 fn fetch(addr: SocketAddr, path: &str) -> String {
     let mut s = connect(addr);
     write!(
@@ -741,7 +773,6 @@ error=["console", "file:current.log"]
 fn windows_http_proxy_static_and_live_route_update() {
     let mut rt = Runtime::new();
     let origin = TcpListener::bind("127.0.0.1:0").unwrap();
-    origin.set_nonblocking(true).unwrap();
     let upstream = origin.local_addr().unwrap();
     let addr = address();
     fs::create_dir_all(rt.dir.join("public/files")).unwrap();
@@ -767,29 +798,11 @@ proxy_pass="{upstream}"
     assert_eq!(fetch(addr, "/"), "first");
     assert_eq!(fetch(addr, "/files/index.html"), "served");
     let client = std::thread::spawn(move || fetch(addr, "/api"));
-    let mut accepted = None;
-    rt.wait_for("upstream connection", || match origin.accept() {
-        Ok((socket, _)) => {
-            accepted = Some(socket);
-            true
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
-        Err(e) => panic!("upstream accept failed: {e}"),
-    });
-    let mut socket = accepted.unwrap();
-    // Winsock inherits nonblocking mode from the listener. The request may
-    // arrive after accept returns, so read_line needs a blocking socket.
-    socket.set_nonblocking(false).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(4)))
-        .unwrap();
-    let mut request = String::new();
-    let mut reader = BufReader::new(&socket);
-    while !request.ends_with("\r\n\r\n") {
-        assert!(reader.read_line(&mut request).unwrap() > 0);
-    }
+    let mut socket = origin_stream(&rt, &origin);
+    let request = read_head(&mut socket);
     assert!(request.starts_with("GET /api HTTP/1.1"));
     socket
+        .get_mut()
         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\norigin")
         .unwrap();
     assert_eq!(client.join().unwrap(), "origin");

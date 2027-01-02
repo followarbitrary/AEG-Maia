@@ -132,7 +132,7 @@ impl Module for Acme {
             control
                 .atomic(0, 0)
                 .expect("ACME control layout")
-                .store(generation, Ordering::SeqCst);
+                .store(shared.generation_id(generation), Ordering::SeqCst);
         }
     }
 
@@ -155,7 +155,7 @@ impl Module for Acme {
             client,
             shared: ctx.shared.clone(),
             logger: ctx.logger.clone(),
-            generation: ctx.generation,
+            generation: ctx.shared.generation_id(ctx.generation),
         };
 
         let (cancel, stop) = oneshot::channel();

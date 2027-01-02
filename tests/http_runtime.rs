@@ -132,6 +132,14 @@ impl ManagedChild {
             self.logs()
         );
     }
+    fn signal_worker(&self, pid: i32, signal: i32) {
+        assert!(pid > 1 && pid != self.group);
+        // SAFETY: only signal a known worker of this test's dedicated child group.
+        unsafe {
+            assert_eq!(libc::getpgid(pid), self.group);
+            assert_eq!(libc::kill(pid, signal), 0);
+        }
+    }
     fn signal(&self, signal: i32) {
         // SAFETY: the child id identifies our live foreground master.
         assert_eq!(unsafe { libc::kill(self.child.id() as i32, signal) }, 0);
@@ -336,6 +344,37 @@ impl Runtime {
     }
     fn write_config(&self, text: &str) {
         fs::write(self.directory.0.join("http.toml"), text).unwrap();
+    }
+    fn successor(&self) -> ManagedChild {
+        ManagedChild::spawn(
+            &self.directory.0,
+            "successor",
+            &["-s", "upgrade", "-c", "http.toml", "-p", "http.pid"],
+        )
+    }
+    fn upgrade(&mut self) -> ManagedChild {
+        // Both masters append to the same log, and generation numbers can repeat.
+        let active = "master: active generation=";
+        let logs = self.logs();
+        let before = logs.matches(active).count();
+        let workers = logs.matches("master: spawned generation=").count();
+        let next = self.successor();
+        let previous = std::mem::replace(&mut self.master, next);
+        self.wait_log(&format!(
+            "master: binary upgrade committed pid={}, draining",
+            self.master.child.id()
+        ));
+        poll(
+            "successor activation and predecessor listener quiescence",
+            || {
+                self.master.assert_running();
+                let logs = self.logs();
+                (logs.matches(active).count() > before
+                    && logs.matches("worker: draining generation=").count() == workers)
+                    .then_some(())
+            },
+        );
+        previous
     }
     fn connect(&self) -> Client {
         Client::connect(self.address).unwrap()
@@ -568,21 +607,12 @@ fn worker_id(runtime: &mut Runtime, id: &str) -> (usize, i32) {
     (slot, pid)
 }
 
-fn signal_worker(runtime: &Runtime, pid: i32, signal: i32) {
-    assert!(pid > 1 && pid != runtime.master.group);
-    // SAFETY: only signal a known worker of this test's dedicated child group.
-    unsafe {
-        assert_eq!(libc::getpgid(pid), runtime.master.group);
-        assert_eq!(libc::kill(pid, signal), 0);
-    }
-}
-
 fn worker_clients(runtime: &mut Runtime) -> [Client; 2] {
     let (first, id) = local_request(runtime);
     let (slot, pid) = worker_id(runtime, &id);
     // No other connection is arriving. The completed request and its access
     // log are both outside the accept mutex. Resume before testing the group.
-    signal_worker(runtime, pid, libc::SIGSTOP);
+    runtime.master.signal_worker(pid, libc::SIGSTOP);
     poll("worker stopped", || {
         let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
         status
@@ -591,7 +621,7 @@ fn worker_clients(runtime: &mut Runtime) -> [Client; 2] {
             .then_some(())
     });
     let (second, id) = local_request(runtime);
-    signal_worker(runtime, pid, libc::SIGCONT);
+    runtime.master.signal_worker(pid, libc::SIGCONT);
     let (other_slot, other_pid) = worker_id(runtime, &id);
     assert_ne!(slot, other_slot);
     assert_ne!(pid, other_pid);
@@ -599,7 +629,7 @@ fn worker_clients(runtime: &mut Runtime) -> [Client; 2] {
 }
 
 fn replace_worker(runtime: &mut Runtime, slot: usize, pid: i32) {
-    signal_worker(runtime, pid, libc::SIGKILL);
+    runtime.master.signal_worker(pid, libc::SIGKILL);
     runtime.wait_log(&format!(" pid={pid} status={}|", libc::SIGKILL));
     let marker = format!("master: spawned generation=1 slot={slot} ");
     poll("same-generation worker replacement", || {

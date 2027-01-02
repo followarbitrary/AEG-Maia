@@ -1026,7 +1026,10 @@ fn binary_upgrade_preserves_listener_and_connections_across_two_handoffs() {
         ),
         ("third", &["-s", "upgrade"][..]),
     ] {
-        let (held, original) = runtime.wait_client_generation(1);
+        let (mut held, mut original) = runtime.wait_client_generation(1);
+        for _ in 0..10 {
+            original = held.request("before upgrade").unwrap();
+        }
         // Give the test time to probe the old master while its successor starts.
         runtime.write_text(config(runtime.address, 1) + "startup_delay_ms = 150\n");
         let next = ManagedChild::spawn(&runtime.directory.0, name, args);
@@ -1053,6 +1056,10 @@ fn binary_upgrade_preserves_listener_and_connections_across_two_handoffs() {
             .then_some(reply)
         });
         assert_ne!(active.pid, original.pid);
+        assert!(active.shared > original.shared);
+        assert!(active.module_shared > original.module_shared);
+        let old = held.request("after upgrade").unwrap();
+        assert!(old.shared > active.shared && old.module_shared > active.module_shared);
         assert_eq!(
             fs::read_to_string(runtime.pidfile()).unwrap(),
             format!("{}\n", runtime.master.id())
@@ -1223,6 +1230,10 @@ fn failed_binary_upgrades_keep_the_old_pid_lock_worker_and_service() {
     for (name, candidate) in [
         ("invalid", "[invalid".to_owned()),
         ("listener", config(other, 1)),
+        (
+            "mapping",
+            valid.replace("shared_bytes = 4096", "shared_bytes = 8192"),
+        ),
         ("pid", valid.replace("aeg-maia.pid", "different.pid")),
         ("timeout", slow),
     ] {

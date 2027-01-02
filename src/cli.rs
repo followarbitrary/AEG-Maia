@@ -36,7 +36,9 @@ CONTROL (Linux and Windows):
   upgrade            Run this binary as the new foreground master.
                      Keep the PID file, TCP/UDP addresses and UDP module names.
                      Old workers drain accepted connections and QUIC streams.
-                     Shared memory starts fresh.
+                     Compatible upgrades retain shared memory and managed UDP
+                     sessions. Keep memory budgets and UDP plans unchanged.
+                     Legacy masters cannot transfer shared state.
 
 Both reload commands and reopen are asynchronous. Reopen uses the current log paths.
 Run, check, restart and upgrade use -c. For upgrade, -p must point to the

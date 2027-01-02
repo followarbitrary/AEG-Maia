@@ -611,7 +611,6 @@ fn incomplete_uploads_charge_shared_capacity_until_cancelled() {
 #[test]
 fn inline_get_with_fin_needs_no_head_reservation_under_contention() {
     use aeg_maia::memory::SharedMemory;
-    use std::hash::RandomState;
 
     const REGION: &str = "http::admission";
     let config = HttpConfig {
@@ -630,7 +629,6 @@ fn inline_get_with_fin_needs_no_head_reservation_under_contention() {
         memory.clone(),
         &config,
         crate::admission::capacity(bytes),
-        RandomState::new(),
         0,
         1,
     )

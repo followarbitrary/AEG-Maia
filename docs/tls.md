@@ -57,7 +57,9 @@ missing_sni = "reject"
 1. [HTTP 模块](../modules/http/src/reverse_proxy/tls.rs)通过 `Module::client_tls_policies` 声明上游 TLS 策略，包括没有显式配置 `proxy_tls` 的 HTTPS 和 WSS。节点策略整体覆盖继承策略。未引用的组和被完全覆盖的策略仍校验显式文件，无需为它们加载系统信任根。
 2. master 在启动和重载时通过 Core 预建上下文。校验开关、CA 内容、客户端证书链、传输协议和 ALPN 相同的策略共用一个模板。TCP 的 `http/1.1` 与 `h2` 分别使用 TLS 1.2 或 1.3，QUIC 的 `h3` 只用 TLS 1.3。目标名称和握手期限由连接使用，无需为每个域名或请求创建上下文。需要系统信任根时，Core 在本轮配置校验中加载一次。若没有可用根证书，`check`、启动或本次重载会失败。
 3. Linux worker 在 `fork` 后继承本代上下文，复用校验器和客户端证书解析器，重置私有会话缓存。同代补拉也沿用原模板，无需再次读取系统根和显式 PEM 文件。Windows worker 按与入站相同的流程从配置快照重建，在就绪前核对显式 CA、公开证书链和实际使用的系统信任锚摘要。私钥和 TLS 对象不通过 IPC 传输。
-4. worker 启动时通过 `ctx.tls.client_tcp` 和 `ctx.tls.client_quic` 取出预建句柄。缺失策略会导致绑定失败。[拨号流程](../modules/http/src/reverse_proxy/dial.rs)先尝试从连接池取出匹配的连接。命中 Keepalive 时直接复用原 TLS 实例和握手结果。只有新建连接才创建新的 TLS 实例，此时即便使用会话恢复也会执行握手。
+4. HTTP worker 启动时通过 `ctx.tls.client_tcp` 和 `ctx.tls.client_quic` 取出预建句柄。缺失策略会导致绑定失败。[拨号流程](../modules/http/src/reverse_proxy/dial.rs)先尝试从连接池取出匹配的连接。命中 Keepalive 时直接复用原 TLS 实例和握手结果。只有新建连接才创建新的 TLS 实例，此时即便使用会话恢复也会执行握手。
+
+[Stream 的上游 TLS](../modules/stream/src/transport.rs) 使用 `ClientTlsProtocol::TcpNoAlpn` 声明 TCP 策略，在 worker 启动时通过 `ctx.tls.client_tcp_without_alpn(&policy, host)` 取得句柄。发往上游的 ClientHello 省略 ALPN 扩展。Stream 始终验证上游证书，优先使用 `upstream_tls.server_name`，省略时按配置中的后端域名或 IP 地址验证。
 
 普通代理使用 `proxy_http_version`，[WebSocket 反向代理](../modules/http/README.md#websocket-反向代理)使用 `websocket_upstream_version`。两者独立选择，默认 `"v1"` 使用 HTTP/1.1 TLS 配置。`"v2"` 的 TLS 连接只提供 `h2`，明文连接直接发送 HTTP/2 前言。`"v3"` 通过[核心 QUIC 客户端](../src/net/quic/client.rs)使用 TLS 1.3 和 `h3`，每个上游都必须启用 TLS。HTTP/2 和 HTTP/3 使用 TLS 时都会校验协商的 ALPN，失败时不降级。客户端证书、信任根、服务端名称和握手超时沿用上游的 TLS 策略。
 

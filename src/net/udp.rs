@@ -377,6 +377,15 @@ pub trait Handler: Send {
         None
     }
     fn upstream(&mut self, client: SocketAddr, local: SocketAddr) -> Option<SocketAddr>;
+    /// Called when an individual local record is removed, including during
+    /// a partition reinstall. Discard any private bookkeeping for this ID.
+    /// Dropping the entire handler does not notify each remaining record.
+    fn on_remove(&mut self, _id: u64) {}
+
+    /// A connected socket reported a peer-specific network error. Local
+    /// resource pressure and client-facing errors do not trigger this hook.
+    fn on_backend_error(&mut self, _flow: &Flow) {}
+
     fn request_schema(&self) -> Option<u64> {
         None
     }
@@ -481,5 +490,38 @@ pub trait Handler: Send {
         len: usize,
     ) -> Option<usize> {
         Some(len)
+    }
+}
+
+/// A worker-local, connected datagram socket with an ephemeral source port.
+/// This handle is for independent outbound exchanges such as health checks.
+/// It has no listener, session custody or handoff, and never waits for I/O.
+pub struct ConnectedDatagram(std::net::UdpSocket);
+
+impl super::Connector {
+    pub fn connect_datagram(
+        &self,
+        peer: super::RemoteEndpoint,
+    ) -> std::io::Result<ConnectedDatagram> {
+        let address = peer.address();
+        let any = if address.is_ipv4() {
+            IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+        };
+        let socket = std::net::UdpSocket::bind(SocketAddr::new(any, 0))?;
+        socket.set_nonblocking(true)?;
+        socket.connect(address)?;
+        Ok(ConnectedDatagram(socket))
+    }
+}
+
+impl ConnectedDatagram {
+    pub fn send(&self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.send(bytes)
+    }
+
+    pub fn recv(&self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        self.0.recv(bytes)
     }
 }

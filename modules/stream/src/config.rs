@@ -3,6 +3,7 @@ use aeg_maia::{
     config::{Config, MAX_TIMEOUT_MS},
     net::{
         RemoteEndpoint,
+        tls::{ClientTlsPolicy, normalize_server_name},
         udp::{Granularity, ManagedUdp},
     },
 };
@@ -18,14 +19,16 @@ pub(crate) enum Balance {
     #[default]
     RoundRobin,
     LeastConn,
+    IpHash,
+    ConsistentHash,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Address {
-    Plain(SocketAddr),
+    Plain(String),
     Weighted {
-        address: SocketAddr,
+        address: String,
         #[serde(default = "unit_weight")]
         weight: u16,
     },
@@ -35,11 +38,42 @@ fn unit_weight() -> u16 {
     1
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum Target {
+    Numeric(RemoteEndpoint),
+    Dns(String, u16),
+}
+
+#[derive(Clone, Debug, Deserialize)]
 #[serde(try_from = "Address")]
 pub(crate) struct Backend {
-    pub endpoint: RemoteEndpoint,
+    pub target: Target,
     pub weight: u16,
+}
+
+impl Backend {
+    pub fn host(&self) -> Option<&str> {
+        match &self.target {
+            Target::Numeric(_) => None,
+            Target::Dns(host, _) => Some(host),
+        }
+    }
+
+    pub fn address(&self) -> Option<SocketAddr> {
+        match self.target {
+            Target::Numeric(endpoint) => Some(endpoint.address()),
+            Target::Dns(..) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Backend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.target {
+            Target::Numeric(endpoint) => write!(f, "{}", endpoint.address()),
+            Target::Dns(host, port) => write!(f, "{host}:{port}"),
+        }
+    }
 }
 
 impl TryFrom<Address> for Backend {
@@ -53,11 +87,83 @@ impl TryFrom<Address> for Backend {
         if weight == 0 {
             return Err(format!("backend {address} has zero weight"));
         }
-        validate_ip(address).map_err(|e| format!("backend {address}: {e}"))?;
-        let endpoint =
-            RemoteEndpoint::new(address).map_err(|e| format!("backend {address}: {e}"))?;
-        Ok(Self { endpoint, weight })
+        let target = if let Ok(addr) = address.parse::<SocketAddr>() {
+            validate_ip(addr).map_err(|e| format!("backend {addr}: {e}"))?;
+            Target::Numeric(RemoteEndpoint::new(addr).map_err(|e| format!("backend {addr}: {e}"))?)
+        } else {
+            let invalid = || format!("backend {address:?} requires a DNS name or IP and port");
+            let (host, port) = address.rsplit_once(':').ok_or_else(invalid)?;
+            if !port.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            let port = port
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p != 0)
+                .ok_or_else(invalid)?;
+            let name = normalize_server_name(host.strip_suffix('.').unwrap_or(host))
+                .map_err(|_| invalid())?;
+            // Preserve absolute DNS names, including the trailing dot, for getaddrinfo.
+            Target::Dns(
+                if host.ends_with('.') {
+                    format!("{name}.")
+                } else {
+                    name
+                },
+                port,
+            )
+        };
+        Ok(Self { target, weight })
     }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Health {
+    pub max_fails: u32,
+    pub fail_timeout_ms: u64,
+    pub interval_ms: u64,
+    pub timeout_ms: u64,
+    pub rise: u32,
+    pub fall: u32,
+}
+
+impl Default for Health {
+    fn default() -> Self {
+        Self {
+            max_fails: 1,
+            fail_timeout_ms: 10_000,
+            interval_ms: 0,
+            timeout_ms: 1_000,
+            rise: 1,
+            fall: 2,
+        }
+    }
+}
+
+impl Health {
+    fn validate(self, name: &str) -> Result<(), String> {
+        if !(1..=MAX_TIMEOUT_MS).contains(&self.fail_timeout_ms)
+            || !(1..=MAX_TIMEOUT_MS).contains(&self.timeout_ms)
+            || self.interval_ms > MAX_TIMEOUT_MS
+            || self.rise == 0
+            || self.fall == 0
+        {
+            return Err(format!(
+                "{name}: invalid health timeout, interval, rise or fall"
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct UdpHealth {
+    #[serde(flatten)]
+    pub params: Health,
+    pub send: String,
+    pub expect: String,
 }
 
 pub(crate) const MAX_BUFFER_BYTES: usize = 65536;
@@ -66,6 +172,8 @@ pub(crate) const MAX_BUFFER_BYTES: usize = 65536;
 pub(crate) struct TcpOptions {
     pub wildcard_port: Option<u16>,
     pub max_connections: usize,
+    pub upload_rate: u64,
+    pub download_rate: u64,
     pub buffer_bytes: usize,
     pub connect_timeout_ms: u64,
     pub connect_budget_ms: u64,
@@ -80,6 +188,26 @@ pub(crate) struct TcpRoute {
     pub backends: Vec<Backend>,
     #[serde(default)]
     pub balance: Balance,
+    #[serde(default)]
+    pub health: Health,
+    #[serde(default)]
+    pub max_connections_per_ip: u32,
+    #[serde(default)]
+    pub upload_rate: u64,
+    #[serde(default)]
+    pub download_rate: u64,
+    #[serde(default)]
+    pub sni_routes: BTreeMap<String, Vec<Backend>>,
+    #[serde(default)]
+    pub proxy_protocol: bool,
+    #[serde(default)]
+    pub trusted_proxies: Vec<IpAddr>,
+    #[serde(default)]
+    pub send_proxy_protocol: crate::transport::SendProxy,
+    #[serde(default)]
+    pub tls: Option<crate::transport::ServerTls>,
+    #[serde(default)]
+    pub upstream_tls: Option<ClientTlsPolicy>,
     #[serde(default = "connection_limit")]
     max_connections: usize,
     #[serde(default = "buffer_size")]
@@ -113,6 +241,8 @@ impl TcpRoute {
                 .is_unspecified()
                 .then_some(self.listen.port()),
             max_connections: self.max_connections,
+            upload_rate: self.upload_rate,
+            download_rate: self.download_rate,
             buffer_bytes: self.buffer_bytes,
             connect_timeout_ms: self.connect_timeout_ms,
             connect_budget_ms: self.connect_budget_ms.unwrap_or_else(|| {
@@ -135,6 +265,12 @@ pub(crate) struct UdpRoute {
     pub balance: Balance,
     #[serde(default)]
     pub session: ManagedUdp,
+    #[serde(default)]
+    pub health: UdpHealth,
+    #[serde(default)]
+    pub upload_rate: u64,
+    #[serde(default)]
+    pub download_rate: u64,
 }
 
 #[derive(Default, Deserialize)]
@@ -153,13 +289,29 @@ impl Settings {
         let Some(value) = value else {
             return Ok(Self::default());
         };
-        let settings: Self = value
+        let mut settings: Self = value
             .clone()
             .try_into()
             .map_err(|e| format!("stream configuration: {e}"))?;
-        for route in &settings.tcp {
+        for route in &mut settings.tcp {
             let name = &route.name;
             validate_backends(name, route.listen, &route.backends)?;
+            for (pattern, backends) in std::mem::take(&mut route.sni_routes) {
+                let key = if let Some(suffix) = pattern.strip_prefix("*.") {
+                    if !suffix.contains('.') || pattern.len() > 253 {
+                        return Err(format!("{name}: invalid SNI wildcard {pattern:?}"));
+                    }
+                    format!("*.{}", normalize_server_name(suffix)?)
+                } else {
+                    normalize_server_name(&pattern)?
+                };
+                validate_backends(name, route.listen, &backends)?;
+                if route.sni_routes.insert(key, backends).is_some() {
+                    return Err(format!("{name}: duplicate SNI route {pattern:?}"));
+                }
+            }
+            route.health.validate(name)?;
+            crate::transport::validate(route)?;
             if !(1..=1_048_576).contains(&route.max_connections) {
                 return Err(format!("{name}: max_connections must be in 1..=1048576"));
             }
@@ -195,7 +347,9 @@ impl Settings {
         }
         for route in &settings.udp {
             for backend in &route.backends {
-                let addr = backend.endpoint.address();
+                let Some(addr) = backend.address() else {
+                    continue;
+                };
                 let range = (addr.ip(), 0)..=(addr.ip(), addr.port());
                 if let Some((_, (last, owner))) = pools.range(range).next_back() {
                     if addr.port() <= *last {
@@ -209,15 +363,31 @@ impl Settings {
         }
         // Both protocols can establish that an address belongs to this
         // host, but a forwarding edge always stays in its own transport.
-        let tcp = settings
+        let tcp = settings.tcp.iter().map(|r| {
+            (
+                r.listen,
+                r.backends
+                    .iter()
+                    .chain(r.sni_routes.values().flatten())
+                    .filter_map(Backend::address)
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let udp = settings.udp.iter().map(|r| {
+            (
+                r.listen,
+                r.backends
+                    .iter()
+                    .filter_map(Backend::address)
+                    .collect::<Vec<_>>(),
+            )
+        });
+        for addr in settings
             .tcp
             .iter()
-            .map(|r| (r.listen, r.backends.as_slice()));
-        let udp = settings
-            .udp
-            .iter()
-            .map(|r| (r.listen, r.backends.as_slice()));
-        for (addr, _) in tcp.clone().chain(udp.clone()) {
+            .map(|r| r.listen)
+            .chain(settings.udp.iter().map(|r| r.listen))
+        {
             if !addr.ip().is_unspecified() {
                 local.insert(host(addr));
             }
@@ -250,34 +420,67 @@ impl Settings {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Families {
+    present: [bool; 2],
+    loopback: [bool; 2],
+}
+
+impl Families {
+    pub fn new(ips: &[IpAddr]) -> Self {
+        let mut families = Self::default();
+        for &ip in ips {
+            let i = usize::from(ip.is_ipv6());
+            families.present[i] = true;
+            families.loopback[i] |= ip.is_loopback();
+        }
+        families
+    }
+
+    pub fn allows(&self, addr: SocketAddr) -> bool {
+        let i = usize::from(addr.is_ipv6());
+        self.present[i] && (addr.ip().is_loopback() || !self.loopback[i])
+    }
+}
+
 impl UdpRoute {
     fn validate(&self) -> Result<(), String> {
         let name = &self.name;
         validate_backends(name, self.listen, &self.backends)?;
-        if self.balance != Balance::RoundRobin {
-            return Err(format!("{name}: UDP supports only round_robin"));
+        if self.balance == Balance::LeastConn {
+            return Err(format!("{name}: least_conn requires TCP"));
+        }
+        self.health.params.validate(name)?;
+        if self.health.params.interval_ms != 0 {
+            if !(1..=1024).contains(&self.health.send.len())
+                || !(1..=1024).contains(&self.health.expect.len())
+            {
+                return Err(format!(
+                    "{name}: active UDP health checks require send and expect (1..=1024 bytes)"
+                ));
+            }
+        } else if !self.health.send.is_empty() || !self.health.expect.is_empty() {
+            return Err(format!(
+                "{name}: UDP probe payloads require health.interval_ms"
+            ));
         }
         if self.session.granularity != Granularity::Datagram {
             return Err(format!("{name}: stream requires UDP datagram granularity"));
         }
         // The runtime can choose any source IP of the backend's family.
         // Summarize each family once, even when all 64 backends use it.
-        let mut present = [false; 2];
-        let mut loopback = [false; 2];
-        for ip in &self.session.source_ips {
-            let family = usize::from(ip.is_ipv6());
-            present[family] = true;
-            loopback[family] |= ip.is_loopback();
-        }
+        let families = Families::new(&self.session.source_ips);
         for backend in &self.backends {
-            let addr = backend.endpoint.address();
+            let Some(addr) = backend.address() else {
+                continue;
+            };
             let family = usize::from(addr.is_ipv6());
-            if !present[family] {
+            if !families.present[family] {
                 return Err(format!(
                     "{name}: session.source_ips has no matching family for {addr}"
                 ));
             }
-            if !addr.ip().is_loopback() && loopback[family] {
+            if !families.allows(addr) {
                 return Err(format!(
                     "{name}: session.source_ips needs non-loopback local addresses for {addr}"
                 ));
@@ -295,10 +498,12 @@ fn validate_backends(name: &str, listen: SocketAddr, backends: &[Backend]) -> Re
     }
     let mut seen = HashSet::with_capacity(backends.len());
     for backend in backends {
-        let address = backend.endpoint.address();
-        if !seen.insert(address) {
-            return Err(format!("{name}: duplicate backend {address}"));
+        if !seen.insert(&backend.target) {
+            return Err(format!("{name}: duplicate backend {backend}"));
         }
+        let Some(address) = backend.address() else {
+            continue;
+        };
         if listen == address
             || (listen.ip().is_unspecified()
                 && listen.is_ipv4() == address.is_ipv4()
@@ -313,7 +518,7 @@ fn validate_backends(name: &str, listen: SocketAddr, backends: &[Backend]) -> Re
     Ok(())
 }
 
-fn validate_ip(addr: SocketAddr) -> Result<(), &'static str> {
+pub(crate) fn validate_ip(addr: SocketAddr) -> Result<(), &'static str> {
     if addr.ip().is_multicast() || matches!(addr.ip(), IpAddr::V4(ip) if ip.is_broadcast()) {
         return Err("multicast and broadcast addresses are unsupported");
     }
@@ -329,7 +534,7 @@ fn validate_ip(addr: SocketAddr) -> Result<(), &'static str> {
 }
 
 // Preserve the interface index for link-local addresses.
-fn host(mut addr: SocketAddr) -> SocketAddr {
+pub(crate) fn host(mut addr: SocketAddr) -> SocketAddr {
     addr.set_port(0);
     addr
 }
@@ -337,9 +542,9 @@ fn host(mut addr: SocketAddr) -> SocketAddr {
 // Topologically remove listeners that cannot be reached from another
 // remaining listener. Include every possible retry, without recursion or
 // probing host interfaces. Remote peers may legitimately share a port.
-fn reject_cycles<'a>(
+fn reject_cycles(
     protocol: &str,
-    routes: impl Iterator<Item = (SocketAddr, &'a [Backend])>,
+    routes: impl Iterator<Item = (SocketAddr, Vec<SocketAddr>)>,
     local: &HashSet<SocketAddr>,
 ) -> Result<(), String> {
     let routes: Vec<_> = routes.collect();
@@ -352,8 +557,7 @@ fn reject_cycles<'a>(
         .map(|(i, &(addr, _))| (addr, i))
         .collect();
     let successors = |i: usize| {
-        routes[i].1.iter().filter_map(|backend| {
-            let addr = backend.endpoint.address();
+        routes[i].1.iter().filter_map(|&addr| {
             index.get(&addr).copied().or_else(|| {
                 if !addr.ip().is_loopback() && !local.contains(&host(addr)) {
                     return None;

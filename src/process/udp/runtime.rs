@@ -1109,6 +1109,7 @@ impl Service {
         self.expiry.remove(&(r.due, id));
         let (client, local) = r.endpoints.client();
         self.flows.remove(client, local);
+        self.handler.on_remove(id);
         Ok(())
     }
     fn expire(&mut self, link: &mut Link, now: u64) -> io::Result<bool> {
@@ -1424,7 +1425,8 @@ impl Service {
                 match r.socket.recv(&mut self.packet) {
                     Ok(n) => self.dispatch(id, false, n, now_ms()),
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(_) => {
+                    Err(e) => {
+                        self.backend_error(id, &e);
                         self.dropped += 1;
                         break;
                     }
@@ -1434,6 +1436,24 @@ impl Service {
         }
         Ok(busy)
     }
+    fn backend_error(&mut self, id: u64, error: &io::Error) {
+        use io::ErrorKind::*;
+        if matches!(
+            error.kind(),
+            ConnectionRefused | ConnectionReset | HostUnreachable | NetworkUnreachable | TimedOut
+        ) {
+            if let Some(record) = self.records.get(&id) {
+                // As with a successful recv, authority or the session
+                // deadline can change between the preflight check and I/O.
+                if self.revoked() || self.deadline(record.slot as usize) <= now_ms() {
+                    return;
+                }
+                let flow = self.flow(record.meta((self.addr, id)));
+                self.handler.on_backend_error(&flow);
+            }
+        }
+    }
+
     fn dispatch(&mut self, id: u64, upstream: bool, n: usize, now: u64) {
         let meta = self.records[&id].meta((self.addr, id));
         // Expiry work is bounded and can be stalled by a full custody
@@ -1503,7 +1523,10 @@ impl Service {
                     return;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                _ => {
+                result => {
+                    if let (true, Err(e)) = (upstream, result) {
+                        self.backend_error(id, &e);
+                    }
                     self.sent(guard.as_ref(), SendResult::Failed);
                     self.dropped += 1;
                     return;
@@ -1587,7 +1610,10 @@ impl Service {
                         continue;
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    _ => {
+                    result => {
+                        if let (true, Err(e)) = (item.upstream, result) {
+                            self.backend_error(item.id, &e);
+                        }
                         self.sent(guard, SendResult::Failed);
                         self.dropped += 1;
                         self.send_bytes -= item.bytes.len();
@@ -1769,6 +1795,52 @@ mod tests {
             socket.recv_from(&mut [0; 8]).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+    }
+
+    #[test]
+    fn backend_error_hook_only_reports_current_peer_errors_and_removal_once() {
+        #[derive(Default)]
+        struct Events {
+            failures: Vec<(u64, SocketAddr)>,
+            removals: Vec<u64>,
+        }
+        struct Observer(Arc<std::sync::Mutex<Events>>);
+        impl Handler for Observer {
+            fn upstream(&mut self, _: SocketAddr, _: SocketAddr) -> Option<SocketAddr> {
+                None
+            }
+            fn on_backend_error(&mut self, flow: &Flow) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .failures
+                    .push((flow.id, flow.backend));
+            }
+            fn on_remove(&mut self, id: u64) {
+                self.0.lock().unwrap().removals.push(id);
+            }
+        }
+        let mut f = fixture();
+        let events = Arc::default();
+        f.service.handler = Box::new(Observer(Arc::clone(&events)));
+        let id = f.meta.key.1;
+        let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+        f.service
+            .backend_error(id, &io::ErrorKind::WouldBlock.into());
+        f.service
+            .backend_error(id, &io::ErrorKind::OutOfMemory.into());
+        f.service.backend_error(id, &refused);
+        f.service.store.fence(0, 0, true);
+        f.service.backend_error(id, &refused);
+        f.service.store.fence(0, 0, false);
+        f.service.store.publish(f.meta, &[], now_ms() - 1000);
+        f.service.backend_error(id, &refused);
+        f.service.remove(id).unwrap();
+        f.service.backend_error(id, &refused);
+        assert!(f.service.remove(id).is_err());
+        let seen = events.lock().unwrap();
+        assert_eq!(seen.failures, [(id, f.meta.backend)]);
+        assert_eq!(seen.removals, [id]);
     }
 
     #[test]

@@ -1,12 +1,32 @@
 use super::*;
-use crate::config::{Backend, Balance};
-use aeg_maia::net::{RemoteEndpoint, udp::ManagedUdp};
+use crate::config::Balance;
+use aeg_maia::net::udp::ManagedUdp;
 use std::{collections::HashSet, net::SocketAddr};
 
 fn registry() -> Registry {
     let mut registry = Registry::new();
     register(&mut registry).unwrap();
     registry
+}
+
+fn udp_handler(config: &Config, name: &str) -> Box<dyn Handler> {
+    let stream = Stream::default();
+    let mut handler = stream.udp_handler(config, name).unwrap();
+    // Core creates the handler before worker startup binds the shared pools.
+    assert_eq!(
+        handler.upstream(
+            "127.0.0.1:1234".parse().unwrap(),
+            "127.0.0.1:9000".parse().unwrap()
+        ),
+        None
+    );
+    let settings = Settings::load(config).unwrap();
+    let builder = Builder::new(Shared::fixture(), &settings);
+    for route in settings.udp {
+        let pool = builder.udp(&route).unwrap();
+        stream.udp.lock().unwrap().insert(route.name, pool);
+    }
+    handler
 }
 
 fn validate(text: &str) -> Result<(), String> {
@@ -40,7 +60,7 @@ fn example_declares_independent_tcp_and_managed_udp_on_the_same_port() {
     };
     assert_eq!(plan.source_port_last, 19999);
     assert!(module.udp_handler(&config, "unknown").is_err());
-    let mut handler = module.udp_handler(&config, "udp-proxy").unwrap();
+    let mut handler = udp_handler(&config, "udp-proxy");
     assert_eq!(
         handler.upstream("127.0.0.1:1234".parse().unwrap(), udp[0].address),
         Some("127.0.0.1:9003".parse().unwrap())
@@ -54,7 +74,13 @@ fn strict_tcp_limits_endpoints_and_protocol_fields() {
         "[]",
         "['0.0.0.0:1']",
         "['127.0.0.1:0']",
-        "['localhost:1']",
+        "['bad host:1']",
+        "['localhost:0']",
+        "['localhost:+1']",
+        "['localhost:65536']",
+        "['localhost:1','LocalHost:1']",
+        "['https://example.org:80']",
+        "['127.0.0.999:1234']",
         "['127.0.0.1:80']",
         "['224.0.0.1:1']",
         "['127.0.0.1:1','127.0.0.1:1']",
@@ -136,7 +162,7 @@ fn new_backends_keep_the_same_managed_layout_and_use_smooth_weights() {
         plan
     };
     assert!(plan(&old).compatible(&plan(&new)));
-    let mut handler = module.udp_handler(&new, "u").unwrap();
+    let mut handler = udp_handler(&new, "u");
     let local: SocketAddr = "[::1]:80".parse().unwrap();
     for (i, port) in [82, 83, 82, 82, 83, 82].into_iter().enumerate() {
         let client = SocketAddr::new(local.ip(), 1000 + i as u16);
@@ -144,46 +170,60 @@ fn new_backends_keep_the_same_managed_layout_and_use_smooth_weights() {
     }
 }
 
-fn pool(weights: &[u16]) -> Pool {
-    let backends = weights
+fn pool(weights: &[u16]) -> crate::balance::Pools {
+    let entries = weights
         .iter()
         .enumerate()
-        .map(|(i, &weight)| Backend {
-            endpoint: RemoteEndpoint::new(([127, 0, 0, 1], i as u16 + 1).into()).unwrap(),
-            weight,
-        })
-        .collect();
-    Pool::new(backends, Balance::LeastConn)
+        .map(|(i, weight)| format!("{{address='127.0.0.1:{}',weight={weight}}}", i + 1))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut route: crate::config::TcpRoute = toml::from_str(&format!(
+        "name='test'\nlisten='127.0.0.1:8080'\nbackends=[{entries}]"
+    ))
+    .unwrap();
+    route.balance = Balance::LeastConn;
+    Builder::new(Shared::fixture(), &Settings::default())
+        .tcp(&route, None)
+        .unwrap()
 }
 
 #[test]
 fn least_conn_counts_reservations_by_weight_and_releases_the_failed_attempt() {
-    let mut group = pool(&[2, 1]);
-    let mut first = group.select();
-    let second = group.select();
+    let group = pool(&[2, 1]);
+    let pick = || {
+        group
+            .try_select([127, 0, 0, 1].into(), None)
+            .unwrap()
+            .unwrap()
+    };
+    let mut first = pick();
+    let second = pick();
     assert_eq!(first.endpoint().address().port(), 1);
     assert_eq!(second.endpoint().address().port(), 2);
     // One each. The first node has twice the capacity.
-    assert_eq!(group.select().endpoint().address().port(), 1);
-    assert!(first.retry(&mut group));
+    assert_eq!(pick().endpoint().address().port(), 1);
+    assert!(first.try_retry().unwrap());
     assert_eq!(first.endpoint(), second.endpoint());
-    assert!(!first.retry(&mut group));
-    let a = group.select();
-    let b = group.select();
+    assert!(!first.try_retry().unwrap());
+    let a = pick();
+    let b = pick();
     drop((first, second));
-    let c = group.select();
+    let c = pick();
     assert_eq!(a.endpoint(), b.endpoint());
     assert_ne!(a.endpoint(), c.endpoint());
 }
 
 #[test]
 fn retries_cover_every_backend_once_including_bit_63() {
-    let mut group = pool(&[u16::MAX; 64]);
+    let group = pool(&[u16::MAX; 64]);
     let mut seen = HashSet::new();
-    let mut pick = group.select();
+    let mut pick = group
+        .try_select([127, 0, 0, 1].into(), None)
+        .unwrap()
+        .unwrap();
     loop {
         assert!(seen.insert(pick.endpoint()));
-        if !pick.retry(&mut group) {
+        if !pick.try_retry().unwrap() {
             break;
         }
     }
@@ -291,7 +331,7 @@ fn wildcard_udp_never_forwards_to_the_actual_destination() {
     "#,
     )
     .unwrap();
-    let mut handler = Stream::default().udp_handler(&config, "u").unwrap();
+    let mut handler = udp_handler(&config, "u");
     let client = "192.0.2.3:50000".parse().unwrap();
     let backend = "192.0.2.1:9000".parse().unwrap();
     assert_eq!(handler.upstream(client, backend), None);
@@ -309,4 +349,103 @@ fn default_connect_budget_tracks_the_attempt_timeout_up_to_one_day() {
         )).unwrap();
         assert_eq!(route.options().connect_budget_ms, expected);
     }
+}
+
+#[test]
+fn validate_new_settings_without_resolving_names_or_loading_certificates() {
+    let base =
+        "name='a'\nlisten='127.0.0.1:80'\nbackends=[{address='backend.invalid.:81',weight=3}]\n";
+    let tcp = format!("[[modules.stream.tcp]]\n{base}");
+    let udp = format!("[[modules.stream.udp]]\n{base}");
+    for route in [&tcp, &udp] {
+        for mode in ["ip_hash", "consistent_hash"] {
+            validate(&format!(
+                "{route}balance='{mode}'\nupload_rate=1000\ndownload_rate=99"
+            ))
+            .unwrap();
+        }
+        for option in [
+            "health={typo=1}",
+            "health={fail_timeout_ms=0}",
+            "health={timeout_ms=0}",
+            "health={interval_ms=86400001}",
+            "health={rise=0}",
+            "health={fall=0}",
+            "upload_rate=-1",
+            "download_rate=-1",
+        ] {
+            assert!(
+                validate(&format!("{route}{option}")).is_err(),
+                "{route}{option}"
+            );
+        }
+    }
+    for invalid in [
+        "health={interval_ms=1000}",
+        "health={send='hello',expect='hello'}",
+        "health={interval_ms=500,send='ping'}",
+        "sni_routes={}",
+        "proxy_protocol=true",
+        "max_connections_per_ip=2",
+        "upstream_tls={}",
+    ] {
+        assert!(validate(&format!("{udp}{invalid}")).is_err(), "{invalid}");
+    }
+    for invalid in [
+        "health={send='ping'}",
+        "sni_routes={'*.test'=['localhost:81']}",
+        "sni_routes={'a.test'=['127.0.0.1:80']}",
+        "sni_routes={'a.test'=[]}",
+        "sni_routes={'a.test'=['localhost:81'],'A.TEST'=['localhost:82']}",
+        "sni_routes={'127.0.0.1'=['localhost:81']}",
+    ] {
+        assert!(validate(&format!("{tcp}{invalid}")).is_err(), "{invalid}");
+    }
+    let cycle = format!(
+        "{tcp}sni_routes={{'a.test'=['127.0.0.1:82']}}\n[[modules.stream.tcp]]\nname='b'\nlisten='127.0.0.1:82'\nbackends=['127.0.0.1:80']"
+    );
+    assert!(validate(&cycle).unwrap_err().contains("cycle"));
+}
+
+#[test]
+fn udp_peer_errors_eject_only_new_flows_and_replies_reset_failure_counts() {
+    let config: Config = toml::from_str(
+        r#"
+        [[modules.stream.udp]]
+        name='u'
+        listen='127.0.0.1:80'
+        backends=['127.0.0.1:81']
+        health={max_fails=2}
+        upload_rate=1
+    "#,
+    )
+    .unwrap();
+    let mut handler = udp_handler(&config, "u");
+    let client = "127.0.0.1:5000".parse().unwrap();
+    let local = "127.0.0.1:80".parse().unwrap();
+    let flow = aeg_maia::net::udp::Flow {
+        id: 1,
+        generation: 1,
+        client,
+        local,
+        backend: handler.upstream(client, local).unwrap(),
+        source: "127.0.0.1:10000".parse().unwrap(),
+        partition: 0,
+    };
+    handler.on_backend_error(&flow);
+    assert_eq!(handler.on_upstream(&flow, &mut [], &mut [1], 1), Some(1));
+    handler.on_backend_error(&flow);
+    assert_eq!(handler.upstream(client, local), Some(flow.backend));
+    handler.on_backend_error(&flow);
+    assert!(handler.upstream(client, local).is_none());
+    assert_eq!(
+        handler.on_client(&flow, &mut [], &mut [1; 64], 64),
+        Some(64)
+    );
+    assert_eq!(handler.on_client(&flow, &mut [], &mut [1; 64], 64), None);
+    handler.on_remove(flow.id);
+    assert_eq!(
+        handler.on_client(&flow, &mut [], &mut [1; 64], 64),
+        Some(64)
+    );
 }

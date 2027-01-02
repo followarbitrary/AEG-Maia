@@ -9,7 +9,7 @@
 <link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
 <link rel="stylesheet" href="../../../docs/_static/site.css?v=d8ecd41329eb">
 
-<script defer src="../../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../../docs/_static/search.js?v=17e919bf09dc"></script>
+<script defer src="../../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../../docs/_static/search.js?v=87594746e175"></script>
 
 </head>
 <body id="top">
@@ -86,8 +86,9 @@
 <li><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/reverse_proxy/tls.rs">HTTP 模块</a>通过 <code>Module::client_tls_policies</code> 声明上游 TLS 策略，包括没有显式配置 <code>proxy_tls</code> 的 HTTPS 和 WSS。节点策略整体覆盖继承策略。未引用的组和被完全覆盖的策略仍校验显式文件，无需为它们加载系统信任根。</li>
 <li>master 在启动和重载时通过 Core 预建上下文。校验开关、CA 内容、客户端证书链、传输协议和 ALPN 相同的策略共用一个模板。TCP 的 <code>http/1.1</code> 与 <code>h2</code> 分别使用 TLS 1.2 或 1.3，QUIC 的 <code>h3</code> 只用 TLS 1.3。目标名称和握手期限由连接使用，无需为每个域名或请求创建上下文。需要系统信任根时，Core 在本轮配置校验中加载一次。若没有可用根证书，<code>check</code>、启动或本次重载会失败。</li>
 <li>Linux worker 在 <code>fork</code> 后继承本代上下文，复用校验器和客户端证书解析器，重置私有会话缓存。同代补拉也沿用原模板，无需再次读取系统根和显式 PEM 文件。Windows worker 按与入站相同的流程从配置快照重建，在就绪前核对显式 CA、公开证书链和实际使用的系统信任锚摘要。私钥和 TLS 对象不通过 IPC 传输。</li>
-<li>worker 启动时通过 <code>ctx.tls.client_tcp</code> 和 <code>ctx.tls.client_quic</code> 取出预建句柄。缺失策略会导致绑定失败。<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/reverse_proxy/dial.rs">拨号流程</a>先尝试从连接池取出匹配的连接。命中 Keepalive 时直接复用原 TLS 实例和握手结果。只有新建连接才创建新的 TLS 实例，此时即便使用会话恢复也会执行握手。</li>
+<li>HTTP worker 启动时通过 <code>ctx.tls.client_tcp</code> 和 <code>ctx.tls.client_quic</code> 取出预建句柄。缺失策略会导致绑定失败。<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/reverse_proxy/dial.rs">拨号流程</a>先尝试从连接池取出匹配的连接。命中 Keepalive 时直接复用原 TLS 实例和握手结果。只有新建连接才创建新的 TLS 实例，此时即便使用会话恢复也会执行握手。</li>
 </ol>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/stream/src/transport.rs">Stream 的上游 TLS</a> 使用 <code>ClientTlsProtocol::TcpNoAlpn</code> 声明 TCP 策略，在 worker 启动时通过 <code>ctx.tls.client_tcp_without_alpn(&amp;policy, host)</code> 取得句柄。发往上游的 ClientHello 省略 ALPN 扩展。Stream 始终验证上游证书，优先使用 <code>upstream_tls.server_name</code>，省略时按配置中的后端域名或 IP 地址验证。</p>
 <p>普通代理使用 <code>proxy_http_version</code>，<a href="../../../docs/http/websocket/index.html#websocket-反向代理">WebSocket 反向代理</a>使用 <code>websocket_upstream_version</code>。两者独立选择，默认 <code>&quot;v1&quot;</code> 使用 HTTP/1.1 TLS 配置。<code>&quot;v2&quot;</code> 的 TLS 连接只提供 <code>h2</code>，明文连接直接发送 HTTP/2 前言。<code>&quot;v3&quot;</code> 通过<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/quic/client.rs">核心 QUIC 客户端</a>使用 TLS 1.3 和 <code>h3</code>，每个上游都必须启用 TLS。HTTP/2 和 HTTP/3 使用 TLS 时都会校验协商的 ALPN，失败时不降级。客户端证书、信任根、服务端名称和握手超时沿用上游的 TLS 策略。</p>
 <p>HTTP/1.1 Upgrade 独占连接。HTTP/2 和 HTTP/3 可在同一 worker 内复用已认证的上游连接，普通请求和 WebSocket 扩展 CONNECT 会话各用一条独立的流。复用要求<a href="../../../docs/http/pool/index.html#上游连接池">连接池分区</a>、协议、上游 authority、验证开关、服务端名称、信任根和客户端证书身份一致，且对端地址仍在当前 DNS 结果中。连接不会跨 worker 或 reload 代共享。带 NTLM 或 Negotiate 认证的会话单独建连。</p>
 <p>HTTP 模块启用核心的 <code>quic-client</code> 特性，出站 QUIC 由 <code>quinn-proto</code> 处理传输状态，UDP 就绪通知沿用 worker 的连接事件循环，无需 Tokio。每条上游 QUIC 连接按 <code>max_concurrent_streams</code> 预留接收窗口，另预留 128 KiB 发送窗口和 16 KiB 握手缓冲。默认 128 条流时，三项合计约 1.36 MiB，另计数据报、流状态和应用缓冲。同一连接的多个请求和 WebSocket 会话共享一份传输预算，空闲连接仍占用预算。入站 QUIC 仍由核心的 <code>Server</code> 处理。</p>

@@ -170,7 +170,45 @@ fn only_peer_specific_establishment_errors_are_retried() {
         io::ErrorKind::PermissionDenied,
     ] {
         assert!(!retryable(&kind.into()));
+        assert!(!unsupported_family(&kind.into()));
     }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn a_missing_address_family_allows_fallback_without_a_peer_failure() {
+    #[cfg(target_os = "linux")]
+    let codes = [
+        libc::EAFNOSUPPORT,
+        libc::EPFNOSUPPORT,
+        libc::EPROTONOSUPPORT,
+    ];
+    #[cfg(windows)]
+    let codes = [10047, 10046, 10043];
+    for code in codes {
+        let error = io::Error::from_raw_os_error(code);
+        assert!(unsupported_family(&error));
+        assert!(!retryable(&error));
+    }
+}
+
+#[test]
+fn tls_flush_progress_counts_once_even_without_a_runnable_pipe() {
+    let mut written = TlsWrites {
+        client: Some(1200),
+        server: Some(400),
+    };
+    // Handshake bytes already in the counters cannot keep the session alive.
+    assert!(!written.advanced(TIMER, || 1200, || 400));
+    // A slow flush can keep making progress without accepting more plaintext.
+    assert!(written.advanced(CLIENT, || 1234, || unreachable!()));
+    assert!(written.advanced(BACKEND, || unreachable!(), || 420));
+    assert!(!written.advanced(TIMER, || 1234, || 420));
+    // Record both deltas when the timer races with coalesced writable events.
+    assert!(written.advanced(TIMER | CLIENT | BACKEND, || 1260, || 500));
+    assert!(!written.advanced(TIMER, || 1260, || 500));
+    written.client = None;
+    assert!(!written.advanced(CLIENT, || unreachable!(), || unreachable!()));
 }
 
 #[test]
@@ -251,4 +289,141 @@ fn scratch_rounds_capacity_without_raising_the_configured_read_limit() {
     );
     assert_eq!(input.len(), 2048 - 1025);
     assert_eq!(pipe.pending.unwrap().buffer.len(), 2048);
+}
+
+#[test]
+fn limited_pipe_parks_until_timer_and_never_replays_a_short_write() {
+    let mut scratch = Scratch {
+        pool: &BufferPool::new(0, Duration::ZERO),
+        bytes: 4,
+        spare: &mut None,
+    };
+    let mut pipe = Pipe::new(1);
+    let mut input = &b"12345678"[..];
+    let mut output = Vec::new();
+    let mut progress = false;
+    pipe.wait = pipe
+        .copy(&mut input, &mut output, &mut scratch, &mut progress, |_| {
+            false
+        })
+        .unwrap();
+    assert!(matches!(pipe.wait, Wait::Rate(_)));
+    assert!(!pipe.ready(RESUME | CLIENT | BACKEND, CLIENT, BACKEND));
+    assert_eq!(output, b"1");
+    assert_eq!(input, b"5678");
+    pipe.wait = Wait::Rate(Instant::now());
+    assert!(pipe.ready(TIMER, CLIENT, BACKEND));
+    pipe.rate = None;
+    let mut reverse = Pipe::new(0);
+    assert_eq!(
+        reverse
+            .copy(
+                &mut &b"reply"[..],
+                &mut output,
+                &mut scratch,
+                &mut progress,
+                |_| false
+            )
+            .unwrap(),
+        Wait::Finished
+    );
+    assert_eq!(
+        pipe.copy(&mut input, &mut output, &mut scratch, &mut progress, |_| {
+            false
+        })
+        .unwrap(),
+        Wait::Finished
+    );
+    assert_eq!(output, b"1reply2345678");
+}
+
+#[test]
+fn large_preread_respects_the_turn_budget_and_does_not_replace_the_spare_bucket() {
+    let pool = BufferPool::new(0, Duration::ZERO);
+    let mut scratch = Scratch {
+        pool: &pool,
+        bytes: 1024,
+        spare: &mut None,
+    };
+    let mut wire = pool.acquire(2 * BYTES_PER_DIRECTION);
+    wire.fill(0x55);
+    let mut upload = Pipe {
+        pending: Some(Chunk {
+            buffer: wire,
+            start: 0,
+            end: BYTES_PER_DIRECTION + 1,
+        }),
+        ..Default::default()
+    };
+    let mut input = &b"more"[..];
+    let mut output = Vec::new();
+    let mut progress = false;
+    assert_eq!(
+        upload
+            .copy(&mut input, &mut output, &mut scratch, &mut progress, |_| {
+                false
+            })
+            .unwrap(),
+        Wait::Yield
+    );
+    assert_eq!(output.len(), BYTES_PER_DIRECTION);
+    assert_eq!(
+        upload
+            .copy(&mut input, &mut output, &mut scratch, &mut progress, |_| {
+                false
+            })
+            .unwrap(),
+        Wait::Finished
+    );
+    assert_eq!(&output[BYTES_PER_DIRECTION..], b"\x55more");
+    assert_eq!(scratch.spare.as_ref().unwrap().len(), 1024);
+}
+
+#[test]
+fn planned_rate_pauses_do_not_spend_the_idle_timeout() {
+    let now = Instant::now();
+    let idle = Duration::from_millis(100);
+    let mut deadline = now + idle;
+    let upload = now + Duration::from_secs(1);
+    let download = now + Duration::from_millis(250);
+    assert_eq!(
+        next_deadline(
+            &mut deadline,
+            idle,
+            Wait::Rate(upload),
+            Wait::Rate(download)
+        ),
+        download
+    );
+    assert_eq!(deadline, upload + idle);
+    assert_eq!(
+        next_deadline(&mut deadline, idle, Wait::Rate(upload), Wait::Read),
+        upload
+    );
+    assert_eq!(
+        next_deadline(&mut deadline, idle, Wait::Write, Wait::Read),
+        upload + idle
+    );
+}
+
+#[test]
+fn a_late_rate_timer_resumes_a_parked_write_even_if_a_network_wake_wins() {
+    let now = Instant::now();
+    let idle = Duration::from_millis(1);
+    let at = now - 2 * idle;
+    let mut deadline = at;
+    let pipe = Pipe {
+        wait: Wait::Rate(at),
+        ..Default::default()
+    };
+    assert_eq!(
+        next_deadline(&mut deadline, idle, pipe.wait, Wait::Read),
+        at
+    );
+    assert!(now > deadline);
+    assert!(pipe.wait.rate_due(now));
+    assert!(pipe.ready(CLIENT, CLIENT, BACKEND));
+    assert!(pipe.ready(TIMER, CLIENT, BACKEND));
+    assert!(!Wait::Write.rate_due(now));
+    assert!(!Wait::Rate(now + idle).rate_due(now));
 }

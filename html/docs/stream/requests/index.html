@@ -9,7 +9,7 @@
 <link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
 <link rel="stylesheet" href="../../../docs/_static/site.css?v=d8ecd41329eb">
 
-<script defer src="../../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../../docs/_static/search.js?v=17e919bf09dc"></script>
+<script defer src="../../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../../docs/_static/search.js?v=87594746e175"></script>
 
 </head>
 <body id="top">
@@ -88,6 +88,7 @@
 <li><code>Handler::upstream(client, local)</code> 只为新流选择后端。返回 <code>None</code> 可拒绝建流。透明代理可直接使用默认的两个数据回调。Core 根据原目的 IP 选择客户端回包的源地址。</li>
 <li>两个回调收到 <code>Flow</code>、固定长度状态区和包缓冲。只读取 <code>packet[..len]</code>，写回包时返回有效长度。<code>Some(0)</code> 会发送空包，<code>None</code> 表示本次没有输出。一次回调最多发一个数据报。处理器须保证输出和状态格式有效。</li>
 <li>状态只保存自包含的字节，禁止保存指针、进程私有句柄或引用。新代恢复最近发布的完整副本。原规则决策须保存为新代可解释的值。</li>
+<li><code>Handler::on_backend_error(&amp;Flow)</code> 接收有效会话的上游拒绝、重置、不可达或超时通知。仅未收到响应不会产生通知。处理器可在 <code>Handler::on_remove(id)</code> 中回收与本地会话绑定的计数等临时状态。两个回调默认均为空。处理器整体销毁时由 <code>Drop</code> 释放剩余资源。</li>
 </ol>
 <p><code>ManagedUdp</code> 支持严格的 Serde 反序列化。下例展示选择把它映射到 <code>[modules.proxy.udp]</code> 的自定义模块可以使用的字段。模块仍须自行解析该表、声明监听和后端。测试 Probe 使用独立的精简配置，见<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/tests/udp_sessions.rs">配置生成逻辑</a>。R4 第 10 节的嵌套配置仅作设计记录。</p>
 <pre data-lang="toml"><code><span class="hljs-section">[memory]</span>

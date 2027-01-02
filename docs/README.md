@@ -17,7 +17,7 @@
 | [HTTP 配置](../modules/http/README.md#最小配置) | [多协议共存与 ALPN](../modules/http/README.md#多协议共存与-alpn) · [虚拟主机与独立站点](../modules/http/README.md#虚拟主机与独立站点) · [分监听配置示例](config-examples.md) · [重载限制与退出策略](../README.md#重载限制与退出策略) |
 | [PROXY protocol](proxy-protocol.md) | TCP 入站自动识别 v1 和 v2 · 地址替换与 HTTP 授信 · 上游版本与连接复用 |
 | [HTTP 九阶段执行引擎](http-phase-engine.md) | [启用和换代](http-phase-engine.md#启用和换代) · [模块初始化](http-phase-engine.md#初始化和资源所有权) · [阶段与结果](http-phase-engine.md#阶段与结果) · [HTTP/3 原流排空](http-phase-engine.md#http3-旧流如何完成) · [运行功能回归](http-phase-engine.md#运行功能回归) |
-| [Stream 四层代理](../modules/stream/README.md) | TCP 转发与负载均衡、UDP 会话固定和重载 · [配置示例](../examples/stream.toml) |
+| [Stream 四层代理](../modules/stream/README.md) | TCP/UDP 共享调度与健康检查、SNI 分流、PROXY、TLS 和限速 · [配置示例](../examples/stream.toml) |
 | [普通 UDP 会话交接](udp-sessions.md) | 接收策略、请求关联、预发租约和故障恢复 · [计算预留配额](udp-sessions.md#配置预检时的预留配额) · [R4 设计与复审](udp/maia-udp-review.md#实现复审) · [Windows 直收验收](udp/windows-udp-feasibility.md) |
 | [Worker 进程配置](worker-process.md) | CPU 亲和性、Linux 降权和资源硬限制 · [HTTP/3 多 Worker 分流](quic-workers.md) |
 | [TLS 与协议适配](tls.md) | [生成测试证书](tls.md#装配与运行) · [出站 TLS](tls.md#出站-tls) · [入站 mTLS 与 SNI](inbound-tls.md) · [HTTP/3 入站](tls.md#http3-入站-tls) |

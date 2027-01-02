@@ -10,7 +10,7 @@
 <link rel="stylesheet" href="../../../docs/_static/site.css?v=d8ecd41329eb">
 <link rel="stylesheet" href="../../../docs/_static/settings.css?v=0d3a96daee31">
 
-<script defer src="../../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../../docs/_static/search.js?v=17e919bf09dc"></script>
+<script defer src="../../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../../docs/_static/search.js?v=87594746e175"></script>
 
 </head>
 <body id="top">
@@ -90,29 +90,66 @@
 <span class="hljs-attr">drain_timeout_ms</span> = <span class="hljs-number">0</span>
 
 <span class="hljs-section">[memory]</span>
-<span class="hljs-comment"># Includes the managed socket table and the Windows forwarding buffers.</span>
+<span class="hljs-comment"># Includes Stream scheduling and IP leases, the managed UDP socket table</span>
+<span class="hljs-comment"># and the Windows forwarding buffers. Layout changes require a full restart.</span>
 <span class="hljs-attr">region_bytes</span> = <span class="hljs-number">33554432</span>
 
 <span class="hljs-section">[[modules.stream.tcp]]</span>
 <span class="hljs-attr">name</span> = <span class="hljs-string">&quot;tcp-proxy&quot;</span>
 <span class="hljs-attr">listen</span> = <span class="hljs-string">&quot;127.0.0.1:9000&quot;</span>
+<span class="hljs-comment"># Each address may also be a hostname and port, e.g. &quot;origin.example.org:443&quot;.</span>
 <span class="hljs-attr">backends</span> = [
     { address = <span class="hljs-string">&quot;127.0.0.1:9001&quot;</span>, weight = <span class="hljs-number">2</span> },
     <span class="hljs-string">&quot;127.0.0.1:9002&quot;</span>,
 ]
-<span class="hljs-comment"># Per listener and worker. Use &quot;least_conn&quot; for long-lived connections.</span>
+<span class="hljs-comment"># Shared by workers. Also accepts least_conn, ip_hash and consistent_hash.</span>
+<span class="hljs-comment"># Both hash modes use the effective client IP, ignoring the source port.</span>
 <span class="hljs-attr">balance</span> = <span class="hljs-string">&quot;round_robin&quot;</span>
-<span class="hljs-attr">max_connections</span> = <span class="hljs-number">1024</span>
+<span class="hljs-attr">max_connections</span> = <span class="hljs-number">1024</span>       <span class="hljs-comment"># Per worker and listener.</span>
+<span class="hljs-attr">max_connections_per_ip</span> = <span class="hljs-number">0</span>   <span class="hljs-comment"># Across workers on this listener. Zero disables.</span>
 <span class="hljs-attr">buffer_bytes</span> = <span class="hljs-number">16384</span>
-<span class="hljs-comment"># Cap each attempt and share the total budget among untried backends.</span>
+<span class="hljs-comment"># Share the total setup budget across ingress, DNS, dials and TLS handshakes.</span>
+<span class="hljs-comment"># Only available candidates share the remaining time.</span>
 <span class="hljs-attr">connect_timeout_ms</span> = <span class="hljs-number">5000</span>
 <span class="hljs-attr">connect_budget_ms</span> = <span class="hljs-number">10000</span>
 <span class="hljs-attr">idle_timeout_ms</span> = <span class="hljs-number">60000</span>
+<span class="hljs-comment"># Application bytes/s per connection. Zero disables each limit independently.</span>
+<span class="hljs-attr">upload_rate</span> = <span class="hljs-number">0</span>
+<span class="hljs-attr">download_rate</span> = <span class="hljs-number">0</span>
+<span class="hljs-comment"># Passive ejection after consecutive failed attempts. Set max_fails to 0</span>
+<span class="hljs-comment"># to disable it. Set interval_ms &gt; 0 for active TCP connect probes.</span>
+<span class="hljs-attr">health</span> = { max_fails = <span class="hljs-number">1</span>, fail_timeout_ms = <span class="hljs-number">10000</span>, interval_ms = <span class="hljs-number">0</span>, timeout_ms = <span class="hljs-number">1000</span>, fall = <span class="hljs-number">2</span>, rise = <span class="hljs-number">1</span> }
+
+<span class="hljs-comment"># Require a v1 or v2 header before TLS/data from these direct peers only.</span>
+<span class="hljs-comment"># Enable both options together. Use only addresses of trusted proxies.</span>
+<span class="hljs-comment"># proxy_protocol = true</span>
+<span class="hljs-comment"># trusted_proxies = [&quot;127.0.0.1&quot;, &quot;::1&quot;]</span>
+<span class="hljs-comment"># Send the header before upstream TLS/data. All origins must support it.</span>
+<span class="hljs-comment"># send_proxy_protocol = &quot;v2&quot;  # off (default), v1 or v2</span>
+
+<span class="hljs-comment"># Enable only for TLS clients. Exact names precede single-label wildcards.</span>
+<span class="hljs-comment"># Unmatched or absent SNI uses backends. Without tls, replay the original</span>
+<span class="hljs-comment"># ClientHello and all following bytes unchanged to the chosen backend.</span>
+<span class="hljs-comment"># sni_routes = { &quot;api.example.org&quot; = [&quot;127.0.0.1:9443&quot;], &quot;*.example.org&quot; = [&quot;localhost:9444&quot;] }</span>
+
+<span class="hljs-comment"># To terminate inbound TLS, provide a certificate chain and matching PEM key.</span>
+<span class="hljs-comment"># tls = { certificate = &quot;edge.pem&quot;, private_key = &quot;edge.key&quot;, handshake_timeout_ms = 5000 }</span>
+<span class="hljs-comment"># For verified outbound TLS, omit server_name to verify the configured host</span>
+<span class="hljs-comment"># or IP and omit ca_file to use system trust. Applies to every backend group.</span>
+<span class="hljs-comment"># Reload after replacing a CA or client certificate at the same path.</span>
+<span class="hljs-comment"># upstream_tls = { server_name = &quot;origin.example.org&quot;, ca_file = &quot;origin-ca.pem&quot;, handshake_timeout_ms = 5000 }</span>
 
 <span class="hljs-section">[[modules.stream.udp]]</span>
 <span class="hljs-attr">name</span> = <span class="hljs-string">&quot;udp-proxy&quot;</span>
 <span class="hljs-attr">listen</span> = <span class="hljs-string">&quot;127.0.0.1:9000&quot;</span>
 <span class="hljs-attr">backends</span> = [<span class="hljs-string">&quot;127.0.0.1:9003&quot;</span>]
+<span class="hljs-comment"># Also accepts ip_hash and consistent_hash. Existing sessions stay pinned.</span>
+<span class="hljs-attr">balance</span> = <span class="hljs-string">&quot;round_robin&quot;</span>
+<span class="hljs-comment"># Bytes/s per session. Excess datagrams are dropped whole.</span>
+<span class="hljs-attr">upload_rate</span> = <span class="hljs-number">0</span>
+<span class="hljs-attr">download_rate</span> = <span class="hljs-number">0</span>
+<span class="hljs-comment"># For active probes configure a datagram and an exact expected reply.</span>
+<span class="hljs-comment"># health = { interval_ms = 5000, timeout_ms = 1000, fall = 2, rise = 1, send = &quot;ping&quot;, expect = &quot;pong&quot; }</span>
 
 <span class="hljs-section">[modules.stream.udp.session]</span>
 <span class="hljs-comment"># For remote backends choose routable local IPs and reserve a disjoint</span>
@@ -139,7 +176,7 @@
 <tr id="process.workers">
 <td><a href="#process.workers" title="process.workers" data-scope="process"><code>workers</code></a></td>
 <td>设置每一代处理 TCP 连接和 UDP 会话的 Worker 数量。</td>
-<td>整数 <code>1</code> 至 <code>256</code>。示例使用两个 Worker，TCP 连接限额按监听和 Worker 分别计算。</td>
+<td>整数 <code>1</code> 至 <code>256</code>。示例使用两个 Worker，<code>max_connections</code> 按监听和 Worker 分别计算，<code>max_connections_per_ip</code> 跨 Worker 计数。</td>
 <td><code>2</code></td>
 </tr>
 <tr id="process.drain_timeout_ms">
@@ -150,7 +187,7 @@
 </tr>
 </tbody>
 </table></div>
-<h3 id="memory--托管-udp-共享内存"><code>memory</code> · 托管 UDP 共享内存</h3>
+<h3 id="memory--调度和托管-udp-共享内存"><code>memory</code> · 调度和托管 UDP 共享内存</h3>
 <div class="m-table"><table>
 <thead>
 <tr>
@@ -163,13 +200,13 @@
 <tbody>
 <tr id="memory.region_bytes">
 <td><a href="#memory.region_bytes" title="memory.region_bytes" data-scope="memory"><code>region_bytes</code></a></td>
-<td>为模块共享区预留预算，包含托管 UDP 套接字表和 Windows 转发缓冲区。</td>
+<td>为模块共享区预留预算，包含后端调度、健康状态、IP 配额、托管 UDP 套接字表和 Windows 转发缓冲区。</td>
 <td><code>0</code> 至 <code>isize::MAX</code> 字节，必须容纳所有已注册区域。示例设为 <code>33554432</code>（32 MiB），修改需要完整重启。</td>
 <td><code>1048576</code></td>
 </tr>
 </tbody>
 </table></div>
-<p>调整会话数量和转发缓冲区后，重新运行配置检查。其他公共参数见<a href="../../../docs/config/maia/index.html#process.workers">主配置的进程设置</a>和<a href="../../../docs/config/maia/index.html#memory.region_bytes">共享区预算</a>。</p>
+<p>首次升级到带有 <code>stream::pool</code> 和 <code>stream::admission</code> 的版本需要完整重启。新增第一个或删除最后一个 Stream 监听也会改变共享区布局。调整会话数量和转发缓冲区后，重新运行配置检查。其他公共参数见<a href="../../../docs/config/maia/index.html#process.workers">主配置的进程设置</a>和<a href="../../../docs/config/maia/index.html#memory.region_bytes">共享区预算</a>。</p>
 <h2 id="监听与后端地址">监听与后端地址</h2>
 <h3 id="modulesstream--选择传输协议"><code>modules.stream</code> · 选择传输协议</h3>
 <p>示例让 TCP 和 UDP 分别监听 <code>127.0.0.1:9000</code>。两种协议可以使用相同的 IP 和端口。同一协议下，监听地址不能重叠，包括通配地址已覆盖的端口。只需要一种协议时，保留相应的监听和子表即可。</p>
@@ -197,10 +234,10 @@
 </tr>
 </tbody>
 </table></div>
-<p>监听和后端均填写数字地址，格式为 <code>IPv4:端口</code> 或 <code>[IPv6]:端口</code>，端口取 <code>1</code> 至 <code>65535</code>。不能使用域名、组播、广播或 IPv4 映射的 IPv6 地址。IPv6 链路本地地址必须带接口索引，其他地址省略索引。后端不能指向自身监听，也要避免在多个监听间形成转发环路。</p>
+<p>监听填写数字地址，格式为 <code>IPv4:端口</code> 或 <code>[IPv6]:端口</code>，端口取 <code>1</code> 至 <code>65535</code>。后端还可以填写 <code>域名:端口</code>，如 <code>&quot;origin.example.org:443&quot;</code>，由 Worker 异步解析。不能使用组播、广播或 IPv4 映射的 IPv6 地址。IPv6 链路本地地址必须带接口索引，其他地址省略索引。后端不能指向自身监听，也要避免在多个监听间形成转发环路。</p>
 <h2 id="tcp-转发">TCP 转发</h2>
 <h3 id="modulesstreamtcp--建连与超时"><code>modules.stream.tcp</code> · 建连与超时</h3>
-<p>每个 Worker 为每个监听独立选择后端。建连失败时，Maia 可在剩余时间内尝试其他后端，每个地址最多尝试一次。连接建立后固定使用该后端。重载时，旧 Worker 继续处理已建立的连接。</p>
+<p>同一个监听和后端组在各 Worker 和兼容重载的两代进程间共享负载和健康状态。建连失败时，Maia 可在剩余时间内尝试其他后端，每个地址最多尝试一次。连接建立后固定使用该后端。重载时，旧 Worker 继续处理已建立的连接。</p>
 <div class="m-table"><table>
 <thead>
 <tr>
@@ -232,7 +269,7 @@
 <tr id="modules.stream.tcp.balance">
 <td><a href="#modules.stream.tcp.balance" title="modules.stream.tcp.balance" data-scope="modules.stream.tcp"><code>balance</code></a></td>
 <td>决定如何分配新连接。</td>
-<td><code>&quot;round_robin&quot;</code> 平滑加权轮询。<code>&quot;least_conn&quot;</code> 选择连接数与权重之比最小的节点，并列时加权轮询。</td>
+<td><code>&quot;round_robin&quot;</code> 平滑加权轮询。<code>&quot;least_conn&quot;</code> 选择连接数与权重之比最小的节点，并列时加权轮询。<code>&quot;ip_hash&quot;</code> 和 <code>&quot;consistent_hash&quot;</code> 分别按客户端 IP 做加权取模和加权一致性哈希。</td>
 <td><code>&quot;round_robin&quot;</code></td>
 </tr>
 <tr id="modules.stream.tcp.max_connections">
@@ -250,20 +287,245 @@
 <tr id="modules.stream.tcp.connect_timeout_ms">
 <td><a href="#modules.stream.tcp.connect_timeout_ms" title="modules.stream.tcp.connect_timeout_ms" data-scope="modules.stream.tcp"><code>connect_timeout_ms</code></a></td>
 <td>限制单次后端建连时间。</td>
-<td><code>1</code> 至 <code>86400000</code> 毫秒。每次尝试还受剩余总时间除以剩余候选数的限制，候选数包括本次。</td>
+<td><code>1</code> 至 <code>86400000</code> 毫秒。每次尝试还受剩余总时间除以可用候选数的限制。计入本次，排除已摘除的节点。</td>
 <td><code>5000</code></td>
 </tr>
 <tr id="modules.stream.tcp.connect_budget_ms">
 <td><a href="#modules.stream.tcp.connect_budget_ms" title="modules.stream.tcp.connect_budget_ms" data-scope="modules.stream.tcp"><code>connect_budget_ms</code></a></td>
-<td>从接受客户端连接起，限制全部后端建连尝试的总时间。</td>
+<td>从接受客户端连接起，限制读取 PROXY 头、预读 SNI、DNS、后端拨号和 TLS 握手的总时间。</td>
 <td><code>1</code> 至 <code>86400000</code> 毫秒。示例显式设为 <code>10000</code>。</td>
 <td><code>connect_timeout_ms</code> 的两倍，最高 <code>86400000</code></td>
 </tr>
 <tr id="modules.stream.tcp.idle_timeout_ms">
 <td><a href="#modules.stream.tcp.idle_timeout_ms" title="modules.stream.tcp.idle_timeout_ms" data-scope="modules.stream.tcp"><code>idle_timeout_ms</code></a></td>
-<td>连接建立后，双向读写都没有进展达到此时限即关闭连接。</td>
+<td>双向读写都没有进展达到此时限即关闭连接。TLS 密文写入也算进展，限速等待及其唤醒延迟另计。</td>
 <td><code>1</code> 至 <code>86400000</code> 毫秒</td>
 <td><code>60000</code></td>
+</tr>
+<tr id="modules.stream.tcp.max_connections_per_ip">
+<td><a href="#modules.stream.tcp.max_connections_per_ip" title="modules.stream.tcp.max_connections_per_ip" data-scope="modules.stream.tcp"><code>max_connections_per_ip</code></a></td>
+<td>按监听名和客户端 IP 跨 Worker 限制连接。</td>
+<td>非负整数。<code>0</code> 关闭计数，此后启用只计新连接。</td>
+<td><code>0</code></td>
+</tr>
+<tr id="modules.stream.tcp.upload_rate">
+<td><a href="#modules.stream.tcp.upload_rate" title="modules.stream.tcp.upload_rate" data-scope="modules.stream.tcp"><code>upload_rate</code></a></td>
+<td>限制每条连接发往后端的速率。</td>
+<td>每秒字节数，达到限额后等待补充额度。</td>
+<td><code>0</code>，不限速</td>
+</tr>
+<tr id="modules.stream.tcp.download_rate">
+<td><a href="#modules.stream.tcp.download_rate" title="modules.stream.tcp.download_rate" data-scope="modules.stream.tcp"><code>download_rate</code></a></td>
+<td>独立限制每条连接发往客户端的速率。</td>
+<td>每秒字节数，达到限额后等待补充额度。</td>
+<td><code>0</code>，不限速</td>
+</tr>
+<tr id="modules.stream.tcp.health">
+<td><a href="#modules.stream.tcp.health" title="modules.stream.tcp.health" data-scope="modules.stream.tcp"><code>health</code></a></td>
+<td>配置后端健康检查。</td>
+<td>默认组和各 SNI 组独立计数。主动探测仅尝试 TCP 建连。解析队列已满时可改试其他节点，当前节点不会因此被摘除。</td>
+<td>使用下表默认值</td>
+</tr>
+<tr id="modules.stream.tcp.proxy_protocol">
+<td><a href="#modules.stream.tcp.proxy_protocol" title="modules.stream.tcp.proxy_protocol" data-scope="modules.stream.tcp"><code>proxy_protocol</code></a></td>
+<td>在 TLS 或业务数据之前读取一个 PROXY 头。</td>
+<td><code>true</code> 要求可信直连对端发送合法的 v1 或 v2 头。</td>
+<td><code>false</code></td>
+</tr>
+<tr id="modules.stream.tcp.trusted_proxies">
+<td><a href="#modules.stream.tcp.trusted_proxies" title="modules.stream.tcp.trusted_proxies" data-scope="modules.stream.tcp"><code>trusted_proxies</code></a></td>
+<td>限制谁可以声明客户端和目的端点。</td>
+<td>精确 IP 数组。启用接收时必填，关闭时须为空。</td>
+<td><code>[]</code></td>
+</tr>
+<tr id="modules.stream.tcp.send_proxy_protocol">
+<td><a href="#modules.stream.tcp.send_proxy_protocol" title="modules.stream.tcp.send_proxy_protocol" data-scope="modules.stream.tcp"><code>send_proxy_protocol</code></a></td>
+<td>在上游 TLS 或业务数据之前发送 PROXY 头。</td>
+<td><code>&quot;off&quot;</code>、<code>&quot;v1&quot;</code>、<code>&quot;v2&quot;</code>。所有后端须能识别所选版本。</td>
+<td><code>&quot;off&quot;</code></td>
+</tr>
+<tr id="modules.stream.tcp.sni_routes">
+<td><a href="#modules.stream.tcp.sni_routes" title="modules.stream.tcp.sni_routes" data-scope="modules.stream.tcp"><code>sni_routes</code></a></td>
+<td>从 TLS ClientHello 选择后端组。</td>
+<td>以精确 DNS 名或单层 <code>*.example.org</code> 为键，值同 <code>backends</code>。精确匹配优先，未命中或无 SNI 时回到默认组。</td>
+<td><code>{}</code>，关闭分流</td>
+</tr>
+<tr id="modules.stream.tcp.tls">
+<td><a href="#modules.stream.tcp.tls" title="modules.stream.tcp.tls" data-scope="modules.stream.tcp"><code>tls</code></a></td>
+<td>在监听端终止 TLS。</td>
+<td>提供证书和私钥。不配置时可以通过 <code>sni_routes</code> 对加密字节流做透明分流。</td>
+<td>关闭</td>
+</tr>
+<tr id="modules.stream.tcp.upstream_tls">
+<td><a href="#modules.stream.tcp.upstream_tls" title="modules.stream.tcp.upstream_tls" data-scope="modules.stream.tcp"><code>upstream_tls</code></a></td>
+<td>为上游连接单独建立 TLS。</td>
+<td>使用下方信任和身份设置，不发送 ALPN。</td>
+<td>关闭</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="modulesstreamtcphealth--建连探测和摘除"><code>modules.stream.tcp.health</code> · 建连探测和摘除</h3>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>配置项</th>
+<th>作用</th>
+<th>可选值与限制</th>
+<th>默认值</th>
+</tr>
+</thead>
+<tbody>
+<tr id="modules.stream.tcp.health.max_fails">
+<td><a href="#modules.stream.tcp.health.max_fails" title="modules.stream.tcp.health.max_fails" data-scope="modules.stream.tcp.health"><code>max_fails</code></a></td>
+<td>连续失败达到阈值时暂时摘除后端。</td>
+<td>非负整数，<code>0</code> 关闭被动摘除。</td>
+<td><code>1</code></td>
+</tr>
+<tr id="modules.stream.tcp.health.fail_timeout_ms">
+<td><a href="#modules.stream.tcp.health.fail_timeout_ms" title="modules.stream.tcp.health.fail_timeout_ms" data-scope="modules.stream.tcp.health"><code>fail_timeout_ms</code></a></td>
+<td>设置被动摘除的冷却时间。</td>
+<td><code>1</code> 至 <code>86400000</code> 毫秒。主动检查成功达到恢复阈值时可提前恢复。</td>
+<td><code>10000</code></td>
+</tr>
+<tr id="modules.stream.tcp.health.interval_ms">
+<td><a href="#modules.stream.tcp.health.interval_ms" title="modules.stream.tcp.health.interval_ms" data-scope="modules.stream.tcp.health"><code>interval_ms</code></a></td>
+<td>限制两次探测之间的最短间隔。</td>
+<td><code>0</code> 至 <code>86400000</code> 毫秒。<code>0</code> 关闭主动检查。</td>
+<td><code>0</code></td>
+</tr>
+<tr id="modules.stream.tcp.health.timeout_ms">
+<td><a href="#modules.stream.tcp.health.timeout_ms" title="modules.stream.tcp.health.timeout_ms" data-scope="modules.stream.tcp.health"><code>timeout_ms</code></a></td>
+<td>限制一次探测的总时间。</td>
+<td><code>1</code> 至 <code>86400000</code> 毫秒。</td>
+<td><code>1000</code></td>
+</tr>
+<tr id="modules.stream.tcp.health.fall">
+<td><a href="#modules.stream.tcp.health.fall" title="modules.stream.tcp.health.fall" data-scope="modules.stream.tcp.health"><code>fall</code></a></td>
+<td>决定连续多少次探测失败后摘除节点。</td>
+<td>正整数。</td>
+<td><code>2</code></td>
+</tr>
+<tr id="modules.stream.tcp.health.rise">
+<td><a href="#modules.stream.tcp.health.rise" title="modules.stream.tcp.health.rise" data-scope="modules.stream.tcp.health"><code>rise</code></a></td>
+<td>决定连续多少次探测成功后恢复节点。</td>
+<td>正整数。</td>
+<td><code>1</code></td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="modulesstreamtcptls--入站-tls"><code>modules.stream.tcp.tls</code> · 入站 TLS</h3>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>配置项</th>
+<th>作用</th>
+<th>可选值与限制</th>
+<th>默认值</th>
+</tr>
+</thead>
+<tbody>
+<tr id="modules.stream.tcp.tls.certificate">
+<td><a href="#modules.stream.tcp.tls.certificate" title="modules.stream.tcp.tls.certificate" data-scope="modules.stream.tcp.tls"><code>certificate</code></a></td>
+<td>设置默认证书链。</td>
+<td>PEM 文件路径，与私钥配套。</td>
+<td>必填</td>
+</tr>
+<tr id="modules.stream.tcp.tls.private_key">
+<td><a href="#modules.stream.tcp.tls.private_key" title="modules.stream.tcp.tls.private_key" data-scope="modules.stream.tcp.tls"><code>private_key</code></a></td>
+<td>提供服务器私钥。</td>
+<td>匹配证书的 PEM 文件路径。</td>
+<td>必填</td>
+</tr>
+<tr id="modules.stream.tcp.tls.handshake_timeout_ms">
+<td><a href="#modules.stream.tcp.tls.handshake_timeout_ms" title="modules.stream.tcp.tls.handshake_timeout_ms" data-scope="modules.stream.tcp.tls"><code>handshake_timeout_ms</code></a></td>
+<td>限制入站握手时间。</td>
+<td><code>1</code> 至 <code>300000</code> 毫秒，同时受总建连期限限制。</td>
+<td><code>10000</code></td>
+</tr>
+<tr id="modules.stream.tcp.tls.server_names">
+<td><a href="#modules.stream.tcp.tls.server_names" title="modules.stream.tcp.tls.server_names" data-scope="modules.stream.tcp.tls"><code>server_names</code></a></td>
+<td>指定默认证书的名称。</td>
+<td>DNS 名称或单层通配符数组。</td>
+<td><code>[]</code></td>
+</tr>
+<tr id="modules.stream.tcp.tls.sni">
+<td><a href="#modules.stream.tcp.tls.sni" title="modules.stream.tcp.tls.sni" data-scope="modules.stream.tcp.tls"><code>sni</code></a></td>
+<td>按 SNI 切换证书。</td>
+<td>表数组，每项提供 <code>server_names</code>、<code>certificate</code> 和 <code>private_key</code>。独立于后端分流规则。</td>
+<td><code>[]</code></td>
+</tr>
+<tr id="modules.stream.tcp.tls.unknown_sni">
+<td><a href="#modules.stream.tcp.tls.unknown_sni" title="modules.stream.tcp.tls.unknown_sni" data-scope="modules.stream.tcp.tls"><code>unknown_sni</code></a></td>
+<td>处理不认识的 SNI。</td>
+<td><code>&quot;fallback&quot;</code> 使用默认证书，<code>&quot;reject&quot;</code> 拒绝握手。</td>
+<td><code>&quot;fallback&quot;</code></td>
+</tr>
+<tr id="modules.stream.tcp.tls.missing_sni">
+<td><a href="#modules.stream.tcp.tls.missing_sni" title="modules.stream.tcp.tls.missing_sni" data-scope="modules.stream.tcp.tls"><code>missing_sni</code></a></td>
+<td>处理缺少 SNI 的连接。</td>
+<td><code>&quot;fallback&quot;</code> 或 <code>&quot;reject&quot;</code>。</td>
+<td><code>&quot;fallback&quot;</code></td>
+</tr>
+<tr id="modules.stream.tcp.tls.client_auth">
+<td><a href="#modules.stream.tcp.tls.client_auth" title="modules.stream.tcp.tls.client_auth" data-scope="modules.stream.tcp.tls"><code>client_auth</code></a></td>
+<td>验证入站客户端证书。</td>
+<td><code>&quot;off&quot;</code>、<code>&quot;optional&quot;</code>、<code>&quot;required&quot;</code>。后两种需提供 <code>client_ca_file</code>。</td>
+<td><code>&quot;off&quot;</code></td>
+</tr>
+<tr id="modules.stream.tcp.tls.client_ca_file">
+<td><a href="#modules.stream.tcp.tls.client_ca_file" title="modules.stream.tcp.tls.client_ca_file" data-scope="modules.stream.tcp.tls"><code>client_ca_file</code></a></td>
+<td>指定验证客户端的 CA。</td>
+<td>PEM 文件路径。</td>
+<td>无</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="modulesstreamtcpupstream_tls--上游-tls"><code>modules.stream.tcp.upstream_tls</code> · 上游 TLS</h3>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>配置项</th>
+<th>作用</th>
+<th>可选值与限制</th>
+<th>默认值</th>
+</tr>
+</thead>
+<tbody>
+<tr id="modules.stream.tcp.upstream_tls.server_name">
+<td><a href="#modules.stream.tcp.upstream_tls.server_name" title="modules.stream.tcp.upstream_tls.server_name" data-scope="modules.stream.tcp.upstream_tls"><code>server_name</code></a></td>
+<td>覆盖所有后端的证书校验名称和 SNI。</td>
+<td>精确 DNS 名。按数字 IP 校验时省略 SNI。</td>
+<td>后端域名或 IP</td>
+</tr>
+<tr id="modules.stream.tcp.upstream_tls.verify">
+<td><a href="#modules.stream.tcp.upstream_tls.verify" title="modules.stream.tcp.upstream_tls.verify" data-scope="modules.stream.tcp.upstream_tls"><code>verify</code></a></td>
+<td>验证上游证书。</td>
+<td>Stream 只允许 <code>true</code>。</td>
+<td><code>true</code></td>
+</tr>
+<tr id="modules.stream.tcp.upstream_tls.ca_file">
+<td><a href="#modules.stream.tcp.upstream_tls.ca_file" title="modules.stream.tcp.upstream_tls.ca_file" data-scope="modules.stream.tcp.upstream_tls"><code>ca_file</code></a></td>
+<td>指定私有信任根。</td>
+<td>PEM 文件路径，显式指定后只使用该文件中的 CA。原路径更换 CA 或客户端证书链并重载后，旧的故障冷却时间失效。</td>
+<td>系统信任根</td>
+</tr>
+<tr id="modules.stream.tcp.upstream_tls.client_cert">
+<td><a href="#modules.stream.tcp.upstream_tls.client_cert" title="modules.stream.tcp.upstream_tls.client_cert" data-scope="modules.stream.tcp.upstream_tls"><code>client_cert</code></a></td>
+<td>提供上游双向认证所需的客户端证书。</td>
+<td>PEM 文件路径，与 <code>client_key</code> 成对设置。</td>
+<td>无</td>
+</tr>
+<tr id="modules.stream.tcp.upstream_tls.client_key">
+<td><a href="#modules.stream.tcp.upstream_tls.client_key" title="modules.stream.tcp.upstream_tls.client_key" data-scope="modules.stream.tcp.upstream_tls"><code>client_key</code></a></td>
+<td>提供与客户端证书匹配的私钥。</td>
+<td>PEM 文件路径。</td>
+<td>无</td>
+</tr>
+<tr id="modules.stream.tcp.upstream_tls.handshake_timeout_ms">
+<td><a href="#modules.stream.tcp.upstream_tls.handshake_timeout_ms" title="modules.stream.tcp.upstream_tls.handshake_timeout_ms" data-scope="modules.stream.tcp.upstream_tls"><code>handshake_timeout_ms</code></a></td>
+<td>限制出站握手时间。</td>
+<td><code>1</code> 至 <code>300000</code> 毫秒，同时受本次建连期限限制。</td>
+<td><code>5000</code></td>
 </tr>
 </tbody>
 </table></div>
@@ -282,12 +544,12 @@
 <tr id="modules.stream.tcp.backends.address">
 <td><a href="#modules.stream.tcp.backends.address" title="modules.stream.tcp.backends.address" data-scope="modules.stream.tcp.backends"><code>address</code></a></td>
 <td>指定要连接的 TCP 后端。</td>
-<td>具体单播 IP 和非零端口，不可使用通配地址。只写地址字符串等同于仅含此键的表。</td>
+<td>具体单播 IP 或域名和非零端口，不可使用通配地址。只写地址字符串等同于仅含此键的表。</td>
 <td>必填</td>
 </tr>
 <tr id="modules.stream.tcp.backends.weight">
 <td><a href="#modules.stream.tcp.backends.weight" title="modules.stream.tcp.backends.weight" data-scope="modules.stream.tcp.backends"><code>weight</code></a></td>
-<td>设置该后端在两种调度算法中的相对权重。</td>
+<td>设置该后端在组内的相对权重。</td>
 <td><code>1</code> 至 <code>65535</code>，不能用 <code>0</code> 停用节点。</td>
 <td><code>1</code></td>
 </tr>
@@ -327,7 +589,7 @@
 <tr id="modules.stream.udp.balance">
 <td><a href="#modules.stream.udp.balance" title="modules.stream.udp.balance" data-scope="modules.stream.udp"><code>balance</code></a></td>
 <td>按权重分配新会话。</td>
-<td>仅 <code>&quot;round_robin&quot;</code>。同一会话内不会逐包轮询。</td>
+<td><code>&quot;round_robin&quot;</code>、<code>&quot;ip_hash&quot;</code>、<code>&quot;consistent_hash&quot;</code>。同一会话内不会逐包轮询。</td>
 <td><code>&quot;round_robin&quot;</code></td>
 </tr>
 <tr id="modules.stream.udp.session">
@@ -335,6 +597,85 @@
 <td>设置 UDP 会话容量、源地址池和换代规则。</td>
 <td>使用 <code>[modules.stream.udp.session]</code> 配置当前监听。更改会话计划需完整重启。</td>
 <td>使用下表各项默认值</td>
+</tr>
+<tr id="modules.stream.udp.upload_rate">
+<td><a href="#modules.stream.udp.upload_rate" title="modules.stream.udp.upload_rate" data-scope="modules.stream.udp"><code>upload_rate</code></a></td>
+<td>限制每个会话发往后端的速率。</td>
+<td>每秒字节数，超额时丢弃完整数据报。</td>
+<td><code>0</code>，不限速</td>
+</tr>
+<tr id="modules.stream.udp.download_rate">
+<td><a href="#modules.stream.udp.download_rate" title="modules.stream.udp.download_rate" data-scope="modules.stream.udp"><code>download_rate</code></a></td>
+<td>独立限制每个会话发往客户端的速率。</td>
+<td>每秒字节数，超额时丢弃完整数据报。</td>
+<td><code>0</code>，不限速</td>
+</tr>
+<tr id="modules.stream.udp.health">
+<td><a href="#modules.stream.udp.health" title="modules.stream.udp.health" data-scope="modules.stream.udp"><code>health</code></a></td>
+<td>对新会话避开故障后端。</td>
+<td>被动检查使用上游网络错误，作用于当前指向同一 IP 和端口的所有节点。主动检查验证响应内容。</td>
+<td>使用下表默认值</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="modulesstreamudphealth--数据报探测和摘除"><code>modules.stream.udp.health</code> · 数据报探测和摘除</h3>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>配置项</th>
+<th>作用</th>
+<th>可选值与限制</th>
+<th>默认值</th>
+</tr>
+</thead>
+<tbody>
+<tr id="modules.stream.udp.health.max_fails">
+<td><a href="#modules.stream.udp.health.max_fails" title="modules.stream.udp.health.max_fails" data-scope="modules.stream.udp.health"><code>max_fails</code></a></td>
+<td>连续失败达到阈值时暂时摘除后端。</td>
+<td>非负整数，<code>0</code> 关闭被动摘除。</td>
+<td><code>1</code></td>
+</tr>
+<tr id="modules.stream.udp.health.fail_timeout_ms">
+<td><a href="#modules.stream.udp.health.fail_timeout_ms" title="modules.stream.udp.health.fail_timeout_ms" data-scope="modules.stream.udp.health"><code>fail_timeout_ms</code></a></td>
+<td>设置被动摘除的冷却时间。</td>
+<td><code>1</code> 至 <code>86400000</code> 毫秒。主动检查成功达到恢复阈值时可提前恢复。</td>
+<td><code>10000</code></td>
+</tr>
+<tr id="modules.stream.udp.health.interval_ms">
+<td><a href="#modules.stream.udp.health.interval_ms" title="modules.stream.udp.health.interval_ms" data-scope="modules.stream.udp.health"><code>interval_ms</code></a></td>
+<td>限制两次探测之间的最短间隔。</td>
+<td><code>0</code> 至 <code>86400000</code> 毫秒。<code>0</code> 关闭主动检查。</td>
+<td><code>0</code></td>
+</tr>
+<tr id="modules.stream.udp.health.timeout_ms">
+<td><a href="#modules.stream.udp.health.timeout_ms" title="modules.stream.udp.health.timeout_ms" data-scope="modules.stream.udp.health"><code>timeout_ms</code></a></td>
+<td>限制一次探测的总时间。</td>
+<td><code>1</code> 至 <code>86400000</code> 毫秒。</td>
+<td><code>1000</code></td>
+</tr>
+<tr id="modules.stream.udp.health.fall">
+<td><a href="#modules.stream.udp.health.fall" title="modules.stream.udp.health.fall" data-scope="modules.stream.udp.health"><code>fall</code></a></td>
+<td>决定连续多少次探测失败后摘除节点。</td>
+<td>正整数。</td>
+<td><code>2</code></td>
+</tr>
+<tr id="modules.stream.udp.health.rise">
+<td><a href="#modules.stream.udp.health.rise" title="modules.stream.udp.health.rise" data-scope="modules.stream.udp.health"><code>rise</code></a></td>
+<td>决定连续多少次探测成功后恢复节点。</td>
+<td>正整数。</td>
+<td><code>1</code></td>
+</tr>
+<tr id="modules.stream.udp.health.send">
+<td><a href="#modules.stream.udp.health.send" title="modules.stream.udp.health.send" data-scope="modules.stream.udp.health"><code>send</code></a></td>
+<td>指定探测数据报的内容。</td>
+<td>1 至 1024 个 UTF-8 字节，主动探测开启时必填。</td>
+<td>无</td>
+</tr>
+<tr id="modules.stream.udp.health.expect">
+<td><a href="#modules.stream.udp.health.expect" title="modules.stream.udp.health.expect" data-scope="modules.stream.udp.health"><code>expect</code></a></td>
+<td>指定必须完全匹配的响应。</td>
+<td>1 至 1024 个 UTF-8 字节，主动探测开启时必填。</td>
+<td>无</td>
 </tr>
 </tbody>
 </table></div>
@@ -352,7 +693,7 @@
 <tr id="modules.stream.udp.backends.address">
 <td><a href="#modules.stream.udp.backends.address" title="modules.stream.udp.backends.address" data-scope="modules.stream.udp.backends"><code>address</code></a></td>
 <td>指定接收转发数据报的后端。</td>
-<td>具体单播 IP 和非零端口，不能落入任何托管 UDP 源地址池。示例简写为 <code>&quot;127.0.0.1:9003&quot;</code>。</td>
+<td>具体单播 IP 或域名和非零端口，不能落入任何托管 UDP 源地址池。示例简写为 <code>&quot;127.0.0.1:9003&quot;</code>。</td>
 <td>必填</td>
 </tr>
 <tr id="modules.stream.udp.backends.weight">

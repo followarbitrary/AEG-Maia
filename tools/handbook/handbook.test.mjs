@@ -104,6 +104,14 @@ test('standalone examples explain transport-specific choices and certificate ref
   const {fields: stream} = exampleFields('stream');
   assert.match(stream.get('modules.stream.tcp.balance')[2], /round_robin.*least_conn/);
   assert.doesNotMatch(stream.get('modules.stream.udp.balance')[2], /least_conn/);
+  for (const protocol of ['tcp', 'udp']) {
+    const prefix = 'modules.stream.' + protocol + '.';
+    assert.match(stream.get(prefix + 'balance')[2], /ip_hash.*consistent_hash/);
+    assert.match(stream.get(prefix + 'backends.address')[2], /域名/);
+    assert.equal(stream.get(prefix + 'health.interval_ms')[3], '<code>0</code>');
+  }
+  assert.equal(stream.get('modules.stream.tcp.tls.handshake_timeout_ms')[3], '<code>10000</code>');
+  assert.equal(stream.get('modules.stream.tcp.upstream_tls.verify')[3], '<code>true</code>');
   assert.equal(stream.get('modules.stream.tcp.backends.weight')[3], '<code>1</code>');
   assert.equal(stream.get('modules.stream.udp.session.source_port_last')[3], '<code>29999</code>');
   const {fields: acme} = exampleFields('acme');

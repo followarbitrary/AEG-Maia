@@ -193,6 +193,29 @@ fn master_prebuilds_one_context_per_policy_transport_and_alpn() {
 }
 
 #[test]
+fn tcp_without_alpn_is_distinct_from_an_empty_protocol_identifier() {
+    let dir = Fixture::new();
+    let cert = rcgen::generate_simple_self_signed(vec!["up.test".into()]).unwrap();
+    let policy = dir.policy("roots", cert.cert.pem());
+    let mut declaration = declaration(policy.clone());
+    declaration.protocols.push(ClientTlsProtocol::TcpNoAlpn);
+    let mut manager = TlsContextManager::for_registry();
+    manager
+        .register_clients(vec![declaration], &mut Vec::new())
+        .unwrap();
+    let worker = manager.for_worker().unwrap();
+    let plain = worker.client_tcp_without_alpn(&policy, "up.test").unwrap();
+    assert!(plain.client_config().alpn_protocols.is_empty());
+    let explicit = worker.client_tcp(&policy, "up.test", b"stream").unwrap();
+    assert_eq!(
+        explicit.client_config().alpn_protocols,
+        [b"stream".to_vec()]
+    );
+    assert!(worker.client_tcp(&policy, "up.test", b"").is_err());
+    assert!(worker.client_quic(&policy, "up.test", b"").is_err());
+}
+
+#[test]
 fn worker_snapshot_compares_the_effective_system_trust_set() {
     let a = rcgen::generate_simple_self_signed(vec!["one.test".into()]).unwrap();
     let b = rcgen::generate_simple_self_signed(vec!["two.test".into()]).unwrap();

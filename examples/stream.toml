@@ -5,29 +5,66 @@ workers = 2
 drain_timeout_ms = 0
 
 [memory]
-# Includes the managed socket table and the Windows forwarding buffers.
+# Includes Stream scheduling and IP leases, the managed UDP socket table
+# and the Windows forwarding buffers. Layout changes require a full restart.
 region_bytes = 33554432
 
 [[modules.stream.tcp]]
 name = "tcp-proxy"
 listen = "127.0.0.1:9000"
+# Each address may also be a hostname and port, e.g. "origin.example.org:443".
 backends = [
     { address = "127.0.0.1:9001", weight = 2 },
     "127.0.0.1:9002",
 ]
-# Per listener and worker. Use "least_conn" for long-lived connections.
+# Shared by workers. Also accepts least_conn, ip_hash and consistent_hash.
+# Both hash modes use the effective client IP, ignoring the source port.
 balance = "round_robin"
-max_connections = 1024
+max_connections = 1024       # Per worker and listener.
+max_connections_per_ip = 0   # Across workers on this listener. Zero disables.
 buffer_bytes = 16384
-# Cap each attempt and share the total budget among untried backends.
+# Share the total setup budget across ingress, DNS, dials and TLS handshakes.
+# Only available candidates share the remaining time.
 connect_timeout_ms = 5000
 connect_budget_ms = 10000
 idle_timeout_ms = 60000
+# Application bytes/s per connection. Zero disables each limit independently.
+upload_rate = 0
+download_rate = 0
+# Passive ejection after consecutive failed attempts. Set max_fails to 0
+# to disable it. Set interval_ms > 0 for active TCP connect probes.
+health = { max_fails = 1, fail_timeout_ms = 10000, interval_ms = 0, timeout_ms = 1000, fall = 2, rise = 1 }
+
+# Require a v1 or v2 header before TLS/data from these direct peers only.
+# Enable both options together. Use only addresses of trusted proxies.
+# proxy_protocol = true
+# trusted_proxies = ["127.0.0.1", "::1"]
+# Send the header before upstream TLS/data. All origins must support it.
+# send_proxy_protocol = "v2"  # off (default), v1 or v2
+
+# Enable only for TLS clients. Exact names precede single-label wildcards.
+# Unmatched or absent SNI uses backends. Without tls, replay the original
+# ClientHello and all following bytes unchanged to the chosen backend.
+# sni_routes = { "api.example.org" = ["127.0.0.1:9443"], "*.example.org" = ["localhost:9444"] }
+
+# To terminate inbound TLS, provide a certificate chain and matching PEM key.
+# tls = { certificate = "edge.pem", private_key = "edge.key", handshake_timeout_ms = 5000 }
+# For verified outbound TLS, omit server_name to verify the configured host
+# or IP and omit ca_file to use system trust. Applies to every backend group.
+# Reload after replacing a CA or client certificate at the same path.
+# upstream_tls = { server_name = "origin.example.org", ca_file = "origin-ca.pem", handshake_timeout_ms = 5000 }
 
 [[modules.stream.udp]]
 name = "udp-proxy"
 listen = "127.0.0.1:9000"
 backends = ["127.0.0.1:9003"]
+# Also accepts ip_hash and consistent_hash. Existing sessions stay pinned.
+balance = "round_robin"
+# Bytes/s per session. Excess datagrams are dropped whole.
+upload_rate = 0
+download_rate = 0
+# For active probes configure a datagram and an exact expected reply.
+# health = { interval_ms = 5000, timeout_ms = 1000, fall = 2, rise = 1, send = "ping", expect = "pong" }
 
 [modules.stream.udp.session]
 # For remote backends choose routable local IPs and reserve a disjoint

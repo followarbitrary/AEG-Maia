@@ -1,148 +1,455 @@
-//! Per-listener, per-worker scheduling. Only TCP leases track active connections.
-//! Managed UDP invokes the scheduler once per new flow and retains the endpoint.
-use crate::config::{Backend, Balance};
-use aeg_maia::net::{RemoteEndpoint, udp::Handler};
+//! A configured name is one scheduling and health identity, even when the
+//! worker resolver returns several addresses. Never put DNS results, TLS
+//! handles or connection pointers into the master mapping.
+use crate::{
+    config::{self, Backend, Balance, Families, Health, Settings, Target, TcpRoute, UdpRoute},
+    shared::{Group, IpLease, Reservation, Shared},
+};
+use aeg_maia::net::{Connector, RemoteEndpoint, ResolveWatch, Resolver};
+use ring::digest::{Context, SHA256};
 use std::{
-    cmp::Ordering,
-    net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering::Relaxed},
-    },
+    collections::{BTreeMap, HashSet},
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+    task::Waker,
 };
 
-struct Node {
-    backend: Backend,
-    credit: i64,
-    active: Option<Arc<AtomicU32>>,
+/// DNS may change after validation. Refuse DNS edges to known local
+/// listeners (including other SNI groups) and managed UDP source pools.
+#[derive(Default)]
+struct Network {
+    resolver: Resolver,
+    local: HashSet<SocketAddr>,
+    tcp: HashSet<SocketAddr>,
+    udp: HashSet<SocketAddr>,
+    sources: BTreeMap<(IpAddr, u16), u16>,
+}
+
+impl Network {
+    fn new(settings: &Settings) -> Self {
+        let mut net = Self::default();
+        for route in &settings.tcp {
+            net.tcp.insert(route.listen);
+        }
+        for route in &settings.udp {
+            net.udp.insert(route.listen);
+            for &ip in &route.session.source_ips {
+                net.local.insert(SocketAddr::new(ip, 0));
+                net.sources.insert(
+                    (ip, route.session.source_port_first),
+                    route.session.source_port_last,
+                );
+            }
+        }
+        net.local
+            .extend(net.tcp.iter().chain(&net.udp).copied().map(config::host));
+        net
+    }
+
+    fn allows(&self, addr: SocketAddr, udp: Option<&Families>) -> bool {
+        if config::validate_ip(addr).is_err() {
+            return false;
+        }
+        let listeners = if let Some(families) = udp {
+            let range = (addr.ip(), 0)..=(addr.ip(), addr.port());
+            if !families.allows(addr)
+                || self
+                    .sources
+                    .range(range)
+                    .next_back()
+                    .is_some_and(|(_, &last)| addr.port() <= last)
+            {
+                return false;
+            }
+            &self.udp
+        } else {
+            &self.tcp
+        };
+        let any = if addr.is_ipv4() {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        };
+        !(listeners.contains(&addr)
+            || ((addr.ip().is_loopback() || self.local.contains(&config::host(addr)))
+                && listeners.contains(&SocketAddr::new(any, addr.port()))))
+    }
+}
+
+pub(crate) struct Builder {
+    shared: Arc<Shared>,
+    network: Arc<Network>,
+}
+
+impl Builder {
+    pub fn new(shared: Arc<Shared>, settings: &Settings) -> Self {
+        Self {
+            shared,
+            network: Arc::new(Network::new(settings)),
+        }
+    }
+
+    pub fn tcp(
+        &self,
+        route: &TcpRoute,
+        tls: Option<&crate::transport::UpstreamTls>,
+    ) -> Result<Pools, String> {
+        let build = |pattern: &str, backends: &[Backend]| {
+            // All targets on a listener use the same trust and client material.
+            // Include its public fingerprints so replacing a CA or client chain
+            // at the same path does not inherit a failed TLS handshake's cooldown.
+            let credentials = tls.map(|tls| tls.key(&backends[0].target));
+            let identity = format!(
+                "tcp {:?} {} {pattern:?} {:?} {:?} {credentials:?}",
+                route.name, route.listen, route.upstream_tls, route.send_proxy_protocol
+            );
+            self.pool(identity, backends, route.balance, route.health, None)
+        };
+        let default = build("", &route.backends)?;
+        let mut routes = BTreeMap::new();
+        for (pattern, backends) in &route.sni_routes {
+            routes.insert(pattern.clone(), build(pattern, backends)?);
+        }
+        Ok(Pools {
+            name: route.name.clone(),
+            limit: route.max_connections_per_ip as usize,
+            shared: self.shared.clone(),
+            default,
+            routes,
+        })
+    }
+
+    pub fn udp(&self, route: &UdpRoute) -> Result<Arc<Pool>, String> {
+        let identity = format!(
+            "udp {:?} {} {:?} {:?}",
+            route.name, route.listen, route.health.send, route.health.expect
+        );
+        self.pool(
+            identity,
+            &route.backends,
+            route.balance,
+            route.health.params,
+            Some(Families::new(&route.session.source_ips)),
+        )
+    }
+
+    fn pool(
+        &self,
+        mut identity: String,
+        backends: &[Backend],
+        balance: Balance,
+        health: Health,
+        udp: Option<Families>,
+    ) -> Result<Arc<Pool>, String> {
+        use std::fmt::Write;
+        let mut weights = Vec::with_capacity(backends.len());
+        let mut hashes = Vec::new();
+        for backend in backends {
+            write!(&mut identity, " {backend}").unwrap();
+            weights.push(backend.weight);
+            if balance == Balance::ConsistentHash {
+                let mut context = Context::new(&SHA256);
+                context.update(backend.to_string().as_bytes());
+                hashes.push(context);
+            }
+            // In particular, UDP cannot wait on a name in its synchronous
+            // first-datagram callback. Start populating the cache at startup.
+            if let Target::Dns(name, port) = &backend.target {
+                let _ = self.network.resolver.lookup(name, *port);
+            }
+        }
+        Ok(Arc::new(Pool {
+            network: self.network.clone(),
+            group: self.shared.group(&identity, &weights, balance, health)?,
+            all: u64::MAX >> (64 - backends.len()),
+            nodes: backends.to_vec(),
+            balance,
+            hashes,
+            udp,
+            health,
+        }))
+    }
+}
+
+pub(crate) struct Pools {
+    name: String,
+    limit: usize,
+    shared: Arc<Shared>,
+    default: Arc<Pool>,
+    routes: BTreeMap<String, Arc<Pool>>,
+}
+
+impl Pools {
+    pub fn try_admit(&self, ip: IpAddr) -> Result<Option<IpLease>, ()> {
+        self.shared
+            .try_admit(&self.name, ip.to_canonical(), self.limit)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<Pool>> {
+        std::iter::once(&self.default).chain(self.routes.values())
+    }
+
+    pub fn try_select(&self, ip: IpAddr, sni: Option<&str>) -> Result<Option<Selection>, ()> {
+        let pool = sni
+            .filter(|_| !self.routes.is_empty())
+            .and_then(|name| {
+                let name = name.to_ascii_lowercase();
+                self.routes.get(&name).or_else(|| {
+                    let (_, suffix) = name.split_once('.')?;
+                    self.routes.get(&format!("*.{suffix}"))
+                })
+            })
+            .unwrap_or(&self.default);
+        pool.reserve(ip.to_canonical(), pool.all)
+    }
 }
 
 pub(crate) struct Pool {
-    nodes: Vec<Node>,
+    network: Arc<Network>,
+    pub group: Group,
+    pub nodes: Vec<Backend>,
+    pub health: Health,
     all: u64,
+    balance: Balance,
+    hashes: Vec<Context>,
+    udp: Option<Families>,
+}
+
+// Stable across processes, releases and address-family representations.
+// Weighted rendezvous uses independent backend identities. Removing a node
+// therefore only moves clients that previously chose that node.
+fn hash(mut context: Context, ip: IpAddr) -> u64 {
+    match ip {
+        IpAddr::V4(ip) => context.update(&ip.octets()),
+        IpAddr::V6(ip) => context.update(&ip.octets()),
+    }
+    u64::from_be_bytes(context.finish().as_ref()[..8].try_into().unwrap())
 }
 
 impl Pool {
-    pub fn new(backends: Vec<Backend>, balance: Balance) -> Self {
-        // Configuration requires 1..=64 distinct endpoints.
-        let all = u64::MAX >> (64 - backends.len());
-        let count = balance == Balance::LeastConn && backends.len() > 1;
-        let nodes = backends
-            .into_iter()
-            .map(|backend| Node {
-                backend,
-                credit: 0,
-                active: count.then(Arc::default),
-            })
-            .collect();
-        Self { nodes, all }
-    }
-
-    // Compare active / weight exactly. Smooth weighted round robin breaks ties
-    // and handles the common case where no connection counts are needed.
-    fn candidates(&self, mut available: u64) -> u64 {
-        if self.nodes[0].active.is_none() || available.is_power_of_two() {
-            return available;
-        }
-        let mut best_load = u64::from(u32::MAX) + 1;
-        let mut best_weight = 1;
-        let mut tied = 0;
-        while available != 0 {
-            let i = available.trailing_zeros() as usize;
-            available &= available - 1;
-            let node = &self.nodes[i];
-            let load = u64::from(node.active.as_ref().unwrap().load(Relaxed));
-            let weight = u64::from(node.backend.weight);
-            match (load * best_weight).cmp(&(best_load * weight)) {
-                Ordering::Less => {
-                    best_load = load;
-                    best_weight = weight;
-                    tied = 1 << i;
-                }
-                Ordering::Equal => tied |= 1 << i,
-                Ordering::Greater => {}
-            }
-        }
-        tied
-    }
-
-    fn next(&mut self, available: u64) -> usize {
-        let mut candidates = self.candidates(available);
-        let mut best = candidates.trailing_zeros() as usize;
-        if !candidates.is_power_of_two() {
-            let mut total = 0;
-            while candidates != 0 {
-                let i = candidates.trailing_zeros() as usize;
-                candidates &= candidates - 1;
-                let weight = i64::from(self.nodes[i].backend.weight);
-                total += weight;
-                self.nodes[i].credit += weight;
-                if self.nodes[i].credit > self.nodes[best].credit {
-                    best = i;
+    fn order<'a>(&self, ip: IpAddr, order: &'a mut [usize; 64]) -> &'a [usize] {
+        let count = self.nodes.len();
+        let order = &mut order[..count];
+        match self.balance {
+            Balance::RoundRobin | Balance::LeastConn => return &[],
+            Balance::IpHash => {
+                let total: u64 = self.nodes.iter().map(|b| u64::from(b.weight)).sum();
+                let mut ticket = hash(Context::new(&SHA256), ip) % total;
+                let first = self
+                    .nodes
+                    .iter()
+                    .position(|node| {
+                        let weight = u64::from(node.weight);
+                        if ticket < weight {
+                            return true;
+                        }
+                        ticket -= weight;
+                        false
+                    })
+                    .unwrap();
+                for (i, slot) in order.iter_mut().enumerate() {
+                    *slot = (first + i) % count;
                 }
             }
-            self.nodes[best].credit -= total;
+            Balance::ConsistentHash => {
+                let mut score = [0.0; 64];
+                for (i, slot) in order.iter_mut().enumerate() {
+                    let bits = hash(self.hashes[i].clone(), ip) >> 12;
+                    let uniform = (bits as f64 + 0.5) / ((1u64 << 52) as f64);
+                    score[i] = -uniform.ln() / f64::from(self.nodes[i].weight);
+                    *slot = i;
+                }
+                order.sort_unstable_by(|&a, &b| score[a].total_cmp(&score[b]));
+            }
         }
-        best
+        order
     }
 
-    pub fn select(&mut self) -> Selection {
-        self.reserve(self.all)
+    fn reserve(self: &Arc<Self>, ip: IpAddr, available: u64) -> Result<Option<Selection>, ()> {
+        if available == 0 {
+            return Ok(None);
+        }
+        let mut order = [0; 64];
+        let Some(reservation) = self
+            .group
+            .try_reserve(available, self.order(ip, &mut order))?
+        else {
+            return Ok(None);
+        };
+        let index = reservation.index();
+        let endpoint = match self.nodes[index].target {
+            Target::Numeric(endpoint) => Some(endpoint),
+            Target::Dns(..) => None,
+        };
+        Ok(Some(Selection {
+            pool: self.clone(),
+            remaining: reservation.available() & !(1 << index),
+            reservation,
+            endpoint,
+            dns: None,
+            ip,
+        }))
     }
 
-    fn reserve(&mut self, available: u64) -> Selection {
-        let index = self.next(available);
-        let node = &self.nodes[index];
-        if let Some(active) = &node.active {
-            active.fetch_add(1, Relaxed);
+    // Keep the same address order for probes and real connections. A TCP
+    // check tries every address. UDP retains the first compatible address.
+    pub fn probe_peers(&self, index: usize) -> io::Result<Option<Vec<RemoteEndpoint>>> {
+        match &self.nodes[index].target {
+            Target::Numeric(peer) => Ok(Some(vec![*peer])),
+            Target::Dns(name, port) => {
+                let Some(peers) = self.network.resolver.lookup(name, *port)? else {
+                    return Ok(None);
+                };
+                let limit = if self.udp.is_some() { 1 } else { peers.len() };
+                Ok(Some(
+                    peers
+                        .iter()
+                        .copied()
+                        .filter(|&peer| self.allows(peer))
+                        .take(limit)
+                        .collect(),
+                ))
+            }
         }
-        Selection {
-            endpoint: node.backend.endpoint,
-            active: node.active.clone(),
-            remaining: available & !(1 << index),
+    }
+
+    pub fn udp_peer(&self, index: usize) -> Option<RemoteEndpoint> {
+        match &self.nodes[index].target {
+            Target::Numeric(peer) => Some(*peer),
+            Target::Dns(name, port) => self
+                .network
+                .resolver
+                .lookup(name, *port)
+                .ok()??
+                .iter()
+                .copied()
+                .find(|&peer| self.allows(peer)),
         }
+    }
+
+    fn allows(&self, endpoint: RemoteEndpoint) -> bool {
+        self.network.allows(endpoint.address(), self.udp.as_ref())
+    }
+
+    pub fn udp_backend(
+        self: &Arc<Self>,
+        client: SocketAddr,
+        local: SocketAddr,
+    ) -> Option<SocketAddr> {
+        let mut available = self.all;
+        while let Ok(Some(choice)) = self.reserve(client.ip().to_canonical(), available) {
+            available = choice.remaining;
+            if let Some(peer) = self.udp_peer(choice.reservation.index()) {
+                if peer.address() != local {
+                    return Some(peer.address());
+                }
+            }
+        }
+        None
     }
 }
 
-impl Handler for Pool {
-    fn upstream(&mut self, _client: SocketAddr, local: SocketAddr) -> Option<SocketAddr> {
-        let index = self.next(self.all);
-        let address = self.nodes[index].backend.endpoint.address();
-        // A wildcard can receive on an interface absent from the config.
-        (address != local).then_some(address)
-    }
+#[derive(Default)]
+struct Lookup {
+    watch: Option<ResolveWatch>,
+    rest: std::vec::IntoIter<RemoteEndpoint>,
+    local_failure: bool,
 }
 
-/// Held from admission through the last FIN. Replacing a failed attempt
-/// releases its reservation. The connection never owns the whole scheduler.
 pub(crate) struct Selection {
-    endpoint: RemoteEndpoint,
-    active: Option<Arc<AtomicU32>>,
+    pool: Arc<Pool>,
+    reservation: Reservation,
+    endpoint: Option<RemoteEndpoint>,
+    dns: Option<Box<Lookup>>,
     remaining: u64,
+    ip: IpAddr,
 }
 
 impl Selection {
+    pub fn target(&self) -> &Target {
+        &self.pool.nodes[self.reservation.index()].target
+    }
+
+    pub fn host(&self) -> Option<&str> {
+        self.pool.nodes[self.reservation.index()].host()
+    }
+
+    pub fn resolve(&mut self, connector: &Connector, waker: &Waker) -> io::Result<bool> {
+        if self.endpoint.is_some() {
+            return Ok(true);
+        }
+        let Target::Dns(host, port) = &self.pool.nodes[self.reservation.index()].target else {
+            unreachable!()
+        };
+        let dns = self.dns.get_or_insert_with(Box::default);
+        let result = self.pool.network.resolver.lookup_watched(
+            host,
+            *port,
+            connector,
+            waker,
+            &mut dns.watch,
+        );
+        self.resolved(result)
+    }
+
+    fn resolved(&mut self, result: io::Result<Option<Arc<[RemoteEndpoint]>>>) -> io::Result<bool> {
+        let dns = self.dns.get_or_insert_with(Box::default);
+        let Some(peers) = result.map_err(|error| {
+            // Try another backend when this worker cannot enqueue a lookup.
+            // No peer was consulted, so don't eject it across all workers.
+            dns.local_failure = matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::OutOfMemory
+            );
+            io::ErrorKind::HostUnreachable
+        })?
+        else {
+            return Ok(false);
+        };
+        let mut allowed = peers.iter().copied().filter(|&peer| self.pool.allows(peer));
+        self.endpoint = Some(allowed.next().ok_or(io::ErrorKind::HostUnreachable)?);
+        dns.rest = allowed.collect::<Vec<_>>().into_iter();
+        Ok(true)
+    }
+
     pub fn endpoint(&self) -> RemoteEndpoint {
         self.endpoint
+            .expect("backend resolution must precede connect")
     }
 
     pub fn alternatives(&self) -> u32 {
-        self.remaining.count_ones()
+        self.remaining.count_ones() + self.dns.as_ref().map_or(0, |dns| dns.rest.len() as u32)
     }
 
-    pub fn retry(&mut self, pool: &mut Pool) -> bool {
-        if self.remaining == 0 {
-            return false;
+    pub fn success(&mut self) {
+        self.dns = None;
+        self.reservation.report(true);
+    }
+
+    pub fn failure(&self) {
+        // A hostname with a bad AAAA address can still have a working A address.
+        if self
+            .dns
+            .as_ref()
+            .is_none_or(|dns| !dns.local_failure && dns.rest.len() == 0)
+        {
+            self.reservation.report(false);
         }
-        *self = pool.reserve(self.remaining);
-        true
+    }
+
+    pub fn try_retry(&mut self) -> Result<bool, ()> {
+        if let Some(peer) = self.dns.as_mut().and_then(|dns| dns.rest.next()) {
+            self.endpoint = Some(peer);
+            return Ok(true);
+        }
+        let Some(next) = self.pool.reserve(self.ip, self.remaining)? else {
+            return Ok(false);
+        };
+        *self = next;
+        Ok(true)
     }
 }
 
-impl Drop for Selection {
-    fn drop(&mut self) {
-        if let Some(active) = &self.active {
-            active.fetch_sub(1, Relaxed);
-        }
-    }
-}
+#[cfg(test)]
+mod tests;

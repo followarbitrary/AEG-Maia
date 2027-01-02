@@ -9,7 +9,7 @@
 <link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
 <link rel="stylesheet" href="../../../docs/_static/site.css?v=d8ecd41329eb">
 
-<script defer src="../../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../../docs/_static/search.js?v=17e919bf09dc"></script>
+<script defer src="../../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../../docs/_static/search.js?v=87594746e175"></script>
 
 </head>
 <body id="top">
@@ -108,7 +108,7 @@
 <tr>
 <td>托管 UDP 会话</td>
 <td><code>udp_listeners</code> → <code>udp_policy</code> → <code>udp_handler</code></td>
-<td><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/stream/src/balance.rs">Stream 的 UDP 选路</a></td>
+<td><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/stream/src/udp.rs">Stream 的 UDP 选路</a></td>
 </tr>
 <tr>
 <td>TCP 上的 TLS 或 QUIC</td>
@@ -331,8 +331,8 @@
 </tr>
 <tr>
 <td>出站身份与信任根</td>
-<td><code>client_tls_policies</code> 返回 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/tls/client.rs"><code>Vec&lt;ClientTlsDeclaration&gt;</code></a>。声明策略及所需的每种 <code>ClientTlsProtocol::Tcp(alpn)</code>、<code>Quic(alpn)</code> 组合。</td>
-<td><code>ctx.tls.client_tcp(&amp;policy, host, alpn)?</code> 或 <code>ctx.tls.client_quic(&amp;policy, host, alpn)?</code> 返回客户端上下文。</td>
+<td><code>client_tls_policies</code> 返回 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/tls/client.rs"><code>Vec&lt;ClientTlsDeclaration&gt;</code></a>。按需声明 <code>ClientTlsProtocol::Tcp(alpn)</code>、<code>TcpNoAlpn</code> 或 <code>Quic(alpn)</code>。</td>
+<td>通过 <code>ctx.tls</code> 的 <code>client_tcp</code>、<code>client_tcp_without_alpn</code> 或 <code>client_quic</code> 取得相应的客户端上下文。</td>
 </tr>
 <tr>
 <td>动态证书</td>
@@ -387,7 +387,7 @@
         ],
     }
 }</code></pre>
-<p>每个协议条目只带一个 1 至 255 字节的 ALPN 标识。<code>protocols</code> 为空时仅预检策略及显式文件，适用于被其他策略完全覆盖的声明。规划和校验在配置阶段完成，Worker 可重复使用已准备的句柄，每条新连接独立握手。</p>
+<p><code>Tcp(alpn)</code> 和 <code>Quic(alpn)</code> 各带一个 1 至 255 字节的 ALPN 标识。无需协商应用协议的 TCP 服务可声明 <code>protocols: vec![ClientTlsProtocol::TcpNoAlpn]</code>。<code>protocols</code> 为空时仅预检策略及显式文件，适用于被其他策略完全覆盖的声明。规划和校验在配置阶段完成，Worker 可重复使用已准备的句柄，每条新连接独立握手。</p>
 <div class="m-table m-methods"><table>
 <thead>
 <tr>
@@ -426,6 +426,11 @@
 <td><a href="#TlsContextManager::client_tcp" title="TlsContextManager::client_tcp"><code>TlsContextManager::client_tcp(policy, host, alpn)</code></a></td>
 <td><code>Result&lt;TcpClientTlsContext, String&gt;</code></td>
 <td>从 <code>ctx.tls</code> 绑定目标主机和已声明的 TCP 协议，如 <code>b&quot;h2&quot;</code>。</td>
+</tr>
+<tr id="TlsContextManager::client_tcp_without_alpn">
+<td><a href="#TlsContextManager::client_tcp_without_alpn" title="TlsContextManager::client_tcp_without_alpn"><code>TlsContextManager::client_tcp_without_alpn(policy, host)</code></a></td>
+<td><code>Result&lt;TcpClientTlsContext, String&gt;</code></td>
+<td>绑定已声明的 <code>TcpNoAlpn</code> 上下文，ClientHello 省略 ALPN 扩展。</td>
 </tr>
 <tr id="TlsContextManager::client_quic">
 <td><a href="#TlsContextManager::client_quic" title="TlsContextManager::client_quic"><code>TlsContextManager::client_quic(policy, host, alpn)</code></a></td>
@@ -663,6 +668,7 @@
 </table></div>
 <p>更多配置约束见 <a href="../../../docs/tls/context/index.html#入站上下文的生命周期">TLS 上下文</a> 与 <a href="../../../docs/tls/outbound/index.html#出站-tls">出站 TLS</a>。</p>
 <h2 id="udp-接收与会话托管">UDP 接收与会话托管</h2>
+<p>独立的出站 UDP 探测可调用 <code>ctx.connector.connect_datagram(peer: RemoteEndpoint)</code>。返回的 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/udp.rs"><code>udp::ConnectedDatagram</code></a> 使用系统分配的临时源端口。<code>send(&amp;[u8])</code>、<code>recv(&amp;mut [u8])</code> 均返回 <code>io::Result&lt;usize&gt;</code>。模块负责在 tick 中限量轮询并检查超时，收到 <code>WouldBlock</code> 时让出事件循环。此类套接字仅属于本 worker，不参加会话托管或换代交接。</p>
 <p>对每个 <code>udp_listeners</code> 声明的普通监听，<code>udp_policy(&amp;self, config: &amp;Config, name: &amp;str) -&gt; Result&lt;UdpPolicy, String&gt;</code> 选择接收方式。Core 在配置阶段检查平台、地址和池容量。普通套接字在 <code>start</code> 中查找，在 <code>tick</code> 中限量收发。</p>
 <div class="m-table"><table>
 <thead>
@@ -702,6 +708,7 @@
 <p><code>udp_handler(&amp;self, config: &amp;Config, name: &amp;str) -&gt; Result&lt;Box&lt;dyn udp::Handler&gt;, String&gt;</code> 在预检时会被构造并丢弃，分配到监听的 Worker 在模块启动前另行构造实例。创建处理器时不要依赖 <code>start</code> 初始化的资源。</p>
 <ul>
 <li><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/udp.rs"><code>Handler::upstream(client, local) -&gt; Option&lt;SocketAddr&gt;</code></a> 只为新流选后端。<code>None</code> 拒绝建流。兼容换代保留已托管且未过期会话的原后端和源端点。</li>
+<li><code>Handler::on_backend_error(&amp;Flow)</code> 接收上游套接字报告的拒绝、重置、不可达和超时错误。没有回包本身不会触发此回调。<code>Handler::on_remove(id)</code> 通知本地记录已移除，可释放流量计数等私有数据。整个处理器销毁时仍应通过 Drop 释放剩余资源。</li>
 <li><code>Granularity::Datagram</code> 使用 <code>on_client</code> 和 <code>on_upstream</code>。读取 <code>packet[..len]</code>，将结果写回同一缓冲区。<code>Some(n)</code> 转发前 n 字节，<code>Some(0)</code> 转发空包，<code>None</code> 不发送。默认回调原样转发。</li>
 <li><code>Granularity::Request</code> 要求 1 至 4096 字节的状态扩展、非零 <code>schema</code> 和匹配的 <code>request_schema()</code>。用 <code>on_request</code> 返回 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/udp/request.rs"><code>RequestAction</code></a>。跨代只保留可独立解释的状态字节，异步任务需自行完成或取消。详见<a href="../../../docs/stream/requests/index.html#请求与异步完成">请求与异步完成</a>。<code>Granularity::Session</code> 是预留值，当前校验会拒绝。</li>
 </ul>

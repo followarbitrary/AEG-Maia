@@ -159,17 +159,21 @@ fn system_roots() -> Result<Arc<rustls::RootCertStore>, String> {
     Ok(Arc::new(roots))
 }
 
-/// A separate client configuration offering one ALPN on one transport.
+/// A distinct client configuration per transport and optional application protocol.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ClientTlsProtocol {
+    /// Generic TCP protocols need not advertise any application protocol.
+    /// This is distinct from sending an invalid, zero-length ALPN identifier.
+    TcpNoAlpn,
     Tcp(Vec<u8>),
     Quic(Vec<u8>),
 }
 
 impl ClientTlsProtocol {
-    fn alpn(&self) -> &[u8] {
+    fn alpn(&self) -> Option<&[u8]> {
         match self {
-            Self::Tcp(alpn) | Self::Quic(alpn) => alpn,
+            Self::TcpNoAlpn => None,
+            Self::Tcp(alpn) | Self::Quic(alpn) => Some(alpn),
         }
     }
 
@@ -336,7 +340,9 @@ impl Credentials<'_> {
         let quic_versions = [&rustls::version::TLS13];
         let builder = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(match protocol {
-                ClientTlsProtocol::Tcp(_) => rustls::DEFAULT_VERSIONS,
+                ClientTlsProtocol::Tcp(_) | ClientTlsProtocol::TcpNoAlpn => {
+                    rustls::DEFAULT_VERSIONS
+                }
                 ClientTlsProtocol::Quic(_) => &quic_versions,
             })
             .map_err(|e| format!("client TLS versions: {e}"))?;
@@ -355,7 +361,9 @@ impl Credentials<'_> {
             None => builder.with_no_client_auth(),
         };
         config.enable_early_data = false;
-        config.alpn_protocols = vec![protocol.alpn().to_vec()];
+        if let Some(protocol) = protocol.alpn() {
+            config.alpn_protocols.push(protocol.to_vec());
+        }
         Ok(Arc::new(config))
     }
 }
@@ -375,8 +383,8 @@ impl ClientCatalog {
         protocols: &[ClientTlsProtocol],
         sources: &mut Vec<ConfigSource>,
     ) -> Result<(), String> {
-        for protocol in protocols {
-            ClientTlsProtocol::validate_alpn(protocol.alpn())?;
+        for alpn in protocols.iter().filter_map(ClientTlsProtocol::alpn) {
+            ClientTlsProtocol::validate_alpn(alpn)?;
         }
         let materials = Arc::get_mut(&mut self.materials)
             .ok_or("client TLS declarations must precede worker startup")?;
@@ -537,7 +545,17 @@ impl TlsContextManager {
         host: &str,
         alpn: &[u8],
     ) -> Result<TcpClientTlsContext, String> {
-        self.client(policy, host, alpn)
+        ClientTlsProtocol::validate_alpn(alpn)?;
+        self.client(policy, host, ClientTlsProtocol::Tcp(alpn.to_vec()))
+    }
+
+    /// Resolve a TCP policy for a protocol that does not send ALPN.
+    pub fn client_tcp_without_alpn(
+        &self,
+        policy: &ClientTlsPolicy,
+        host: &str,
+    ) -> Result<TcpClientTlsContext, String> {
+        self.client(policy, host, ClientTlsProtocol::TcpNoAlpn)
     }
 
     /// Resolve the name and reuse a QUIC-only TLS 1.3 policy for this ALPN.
@@ -547,22 +565,17 @@ impl TlsContextManager {
         host: &str,
         alpn: &[u8],
     ) -> Result<QuicClientTlsContext, String> {
-        self.client(policy, host, alpn)
+        ClientTlsProtocol::validate_alpn(alpn)?;
+        self.client(policy, host, ClientTlsProtocol::Quic(alpn.to_vec()))
     }
 
     fn client<const QUIC: bool>(
         &self,
         policy: &ClientTlsPolicy,
         host: &str,
-        alpn: &[u8],
+        protocol: ClientTlsProtocol,
     ) -> Result<ClientTlsContext<QUIC>, String> {
-        ClientTlsProtocol::validate_alpn(alpn)?;
         let name = policy.identity(host)?;
-        let protocol = if QUIC {
-            ClientTlsProtocol::Quic(alpn.to_vec())
-        } else {
-            ClientTlsProtocol::Tcp(alpn.to_vec())
-        };
         match &self.clients {
             ClientContexts::Managed(catalog) => catalog.lookup(policy, name, protocol),
             ClientContexts::Standalone(catalog) => {

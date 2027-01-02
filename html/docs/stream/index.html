@@ -9,7 +9,7 @@
 <link rel="icon" href="../../docs/_static/maia.svg" type="image/svg+xml">
 <link rel="stylesheet" href="../../docs/_static/site.css?v=d8ecd41329eb">
 
-<script defer src="../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../docs/_static/search.js?v=17e919bf09dc"></script>
+<script defer src="../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../docs/_static/search.js?v=87594746e175"></script>
 
 </head>
 <body id="top">
@@ -80,7 +80,7 @@
   <div class="m-article">
     <nav class="m-crumb" aria-label="当前位置"><a href="../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../docs/index.html">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>Stream 四层代理</span></nav>
     <details class="m-sections"><summary>本章目录</summary><a href="../../docs/stream/index.html" aria-current="page">配置 TCP 与 UDP</a><a href="../../docs/stream/udp/index.html">UDP 接收与会话交接</a><a href="../../docs/stream/requests/index.html">模块接入与异步请求</a><a href="../../docs/stream/handoff/index.html">运行时与交接状态</a><a href="../../docs/stream/custody/index.html">套接字登记与换代</a><a href="../../docs/stream/recovery/index.html">故障恢复</a><a href="../../docs/stream/capacity/index.html">租约与容量规划</a><a href="../../docs/stream/scenarios/index.html">会话交接图解</a><a href="../../docs/stream/windows/index.html">Windows 直收与分区重装</a><a href="../../docs/stream/verify/index.html">交接与恢复测试</a></details>
-    <article data-page="stream" class="m-prose"><h1>Stream 四层代理</h1><p class="m-intro-text">配置 TCP 转发和 UDP 会话，跟踪重载时的分区、上游套接字与读写权限。</p><details class="m-page-nav"><summary>本页目录</summary><nav aria-label="本页导航"><a href="#启动">启动</a><a href="#配置监听">配置监听</a><a href="#tcp">TCP</a><a href="#udp">UDP</a><a href="#回归">回归</a></nav></details><p>Stream 转发 TCP 字节流和 UDP 数据报，不解析应用协议。可将 TLS 加密流量透传给后端，证书和握手由后端处理。监听由模块声明，Core 负责绑定和交接。未配置监听时不开放端口。</p>
+    <article data-page="stream" class="m-prose"><h1>Stream 四层代理</h1><p class="m-intro-text">配置 TCP 转发和 UDP 会话，跟踪重载时的分区、上游套接字与读写权限。</p><details class="m-page-nav"><summary>本页目录</summary><nav aria-label="本页导航"><a href="#启动">启动</a><a href="#配置监听">配置监听</a><a href="#上游与调度">上游与调度</a><a href="#主动检查与被动摘除">主动检查与被动摘除</a><a href="#tcp">TCP</a><a href="#上下行限速">上下行限速</a><a href="#共享内存与升级">共享内存与升级</a><a href="#udp">UDP</a><a href="#回归">回归</a></nav></details><p>Stream 转发 TCP 字节流和 UDP 数据报。TCP 可以透传 TLS、按 ClientHello 的 SNI 分流，也可以在代理上终止 TLS 并单独加密上游连接。监听由模块声明，Core 负责绑定和交接。未配置监听时不开放端口。</p>
 <h2 id="启动">启动</h2>
 <p>在仓库根目录执行以下命令。示例在同一个 <code>127.0.0.1:9000</code> 上提供两种服务。请先启动 TCP 后端 9001、9002 和 UDP 后端 9003。</p>
 <pre data-lang="sh"><code>cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/stream.toml --output-dir target/assembled/stream --release
@@ -109,14 +109,103 @@ app=<span class="hljs-string">&quot;<span class="hljs-variable">$PWD</span>/targ
 </tr>
 <tr>
 <td><code>backends</code></td>
-<td>1 至 64 个不同的单播端点，支持 <code>&quot;127.0.0.1:9001&quot;</code> 和 <code>{ address = &quot;[::1]:9002&quot;, weight = 2 }</code> 混用。端口和权重取 1 至 65535，默认权重 1。只支持数值地址。</td>
+<td>1 至 64 个不同的单播端点，支持 <code>&quot;127.0.0.1:9001&quot;</code> 和 <code>{ address = &quot;[::1]:9002&quot;, weight = 2 }</code> 混用。也支持 <code>&quot;db.example.org:5432&quot;</code>。端口和权重取 1 至 65535，默认权重 1。</td>
 </tr>
 </tbody>
 </table></div>
 <p>配置检查拒绝同协议内可确认的本机转发环路，包括指向通配监听的回环地址、已声明的本机地址和 UDP 源地址。运行时还会拒绝将流量直接转回本次连接或数据报的实际本地目的地址。涉及未声明网卡的多跳环路及外部 NAT 回流需要部署时核对。IPv6 链路本地地址必须带接口索引，其他地址不允许作用域编号。</p>
-<p>负载均衡按 <strong>worker 和监听</strong> 独立计算。默认 <code>balance = &quot;round_robin&quot;</code> 使用平滑加权轮询。TCP 按新连接、UDP 按新会话选择。各 worker 在启动时重置调度顺序，少量连接在多个 worker 间分散时，比例可能偏离权重。</p>
+<h2 id="上游与调度">上游与调度</h2>
+<p>每个监听的默认后端列表和每一条 SNI 规则分别形成一个后端组。<strong>同一组的调度、连接计数、故障和探测状态在各 worker 间共享</strong>。兼容重载时配置不变的组继续使用原状态。修改组的后端、顺序、权重、调度算法、健康策略或上游传输设置会创建独立状态。在原路径替换上游 CA 文件或客户端证书链并重载后，新组不会继承旧证书校验失败造成的冷却时间。TCP 按新连接、UDP 按新会话选择，已有连接和会话保持原后端。</p>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th><code>balance</code></th>
+<th>适用协议</th>
+<th>行为</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>round_robin</code></td>
+<td>TCP、UDP</td>
+<td>默认，平滑加权轮询。</td>
+</tr>
+<tr>
+<td><code>least_conn</code></td>
+<td>TCP</td>
+<td>比较活动连接数除以权重，平局时用平滑加权轮询。计入拨号中、半关闭和旧代排空中的连接。</td>
+</tr>
+<tr>
+<td><code>ip_hash</code></td>
+<td>TCP、UDP</td>
+<td>将客户端 IP 的哈希值映射到加权区间，首选不可用时按列表顺序查找。</td>
+</tr>
+<tr>
+<td><code>consistent_hash</code></td>
+<td>TCP、UDP</td>
+<td>用客户端 IP 和后端地址做加权 Rendezvous 一致性哈希。增删一个节点时，未受该节点影响的客户端仍然选中原节点。</td>
+</tr>
+</tbody>
+</table></div>
+<p>两种哈希都忽略客户端端口，将 IPv4 映射地址归一化为 IPv4。TCP 收到可信 PROXY 头时使用其中的源 IP。所有后端都不可用时关闭新 TCP 连接或拒绝新 UDP 会话。哈希选路也遵守故障摘除。</p>
+<p>监听地址仍须是数值 IP。上游支持带端口的 ASCII DNS 名，允许尾点。配置校验只检查语法。每个 worker 在启动时预热 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/resolver.rs">Core 异步解析器</a>，成功缓存 60 秒，失败缓存 5 秒，每个名称最多保留 8 个地址。一个名称只占一个权重和一个健康状态。TCP 在总建连期限内尝试多个解析结果。遇到本机不支持的地址族时继续尝试其他地址。若当前 worker 的解析队列已满，TCP 会尝试其他可用节点，并保留原节点的健康状态。UDP 使用首个符合源地址族和路由约束的结果。UDP 首包到达时若解析仍在进行，先尝试其他可用后端。没有可用结果时该包会被丢弃。已建会话不随 DNS 变化迁移。</p>
+<p>DNS 结果还会检查本机监听、单播地址、UDP 源池和地址族。为避免解析变化引入环路，禁止 DNS 后端指向已知的同协议本机 Stream 监听。请使用数字地址配置需要的本机转发链。</p>
+<h2 id="主动检查与被动摘除">主动检查与被动摘除</h2>
+<p>在每个监听内设置 <code>health</code>。以下示例的两个 TCP 后端都接受 TCP 连接探测。</p>
+<pre data-lang="toml"><code><span class="hljs-section">[[modules.stream.tcp]]</span>
+<span class="hljs-attr">name</span> = <span class="hljs-string">&quot;database&quot;</span>
+<span class="hljs-attr">listen</span> = <span class="hljs-string">&quot;127.0.0.1:5432&quot;</span>
+<span class="hljs-attr">backends</span> = [<span class="hljs-string">&quot;db-a.example.org:5432&quot;</span>, { address = <span class="hljs-string">&quot;db-b.example.org:5432&quot;</span>, weight = <span class="hljs-number">2</span> }]
+<span class="hljs-attr">balance</span> = <span class="hljs-string">&quot;least_conn&quot;</span>
+<span class="hljs-attr">health</span> = { max_fails = <span class="hljs-number">2</span>, fail_timeout_ms = <span class="hljs-number">30000</span>, interval_ms = <span class="hljs-number">5000</span>, timeout_ms = <span class="hljs-number">1000</span>, fall = <span class="hljs-number">3</span>, rise = <span class="hljs-number">2</span> }</code></pre>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>字段</th>
+<th>默认值</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>max_fails</code></td>
+<td>1</td>
+<td>连续失败达到阈值后临时摘除。设为 0 关闭被动摘除。</td>
+</tr>
+<tr>
+<td><code>fail_timeout_ms</code></td>
+<td>10000</td>
+<td>从被动摘除到允许重试的等待时间。</td>
+</tr>
+<tr>
+<td><code>interval_ms</code></td>
+<td>0</td>
+<td>0 关闭主动探测。正值指定上次探测完成后，下一次探测的最短间隔。</td>
+</tr>
+<tr>
+<td><code>timeout_ms</code></td>
+<td>1000</td>
+<td>一次探测的总期限，包括解析和所有地址尝试。</td>
+</tr>
+<tr>
+<td><code>fall</code>、<code>rise</code></td>
+<td>2、1</td>
+<td>主动探测连续失败和恢复所需的连续成功次数，均须大于 0。</td>
+</tr>
+<tr>
+<td><code>send</code>、<code>expect</code></td>
+<td>无</td>
+<td>UDP 开启主动检查时必填。发送单个数据报，完整响应必须逐字节匹配，两个字符串各 1 至 1024 个 UTF-8 字节。</td>
+</tr>
+</tbody>
+</table></div>
+<p>时间单位为毫秒，正值上限为 86400000。探测在 worker 的事件循环中异步推进，同一节点由一个 worker 领取探测任务，每个 worker 最多同时进行 32 个探测。建议超时明显大于事件循环的 10 毫秒轮询间隔。主动摘除需由成功探测恢复。被动摘除后启动的探测连续成功达到 <code>rise</code> 时，可以提前结束冷却。摘除前发出的探测即使随后成功，也不能提前恢复节点。worker 开始排空或因本地资源不足无法完成探测时，会交还任务，保留原有健康状态。</p>
+<ul>
+<li>TCP 主动检查只验证 TCP 建连，连接成功后立即关闭，无 PROXY 头、TLS 握手或业务数据。实际连接的解析、拨号及上游 TLS 握手失败可触发被动摘除。成功转发后不重放数据。</li>
+<li>UDP 主动检查使用独立的临时源端口。例如 <code>health = { interval_ms = 5000, timeout_ms = 1000, send = &quot;ping&quot;, expect = &quot;pong&quot; }</code>。被动检查使用已连接套接字报告的拒绝、重置、不可达和超时错误。如果多个配置项当前选择同一 IP 和端口，它们都会收到该端点的被动检查结果。已移除的端点不再影响新组。单纯没有响应不会触发被动摘除。</li>
+</ul>
 <h2 id="tcp">TCP</h2>
-<p>建连期间先保留客户端数据在内核缓冲区。后端拒绝连接、不可达或超时时，在剩余时间内改试其他后端，每个端点最多一次。遇到本机资源耗尽或检测到客户端重置时停止建连。成功建连后固定后端，任一方向发生不可恢复的 I/O 错误即关闭连接，避免重放字节。正常 EOF 会在该方向的数据写完后传递 FIN，另一方向仍可继续发送。重载后旧 worker 继续服务已有连接，直到双向结束、超时或 Core 强制排空。</p>
+<p>普通透传在拨号期间将客户端数据留在内核缓冲区。后端拒绝连接、不可达或超时时，在剩余时间内改试其他后端，每个配置节点最多选择一次，域名节点的每个候选地址最多拨号一次。遇到本机资源耗尽或检测到客户端重置时停止建连。成功建连后固定后端，任一方向发生不可恢复的 I/O 错误即关闭连接，避免重放字节。正常 EOF 会在该方向的数据写完后传递 FIN，另一方向仍可继续发送。重载后旧 worker 继续服务已有连接，直到双向结束、超时或 Core 强制排空。</p>
 <div class="m-table"><table>
 <thead>
 <tr>
@@ -127,9 +216,9 @@ app=<span class="hljs-string">&quot;<span class="hljs-variable">$PWD</span>/targ
 </thead>
 <tbody>
 <tr>
-<td><code>balance</code></td>
-<td><code>&quot;round_robin&quot;</code></td>
-<td>也可选 <code>&quot;least_conn&quot;</code>。按当前连接数除以权重选择最小者，平局时使用平滑加权轮询。计入正在建连和半关闭的连接。</td>
+<td><code>max_connections_per_ip</code></td>
+<td>0</td>
+<td>按监听名和有效客户端 IP 跨 worker、跨代计数，超限拒绝新连接。0 关闭计数，重载时从 0 开启只统计之后接纳的连接。</td>
 </tr>
 <tr>
 <td><code>max_connections</code></td>
@@ -149,18 +238,49 @@ app=<span class="hljs-string">&quot;<span class="hljs-variable">$PWD</span>/targ
 <tr>
 <td><code>connect_budget_ms</code></td>
 <td>10000</td>
-<td>1 至 86400000。从接纳客户端开始的总建连时限。省略时取 <code>connect_timeout_ms</code> 的两倍，最高 86400000。每次尝试的时限还受剩余时间除以剩余候选数（含本次）的限制。</td>
+<td>1 至 86400000。从接纳客户端开始的总建连时限，含 PROXY 头、ClientHello 预读、DNS 和两端 TLS。省略时取 <code>connect_timeout_ms</code> 的两倍，最高 86400000。每次尝试的时限还受剩余时间除以可用候选数（含本次）的限制。已摘除的节点不参与分配。</td>
 </tr>
 <tr>
 <td><code>idle_timeout_ms</code></td>
 <td>60000</td>
-<td>1 至 86400000。建连后双向均无进展的时限。</td>
+<td>1 至 86400000。建连后双向均无进展的时限。TLS 密文实际写入套接字也算进展。等待限速额度和定时器唤醒的时间不计入空闲时长。</td>
 </tr>
 </tbody>
 </table></div>
 <p>每个已连接的代理会话占用两个 TCP 套接字。同一 worker 的各监听按容量共享空闲暂存区，按 2 的幂向上取整，每种容量最多保留一块，共计最多 127 KiB。待写数据独占原缓冲区。请结合并发上限规划文件描述符和内存。</p>
+<h3 id="proxy-protocolsni-和-tls">PROXY Protocol、SNI 和 TLS</h3>
+<pre data-lang="toml"><code><span class="hljs-section">[[modules.stream.tcp]]</span>
+<span class="hljs-attr">name</span> = <span class="hljs-string">&quot;edge&quot;</span>
+<span class="hljs-attr">listen</span> = <span class="hljs-string">&quot;127.0.0.1:8443&quot;</span>
+<span class="hljs-attr">backends</span> = [<span class="hljs-string">&quot;default.example.org:443&quot;</span>]
+<span class="hljs-attr">sni_routes</span> = { <span class="hljs-string">&quot;db.example.org&quot;</span> = [<span class="hljs-string">&quot;db.internal.example.org:443&quot;</span>], <span class="hljs-string">&quot;*.example.org&quot;</span> = [<span class="hljs-string">&quot;other.example.org:443&quot;</span>] }
+<span class="hljs-attr">proxy_protocol</span> = <span class="hljs-literal">true</span>
+<span class="hljs-attr">trusted_proxies</span> = [<span class="hljs-string">&quot;127.0.0.1&quot;</span>, <span class="hljs-string">&quot;::1&quot;</span>]
+<span class="hljs-attr">send_proxy_protocol</span> = <span class="hljs-string">&quot;v2&quot;</span></code></pre>
+<p>本例要求前置代理发送 v1 或 v2 头，后端必须先读取 v2 头再处理原始 TLS 流。三个功能可以单独开启。</p>
+<ol>
+<li>入站 <code>proxy_protocol = true</code> 必须同时配置 <code>trusted_proxies</code>，按直连对端的精确 IP 匹配。仅在受控网络允许可信代理访问该监听。缺失或损坏的头、非信任对端会导致连接关闭。v1 UNKNOWN 和 v2 LOCAL 等无端点头用直连 IP 限流和调度，转发时也不声明端点。</li>
+<li><code>sni_routes</code> 按大小写无关的精确名称优先匹配，再尝试单层通配符。没有 SNI 或未命中时使用默认 <code>backends</code>，命中组全部不可用时直接关闭。仅配置分流时要求合法的 TLS ClientHello，最多预读 128 KiB，支持跨 record 分片，原始字节按顺序透传。省略分流和入站 TLS 时可直接转发任意 TCP 协议。</li>
+<li><code>send_proxy_protocol</code> 取 <code>&quot;off&quot;</code>（默认）、<code>&quot;v1&quot;</code> 或 <code>&quot;v2&quot;</code>。开启时将原始源和目的端点写在上游 TLS 或数据之前，不复制入站 TLV。</li>
+</ol>
+<p>在同一个 TCP 监听内增加以下任一项可单独启用对应方向的 TLS。两项一起使用时，代理解密入站流并与后端独立握手。证书路径按 Core 配置规则解析，使用实际证书运行 <code>check</code>。</p>
+<pre data-lang="toml"><code><span class="hljs-attr">tls</span> = { certificate = <span class="hljs-string">&quot;edge.pem&quot;</span>, private_key = <span class="hljs-string">&quot;edge.key&quot;</span>, handshake_timeout_ms = <span class="hljs-number">5000</span> }
+<span class="hljs-attr">upstream_tls</span> = { ca_file = <span class="hljs-string">&quot;origin-ca.pem&quot;</span>, handshake_timeout_ms = <span class="hljs-number">5000</span> }</code></pre>
+<ul>
+<li><code>tls</code> 使用 PEM 证书链和匹配私钥。支持 <code>server_names</code>、<code>sni</code> 证书列表、<code>unknown_sni</code>、<code>missing_sni</code>，以及 <code>client_auth</code> 和 <code>client_ca_file</code>。证书选择独立于后端分流，TLS 握手成功后再选后端。</li>
+<li><code>upstream_tls</code> 始终验证证书。默认使用系统信任根，指定 <code>ca_file</code> 可改用私有 CA。默认验证后端 DNS 名并发送相应 SNI，数字 IP 则验证 IP SAN。可设置精确的 <code>server_name</code> 覆盖该监听所有组的身份，或成对提供 <code>client_cert</code> 和 <code>client_key</code>。两端都不协商 ALPN。详见 <a href="../../docs/tls/index.html">Core TLS</a>。</li>
+</ul>
+<h2 id="上下行限速">上下行限速</h2>
+<p><code>upload_rate</code> 是客户端到后端的每秒字节数，<code>download_rate</code> 是后端到客户端的每秒字节数。两个方向独立，均默认 0 表示不限速。设置在监听上，例如 <code>upload_rate = 1048576</code> 和 <code>download_rate = 4194304</code>。</p>
+<ul>
+<li>TCP 按连接计费，通过定时器和背压延迟写入。初始额度约 10 毫秒，空闲时最多积累约 100 毫秒且不超过 64 KiB。TLS 终止时统计应用明文，透传时统计实际转发的字节，不计代理生成的 PROXY 头。</li>
+<li>UDP 按会话计费，每个方向最多积累 1 秒额度，余额不足时丢弃完整数据报。满额时允许单个超出额度的包，之后按实际长度扣费。重载交接后新 worker 重新计费。</li>
+</ul>
+<h2 id="共享内存与升级">共享内存与升级</h2>
+<p>启用 Stream 监听后新增 <code>stream::pool</code> 和 <code>stream::admission</code> 两个共享区。<strong>从未包含这些区域的旧版本升级，需要完整重启一次</strong>。从无监听切换到首个监听，或删除最后一个监听也会改变布局。使用 HTTP 等模块混合装配时请检查总预算。</p>
+<p>设 <code>B = memory.region_bytes / 80 + max(0, memory.region_bytes - 16 MiB) / 16</code>，各项整数向下取整。调度区取 <code>min(B, 256 KiB)</code>，每个后端占 128 字节，每个组每个 worker 另占 128 字节（<code>least_conn</code> 每 12 个后端占一块，向上取整）。IP 区取 <code>min(B, 4 MiB)</code>，每个启用限额的监听、IP、worker 组合占 40 字节。表满或探测范围内没有可用记录时拒绝新连接。重载时需要为新旧两代同时保留容量，调大 <code>region_bytes</code> 需重启。</p>
 <h2 id="udp">UDP</h2>
-<p><code>[modules.stream.udp.session]</code> 直接使用 <a href="../../docs/stream/requests/index.html#模块接入">Core 托管 UDP 配置</a>，仅支持 <code>datagram</code> 粒度和加权轮询。客户端 IP 和端口、实际本地目的 IP 和端口共同标识会话。每个会话独占一个连接到后端的 UDP 套接字，保留报文边界和零长度报文，不要求请求和响应一一对应。</p>
+<p><code>[modules.stream.udp.session]</code> 直接使用 <a href="../../docs/stream/requests/index.html#模块接入">Core 托管 UDP 配置</a>，使用 <code>datagram</code> 粒度，支持加权轮询和两种哈希策略。客户端 IP 和端口、实际本地目的 IP 和端口共同标识会话。每个会话独占一个连接到后端的 UDP 套接字，保留报文边界和零长度报文，不要求请求和响应一一对应。</p>
 <ul>
 <li>默认源地址为 <code>127.0.0.1</code>，端口范围为 10000 至 29999。远端后端须配置同地址族、可路由的本机 <code>source_ips</code>。用 <code>source_port_first</code> 和 <code>source_port_last</code> 划出独用段，避免与其他监听、后端、服务或系统临时端口重叠。</li>
 <li>默认 <code>max_sessions = 4096</code>，<code>idle_timeout_ms = 60000</code>。过期后源端点还会隔离 <code>reuse_hold_ms</code>，默认 120000 毫秒。源池需同时容纳活跃会话、隔离端点和换代预留。资源不足时新数据报可能被丢弃。可通过 <code>status --json</code> 的 <code>managed_udp</code> 检查已登记会话、交接阶段和已检测到的丢包。</li>
@@ -172,13 +292,13 @@ app=<span class="hljs-string">&quot;<span class="hljs-variable">$PWD</span>/targ
 <pre data-lang="sh"><code>cargo <span class="hljs-built_in">test</span> --locked --manifest-path modules/stream/Cargo.toml
 <span class="hljs-built_in">export</span> AEG_MAIA_STREAM_TEST_BIN=<span class="hljs-string">&quot;<span class="hljs-variable">$PWD</span>/target/assembled/stream/target/release/aeg-maia&quot;</span>
 cargo <span class="hljs-built_in">test</span> --locked --features runtime-tests --<span class="hljs-built_in">test</span> stream_runtime</code></pre>
-<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/tests/stream_runtime.rs">进程测试</a>在 Linux 和 Windows 启动独立装配的程序，覆盖双向转发、半关闭、失败切换、负载均衡、端口隔离和 TCP/UDP 同端口重载。</p>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/tests/stream_runtime.rs">进程测试</a>在 Linux 和 Windows 启动独立装配的程序，覆盖双向转发、半关闭、失败切换、负载均衡、端口隔离和 TCP/UDP 同端口重载。<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/tests/stream_runtime/features.rs">扩展用例</a>覆盖跨代配额、主被动健康检查、域名、SNI、PROXY、两端 TLS、原路径更新 CA 后重载和限速。Linux 另测 worker 异常退出后的资源回收。</p>
 </article>
     <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/stream/README.md">modules/stream/README.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
     <a href="../../docs/http/verify/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>验证与排查</a>
     <a href="../../docs/stream/udp/index.html">UDP 接收与会话交接<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
   </div>
-  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#启动">启动</a><a href="#配置监听">配置监听</a><a href="#tcp">TCP</a><a href="#udp">UDP</a><a href="#回归">回归</a></nav>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#启动">启动</a><a href="#配置监听">配置监听</a><a href="#上游与调度">上游与调度</a><a href="#主动检查与被动摘除">主动检查与被动摘除</a><a href="#tcp">TCP</a><a href="#上下行限速">上下行限速</a><a href="#共享内存与升级">共享内存与升级</a><a href="#udp">UDP</a><a href="#回归">回归</a></nav>
 </div></main>
 <footer class="m-shell m-foot"><span><img alt="" src="../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../docs/license/index.html">MITNC-1.0</a></span>
 <a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>

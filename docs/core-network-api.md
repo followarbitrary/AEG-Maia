@@ -7,7 +7,7 @@
 | 接收 TCP 连接 | `listeners` → `on_connection` → `watch_io` → `tick` | [Echo 的连接表和就绪队列](../modules/echo/src/lib.rs) |
 | 主动连接上游 | `Resolver` → `ConnectRequest` → `Connecting::poll` | [HTTP 上游建连](../modules/http/src/reverse_proxy/dial.rs) |
 | 双向转发和半关闭 | 两端分别订阅读写就绪，缓冲区满时暂停来源端 | [Stream 的 TCP 转发](../modules/stream/src/tcp.rs) |
-| 托管 UDP 会话 | `udp_listeners` → `udp_policy` → `udp_handler` | [Stream 的 UDP 选路](../modules/stream/src/balance.rs) |
+| 托管 UDP 会话 | `udp_listeners` → `udp_policy` → `udp_handler` | [Stream 的 UDP 选路](../modules/stream/src/udp.rs) |
 | TCP 上的 TLS 或 QUIC | 先声明上下文，在 Worker 中按传输类型取句柄 | [HTTP 的监听与协议初始化](../modules/http/src/lib.rs) |
 
 ## 声明监听与接收 TCP
@@ -166,7 +166,7 @@ fn advance(attempt: &mut Connecting, waker: &Waker) -> io::Result<Dial> {
 | 用途 | 配置回调 | Worker 侧接口 |
 | --- | --- | --- |
 | 入站证书和协议 | `validate_and_declare_tls` 返回 [`Vec<TlsContextSpec>`](../src/net/tls/context.rs)。覆盖该方法后要在其中完成校验。 | `ctx.tls.tcp(module, name)?` 或 `ctx.tls.quic(module, name)?` 返回对应上下文的引用。可克隆句柄后保存。 |
-| 出站身份与信任根 | `client_tls_policies` 返回 [`Vec<ClientTlsDeclaration>`](../src/net/tls/client.rs)。声明策略及所需的每种 `ClientTlsProtocol::Tcp(alpn)`、`Quic(alpn)` 组合。 | `ctx.tls.client_tcp(&policy, host, alpn)?` 或 `ctx.tls.client_quic(&policy, host, alpn)?` 返回客户端上下文。 |
+| 出站身份与信任根 | `client_tls_policies` 返回 [`Vec<ClientTlsDeclaration>`](../src/net/tls/client.rs)。按需声明 `ClientTlsProtocol::Tcp(alpn)`、`TcpNoAlpn` 或 `Quic(alpn)`。 | 通过 `ctx.tls` 的 `client_tcp`、`client_tcp_without_alpn` 或 `client_quic` 取得相应的客户端上下文。 |
 | 动态证书 | `certificate_providers` 返回 [`Vec<CertificateDeclaration>`](../src/net/tls/provider.rs)。使用方通过 `provider://模块名/绑定名` 引用。 | `ctx.tls.publisher(module, name)?` 取得 `CertificatePublisher`。版本号从 1 开始，发布与撤回共用递增序列。用新版本调用 `publish(version, chain, key)` 或 `withdraw(version)`。发布失败保留上个快照。 |
 
 入站上下文名在模块内唯一。对应传输的 ALPN 列表为 `None` 时禁用该传输。TCP 可用 `Some(vec![])` 表示不协商 ALPN，QUIC 至少声明一个标识。出站也要声明使用系统信任根的默认策略。缺少声明或传输类型不匹配会导致 Worker 查找失败。证书发布器作用于本 Worker，多进程分发可参考 [ACME](../modules/acme/src/distribution.rs)。
@@ -206,7 +206,7 @@ fn upstream_tls(policy: ClientTlsPolicy) -> ClientTlsDeclaration {
 }
 ```
 
-每个协议条目只带一个 1 至 255 字节的 ALPN 标识。`protocols` 为空时仅预检策略及显式文件，适用于被其他策略完全覆盖的声明。规划和校验在配置阶段完成，Worker 可重复使用已准备的句柄，每条新连接独立握手。
+`Tcp(alpn)` 和 `Quic(alpn)` 各带一个 1 至 255 字节的 ALPN 标识。无需协商应用协议的 TCP 服务可声明 `protocols: vec![ClientTlsProtocol::TcpNoAlpn]`。`protocols` 为空时仅预检策略及显式文件，适用于被其他策略完全覆盖的声明。规划和校验在配置阶段完成，Worker 可重复使用已准备的句柄，每条新连接独立握手。
 
 | 调用 | 返回值 | 用途 |
 | --- | --- | --- |
@@ -216,6 +216,7 @@ fn upstream_tls(policy: ClientTlsPolicy) -> ClientTlsDeclaration {
 | `ClientTlsDeclaration::validate()` | `Result<(), String>` | 对单项声明执行客户端模板预检。 |
 | `TlsContextManager::validate_clients(policies)` | `Result<(), String>` | 对整组声明预检，不保留模板。错误中包含 `location` 以便定位。 |
 | `TlsContextManager::client_tcp(policy, host, alpn)` | `Result<TcpClientTlsContext, String>` | 从 `ctx.tls` 绑定目标主机和已声明的 TCP 协议，如 `b"h2"`。 |
+| `TlsContextManager::client_tcp_without_alpn(policy, host)` | `Result<TcpClientTlsContext, String>` | 绑定已声明的 `TcpNoAlpn` 上下文，ClientHello 省略 ALPN 扩展。 |
 | `TlsContextManager::client_quic(policy, host, alpn)` | `Result<QuicClientTlsContext, String>` | 取得 QUIC 专用的 TLS 1.3 句柄，如 `b"h3"`。 |
 | `ClientTlsContext::key()` | `&ClientTlsKey` | 两种句柄共有。池键中的 TLS 身份部分，还须结合端点、传输、协议和业务隔离要求。 |
 | `ClientTlsContext::client_config()` | `&Arc<rustls::ClientConfig>` | 访问可复用的客户端配置。 |
@@ -288,6 +289,8 @@ fn upstream_tls(policy: ClientTlsPolicy) -> ClientTlsDeclaration {
 
 ## UDP 接收与会话托管
 
+独立的出站 UDP 探测可调用 `ctx.connector.connect_datagram(peer: RemoteEndpoint)`。返回的 [`udp::ConnectedDatagram`](../src/net/udp.rs) 使用系统分配的临时源端口。`send(&[u8])`、`recv(&mut [u8])` 均返回 `io::Result<usize>`。模块负责在 tick 中限量轮询并检查超时，收到 `WouldBlock` 时让出事件循环。此类套接字仅属于本 worker，不参加会话托管或换代交接。
+
 对每个 `udp_listeners` 声明的普通监听，`udp_policy(&self, config: &Config, name: &str) -> Result<UdpPolicy, String>` 选择接收方式。Core 在配置阶段检查平台、地址和池容量。普通套接字在 `start` 中查找，在 `tick` 中限量收发。
 
 | 策略 | 可用平台与资源 | 模块如何接入 |
@@ -308,6 +311,7 @@ fn upstream_tls(policy: ClientTlsPolicy) -> ClientTlsDeclaration {
 `udp_handler(&self, config: &Config, name: &str) -> Result<Box<dyn udp::Handler>, String>` 在预检时会被构造并丢弃，分配到监听的 Worker 在模块启动前另行构造实例。创建处理器时不要依赖 `start` 初始化的资源。
 
 - [`Handler::upstream(client, local) -> Option<SocketAddr>`](../src/net/udp.rs) 只为新流选后端。`None` 拒绝建流。兼容换代保留已托管且未过期会话的原后端和源端点。
+- `Handler::on_backend_error(&Flow)` 接收上游套接字报告的拒绝、重置、不可达和超时错误。没有回包本身不会触发此回调。`Handler::on_remove(id)` 通知本地记录已移除，可释放流量计数等私有数据。整个处理器销毁时仍应通过 Drop 释放剩余资源。
 - `Granularity::Datagram` 使用 `on_client` 和 `on_upstream`。读取 `packet[..len]`，将结果写回同一缓冲区。`Some(n)` 转发前 n 字节，`Some(0)` 转发空包，`None` 不发送。默认回调原样转发。
 - `Granularity::Request` 要求 1 至 4096 字节的状态扩展、非零 `schema` 和匹配的 `request_schema()`。用 `on_request` 返回 [`RequestAction`](../src/net/udp/request.rs)。跨代只保留可独立解释的状态字节，异步任务需自行完成或取消。详见[请求与异步完成](udp-sessions.md#请求与异步完成)。`Granularity::Session` 是预留值，当前校验会拒绝。
 

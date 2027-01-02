@@ -18,6 +18,8 @@ use std::{
 // Share the existing per-master process group and Windows job cleanup.
 #[path = "udp_sessions/cleanup.rs"]
 mod cleanup;
+#[path = "stream_runtime/features.rs"]
+mod features;
 
 // Reserve test ports and start one master at a time. An address becomes
 // available again between dropping its reservation and the master binding.
@@ -43,9 +45,14 @@ struct Master {
 
 impl Master {
     fn start(config: &str) -> Self {
+        Self::start_with(config, |_| {})
+    }
+
+    fn start_with(config: &str, prepare: impl FnOnce(&Path)) -> Self {
         let binary = std::env::var_os("AEG_MAIA_STREAM_TEST_BIN")
             .expect("set AEG_MAIA_STREAM_TEST_BIN to the absolute path of the stream binary");
         let dir = cleanup::Directory::new(false);
+        prepare(&dir);
         fs::write(dir.join("maia.toml"), config).unwrap();
         let mut command = Command::new(binary);
         #[cfg(target_os = "linux")]

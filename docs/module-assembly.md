@@ -226,7 +226,7 @@ Linux worker 通过 fork 继承注册表。Windows master 使用相同的可执�
 
 默认和仅包含 HTTP 的构建都可用 `-c examples/maia.toml` 启动。[主配置](../examples/maia.toml)集中管理进程、模块选项和监听。建议在各个 `[[modules.http.listeners]]` 中通过 [`include`](../README.md#用-include-拆分配置) 分别加载路由文件。
 
-- 默认监听 `127.0.0.1:8080` 加载 [listeners/http.toml](../examples/listeners/http.toml)，明文 HTTP/1.1 请求 `/health` 返回 `ok`。
+- 默认监听 `127.0.0.1:8080` 加载 [listeners/http.toml](../examples/listeners/http.toml)。明文 HTTP/1.1 请求 `/` 读取 `html/index.html`，`/docs/` 提供文档目录，`/health` 返回 `ok`。交付示例时，将 `examples/` 和 `html/` 一起复制到运行目录。确保 worker 可读取静态目录，用实际请求检查首页和章节链接，单独执行 `check` 无法确认文件是否可读。
 - 按[证书与启动说明](tls.md#装配与运行)准备证书，再取消主配置中 `OPTIONAL TLS` 整段配置的注释，即可保留 8080 并在 8443 上启用 HTTP/1.1、HTTP/2 和 HTTP/3。[listeners/https.toml](../examples/listeners/https.toml) 中的 `localhost` 站点为 `/health` 返回 `admin`，为 `/admin` 返回 `TLS only`。
 
 编入 Echo 后，两个实例都默认不监听。启用 `OPTIONAL ECHO` 后，`[modules.echo]` 和 `[modules.echo_secondary]` 分别通过自己的 `listen` 数组声明地址。旧版 Echo 配置请参考[监听迁移说明](../README.md#监听资源归属)。

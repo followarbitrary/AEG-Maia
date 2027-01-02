@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>交接与恢复测试 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=7cdaec05b99b">
+
+<script defer src="../../../docs/_static/site.js?v=2a27a64611d5" data-search-index="../../../docs/_static/search.js?v=be48605d94bb"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/">快速开始</a><a href="../../../docs/config/">配置参考</a><a href="../../../docs/reports/">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a><div class="m-sub"><a href="../../../docs/stream/">配置 TCP 与 UDP</a><a href="../../../docs/stream/udp/">UDP 接收与会话交接</a><a href="../../../docs/stream/requests/">模块接入与异步请求</a><a href="../../../docs/stream/handoff/">运行时与交接状态</a><a href="../../../docs/stream/custody/">套接字登记与换代</a><a href="../../../docs/stream/recovery/">故障恢复</a><a href="../../../docs/stream/capacity/">租约与容量规划</a><a href="../../../docs/stream/scenarios/">会话交接图解</a><a href="../../../docs/stream/windows/">Windows 直收与分区重装</a><a href="../../../docs/stream/verify/" aria-current="page">交接与恢复测试</a></div>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/stream/">Stream 四层代理</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>交接与恢复测试</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/stream/">配置 TCP 与 UDP</a><a href="../../../docs/stream/udp/">UDP 接收与会话交接</a><a href="../../../docs/stream/requests/">模块接入与异步请求</a><a href="../../../docs/stream/handoff/">运行时与交接状态</a><a href="../../../docs/stream/custody/">套接字登记与换代</a><a href="../../../docs/stream/recovery/">故障恢复</a><a href="../../../docs/stream/capacity/">租约与容量规划</a><a href="../../../docs/stream/scenarios/">会话交接图解</a><a href="../../../docs/stream/windows/">Windows 直收与分区重装</a><a href="../../../docs/stream/verify/" aria-current="page">交接与恢复测试</a></details>
+    <article data-page="stream" class="m-prose"><h1>交接与恢复测试</h1><h2 id="验收和复现">验收和复现</h2>
+<p>在仓库根目录用与发布目标相同的平台执行。独立测试入口会启动和回收子进程。Linux 的故障用例会对测试进程发送 SIGSTOP、SIGCONT 和 SIGKILL。</p>
+<pre data-lang="sh"><code>cargo <span class="hljs-built_in">test</span> --locked --lib --all-features
+cargo <span class="hljs-built_in">test</span> --locked --<span class="hljs-built_in">test</span> udp_sessions
+cargo <span class="hljs-built_in">test</span> --locked --<span class="hljs-built_in">test</span> udp_upgrade
+cargo clippy --locked --all-targets --all-features -- -D warnings</code></pre>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>用例</th>
+<th>验证点</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/tests/udp_upgrade.rs">普通分组和升级</a></td>
+<td>同一地址上多个进程直接接收，缩容后继续消费所有队列，分组监听升级后缩容并继续收包，双向拒绝不兼容的接收策略，默认升级路径回归</td>
+</tr>
+<tr>
+<td><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/tests/udp_sessions.rs">托管会话连续热升级</a></td>
+<td>Datagram 与 Request 均执行 4→2→8，两次热升级间保持会话，覆盖快照后新登记、迟到响应、配置不兼容和再次重载。Linux 另验 PID 锁交接后取消、源 socket inode 和补拉恢复</td>
+</tr>
+<tr>
+<td><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/tests/udp_sessions.rs">同会话 12 次重载</a></td>
+<td>Datagram 与 Request 各执行 4→8→2→4 四轮。旧进程仍在和退出后均能续用 A，Linux 对照队列和上游 inode、持有者、后端、源端口、逻辑 ID</td>
+</tr>
+<tr>
+<td>迟到和乱序</td>
+<td>旧代退出后，未发送新请求也能收到旧响应。Linux 在两种粒度下额外暂停候选执行者，现场确认 <code>sealing</code> 期间原 inode 接收队列出现 Response 1，恢复候选后仅 Gen 2 回包。另一会话让 Response 2 先返回。Request 再检查跨代分片组装、原始标记和 V1/V2 决策</td>
+</tr>
+<tr>
+<td>跨两次重载</td>
+<td>两种粒度均在 4→8→2 期间保持客户端静默，Gen 3 收到 Gen 1 的响应，比较两代仍在排空与都已退出时的会话身份</td>
+</tr>
+<tr>
+<td><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/tests/udp_sessions/repairs.rs">局部恢复</a></td>
+<td>同 PID 的两个分区中仅一个重装，保持原 A、原后端与迟到响应，再次换代。Linux 还在首包发出前后故意断开登记通道，检查无业务重发和原 inode</td>
+</tr>
+<tr>
+<td>异常撤权</td>
+<td>Linux 暂停已冻结的旧读者，验证新代可回包且下一轮被拒绝。回滚时暂停过久触发独立撤权，检查原 PID 释放上游 FD 后由下一代接管。另测超出独立撤权时限、同 PID 重装、同一 TCP 连接继续应答、停用期间到期回收</td>
+</tr>
+<tr>
+<td>故障与过期</td>
+<td>Linux 杀死上游 socket 的执行者，同槽新实例恢复待回响应。暂停执行者触发交接超时，确认候选回收、旧会话可用且下次重载成功。拒绝不兼容的 schema。空闲过期后核验原端点隔离</td>
+</tr>
+<tr>
+<td><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/udp/forward/windows.rs">Windows 多进程直收</a></td>
+<td>分别启动 1、2、4、8 个进程独立接收同一公共 socket，另测跨进程唤醒和反向额度，另用<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/udp/forward/tests.rs">共享区测试</a>检查分区公平性、权限变化、删除过滤和回压</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="专项测试">专项测试</h3>
+<ul>
+<li><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/udp/runtime/tests/requests.rs">运行时测试</a>覆盖独立请求乱序合并、重复完成、依赖冲突、槽复用、撤权、未确认取消、发送失败和冻结屏障。<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/tests/udp_sessions.rs">进程测试</a>使用分片、跨代回包和真实 UDP 套接字。示例模块将令牌推迟到另一轮事件循环，未模拟远端任务服务。</li>
+<li><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/udp/runtime/tests/recovery_tests.rs">恢复单测</a>覆盖跨批次确认、连续两次丢管、凭证到期、慢操作主动取消、持包时暂缓报告覆盖和错误重装命令。</li>
+<li><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/udp/tests.rs">配置回归</a> 覆盖逐池、跨监听总额、整数溢出和满容量自动下限。</li>
+<li><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/udp/store/leases.rs">共享存储回归</a> 覆盖双池 64/65、失败回收、过期版本、绑定冲突、已兑换登记及最大控制帧。</li>
+<li><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/udp/broker/tests.rs">Master 回归</a> 覆盖单分区授权、错误批次、未确认候选、提交前清单丢失及移除清理。</li>
+<li><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/udp/runtime/tests/lease_tests.rs">Worker 回归</a> 覆盖缺额拒绝、旧代持包、撤销后原包原后端重试和尾部禁止超额借用。</li>
+</ul>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/docs/udp-sessions.md">docs/udp-sessions.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/stream/windows/"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>Windows 直收与分区重装</a>
+    <a href="../../../docs/tls/">启用 HTTPS<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#验收和复现">验收和复现</a><a href="#专项测试">专项测试</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

@@ -1,0 +1,329 @@
+:root{color-scheme:light dark}
+body{margin:0}
+#maia-handbook{
+  min-height:100vh;
+  --paper:light-dark(#fff,#0c1423);--ink:light-dark(#101d36,#eff5ff);--text:light-dark(#455670,#c1cfe5);
+  --soft:light-dark(#576983,#a7b7d1);--subtle:light-dark(#8392aa,#94a6c1);--edge:light-dark(#dfe6f1,#29374f);
+  --fine:light-dark(#e9edf5,#233047);--wash:light-dark(#f6f9fe,#121e31);--tint:light-dark(#edf4ff,#192e51);
+  --rich:light-dark(#225dE9,#8eb9ff);--blue:#255fe8;--primary-text:#fff;
+  --hero:light-dark(#f5f9ff,#0e1b32);--glow:light-dark(#daeaff,#193967);--code:light-dark(#f5f8fc,#142035);
+  --pre:light-dark(#203555,#d6e6ff);--green:light-dark(#007154,#67dbc0);--dim:light-dark(#63748d,#9eb0cc);
+  --mono:"SFMono-Regular",Menlo,Consolas,"Liberation Mono",monospace;
+  background:var(--paper);color:var(--ink);font:15px/1.62 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  -webkit-font-smoothing:antialiased;text-align:left;container:maia / inline-size;isolation:isolate;min-width:0;overflow-wrap:anywhere;
+}
+#maia-handbook[data-theme=dark]{color-scheme:dark}
+#maia-handbook[data-theme=light]{color-scheme:light}
+#maia-handbook *{box-sizing:border-box}
+#maia-handbook [hidden]{display:none!important}
+#maia-handbook :is(p,h1,h2,h3,pre,ol,ul,figure){margin:0;padding:0}
+#maia-handbook :is(a,button,input){font:inherit;color:inherit;letter-spacing:inherit;text-decoration:none;-webkit-tap-highlight-color:transparent}
+#maia-handbook :is(a,button){cursor:pointer;touch-action:manipulation}
+#maia-handbook button{background:none;border:0;padding:0}
+#maia-handbook :focus-visible{outline:3px solid var(--rich);outline-offset:3px}
+#maia-handbook .m-ico{display:inline-block;width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;vertical-align:middle;flex:none}
+#maia-handbook .m-shell{width:min(86%,1160px);margin:auto}
+#maia-handbook .m-header{position:sticky;top:0;z-index:5;background:var(--paper);border-bottom:1px solid var(--edge)}
+#maia-handbook .m-bar,#maia-handbook .m-logo,#maia-handbook .m-nav,#maia-handbook .m-tools,#maia-handbook .m-search,#maia-handbook .m-actions,#maia-handbook .m-section,#maia-handbook .m-link,#maia-handbook .m-verify,#maia-handbook .m-foot{display:flex;align-items:center}
+#maia-handbook .m-bar{height:70px;gap:clamp(24px,4.4cqw,68px)}
+#maia-handbook .m-logo{flex-shrink:0;gap:10px;font-size:22px;font-weight:730;letter-spacing:-.85px;line-height:1}
+#maia-handbook .m-logo svg{width:36px;height:34px}
+#maia-handbook .m-nav{height:100%;gap:clamp(19px,2.45cqw,40px);font-size:14px;font-weight:500;white-space:nowrap}
+#maia-handbook .m-nav a{height:100%;display:flex;align-items:center;position:relative;color:var(--text)}
+#maia-handbook .m-nav a[aria-current],#maia-handbook .m-nav a:hover,#maia-handbook .m-crumb a:hover,#maia-handbook .m-foot a:hover{color:var(--rich)}
+#maia-handbook .m-nav a[aria-current]:after{content:"";position:absolute;bottom:-1px;left:0;right:0;height:3px;background:currentColor;border-radius:3px}
+#maia-handbook .m-tools{margin-left:auto;gap:18px}
+#maia-handbook .m-search{gap:10px;padding:0 9px 0 12px;height:36px;width:clamp(178px,18cqw,250px);border-radius:8px;background:var(--wash);border:1px solid var(--edge);color:var(--soft);font-size:13px}
+#maia-handbook .m-search .m-ico{width:17px;height:17px}
+#maia-handbook .m-search kbd{background:var(--paper);font:12px/20px var(--mono);border:1px solid var(--edge);border-radius:4px;width:20px;text-align:center;margin-left:auto}
+#maia-handbook .m-tool{width:32px;height:36px;display:grid;place-items:center;color:var(--text);border-radius:7px}
+#maia-handbook .m-tool:hover,#maia-handbook .m-search:hover,#maia-handbook .m-copy:hover{background:var(--tint);color:var(--rich)}
+#maia-handbook .m-menu,#maia-handbook .m-small-search{display:none}
+#maia-handbook .m-hero{background:radial-gradient(ellipse 45% 115% at 78% 56%,var(--glow),transparent 76%),linear-gradient(110deg,var(--paper) 1%,var(--hero) 65%);border-bottom:1px solid var(--edge);overflow:hidden}
+#maia-handbook .m-hero-in{position:relative;display:flex;align-items:center;min-height:clamp(310px,27.3cqw,386px)}
+#maia-handbook .m-intro{position:relative;z-index:1;padding:40px 0;width:56%}
+#maia-handbook .m-eyebrow{display:flex;align-items:center;gap:11px;color:var(--rich);font:600 11px/18px var(--mono);letter-spacing:1.6px}
+#maia-handbook .m-eyebrow:before{content:"";width:25px;height:2px;background:currentColor}
+#maia-handbook .m-eyebrow span{font-size:12px;letter-spacing:.1px;font-weight:500;padding-left:10px;border-left:1px solid color-mix(in srgb,var(--rich) 36%,transparent);line-height:1}
+#maia-handbook .m-hero h1{font-size:clamp(39px,4.05cqw,58px);font-weight:700;letter-spacing:-.045em;line-height:1.24;margin:15px 0 13px}
+#maia-handbook .m-hero h1 b{font-weight:650;letter-spacing:-.03em;margin-left:.26em}
+#maia-handbook .m-hero p{font-size:clamp(15px,1.25cqw,17px);line-height:1.88;color:var(--text)}
+#maia-handbook .m-actions{gap:14px;margin-top:26px}
+#maia-handbook .m-actions a{display:inline-flex;gap:10px;justify-content:center;align-items:center;background:var(--paper);border:1px solid color-mix(in srgb,var(--subtle) 39%,var(--paper));border-radius:8px;font-size:15px;font-weight:550;min-height:44px;padding:0 20px;box-shadow:0 2px 3px #142b5206}
+#maia-handbook .m-actions a:first-child{background:var(--blue);border-color:var(--blue);color:var(--primary-text);box-shadow:0 3px 8px #2356e326}
+#maia-handbook .m-actions a:hover{filter:brightness(.94)}
+#maia-handbook .m-art{pointer-events:none;position:absolute;width:65%;height:auto;right:-8%;top:50%;transform:translateY(-50%);display:block;overflow:visible}
+#maia-handbook .m-map{padding:36px 0 40px}
+#maia-handbook .m-section{justify-content:space-between;gap:12px;margin-bottom:19px}
+#maia-handbook .m-section h2{font-size:23px;line-height:1.4;font-weight:650;letter-spacing:-.02em}
+#maia-handbook .m-link{gap:6px;color:var(--rich);font-size:14px;font-weight:500}
+#maia-handbook .m-link:hover{text-decoration:underline;text-underline-offset:4px}
+#maia-handbook .m-link .m-ico{width:16px}
+#maia-handbook .m-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+#maia-handbook .m-item{background:var(--paper);border:1px solid var(--edge);border-radius:12px;padding:21px 22px 20px;box-shadow:0 2px 4px #293d6004;display:grid;column-gap:13px;row-gap:12px;align-items:center;grid-template-columns:auto minmax(0,1fr) auto;transition:border-color .16s,background .16s,box-shadow .16s}
+#maia-handbook .m-item:hover{border-color:color-mix(in srgb,var(--rich) 50%,var(--edge));box-shadow:0 4px 17px #143c7b0d;background:color-mix(in srgb,var(--wash) 60%,var(--paper))}
+#maia-handbook .m-item:hover :is(.m-go,h3){color:var(--rich)}
+#maia-handbook .m-symbol{width:38px;height:38px;border-radius:10px;color:var(--rich);background:var(--tint);display:grid;place-items:center}
+#maia-handbook .m-symbol .m-ico{width:23px;height:23px;stroke-width:1.7}
+#maia-handbook .m-item h3{font-size:18px;line-height:1.38;font-weight:620;letter-spacing:-.015em}
+#maia-handbook .m-item p{color:var(--soft);font-size:14px;line-height:1.68;grid-column:1/-1}
+#maia-handbook .m-item .m-go{color:var(--subtle);width:17px;height:17px}
+#maia-handbook .m-verify{margin-top:22px;border:1px solid var(--edge);border-radius:10px;padding:14px 21px;gap:18px;flex-wrap:wrap;background:var(--wash);font-size:14px}
+#maia-handbook .m-verify strong{display:flex;align-items:center;gap:10px;font-weight:600}
+#maia-handbook .m-verify strong svg{color:var(--rich)}
+#maia-handbook .m-verify code{font:13px/1.7 var(--mono);color:var(--pre);border-left:1px solid var(--edge);padding-left:18px}
+#maia-handbook .m-answer{color:var(--soft);margin-left:auto;font-size:13px}
+#maia-handbook .m-answer b{font:600 13px var(--mono);color:var(--green);margin-left:6px}
+#maia-handbook .m-copy{display:inline-flex;align-items:center;justify-content:center;gap:5px;color:var(--soft);font-size:12px;min-width:30px;height:30px;border-radius:5px}
+#maia-handbook .m-copy .m-ico{width:16px;height:16px}
+#maia-handbook .m-foot{border-top:1px solid var(--fine);font-size:12px;justify-content:space-between;color:var(--soft);min-height:60px;gap:12px;flex-wrap:wrap;padding:14px 0}
+#maia-handbook .m-foot span{display:flex;align-items:center;gap:10px}
+#maia-handbook .m-foot span svg{width:22px;height:22px}
+#maia-handbook .m-foot a{display:flex;gap:6px;align-items:center}
+#maia-handbook .m-foot a svg{width:15px}
+#maia-handbook .m-reader{display:grid;grid-template-columns:18% minmax(0,1fr) 15%;gap:4%;padding:36px 0 48px;align-items:start}
+#maia-handbook .m-side{padding:2px 20px 26px 0;border-right:1px solid var(--edge)}
+#maia-handbook :is(.m-side,.m-aside) h3{font-size:13px;margin:0 0 11px 12px;font-weight:600}
+#maia-handbook .m-side a+h3{margin-top:24px}
+#maia-handbook :is(.m-side,.m-popmenu) a{color:var(--text);padding:9px 12px;display:flex;align-items:center;gap:10px;font-size:14px;line-height:1.45;border-radius:7px;margin:2px 0}
+#maia-handbook .m-side .m-ico{width:17px;height:17px;color:var(--soft)}
+#maia-handbook :is(.m-side,.m-popmenu) a:hover,#maia-handbook .m-list a:hover{background:var(--wash);color:var(--rich)}
+#maia-handbook :is(.m-side,.m-popmenu) a[aria-current]{color:var(--rich);font-weight:600;background:var(--tint)}
+#maia-handbook .m-side a[aria-current] svg{color:inherit}
+#maia-handbook .m-crumb{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--soft);margin-bottom:18px}
+#maia-handbook .m-crumb .m-ico{width:13px;height:13px;opacity:.8}
+#maia-handbook .m-crumb span{color:var(--rich)}
+#maia-handbook .m-article{min-width:0}
+#maia-handbook article{font-size:var(--reading,15px);line-height:1.85}
+#maia-handbook article h1{font-size:34px;line-height:1.33;letter-spacing:-.025em;font-weight:660;margin-bottom:15px}
+#maia-handbook article h2{font-size:21px;line-height:1.5;font-weight:630;margin:30px 0 10px;letter-spacing:-.01em;scroll-margin-top:26px}
+#maia-handbook article p{color:var(--text);margin:10px 0}
+#maia-handbook article p code{font: .9em/1.6 var(--mono);color:var(--pre);background:var(--tint);padding:.12em .32em;border-radius:4px}
+#maia-handbook .m-tabs{font-size:14px;border-bottom:1px solid var(--edge);display:flex;gap:24px;margin:14px 0 0}
+#maia-handbook .m-tabs button{color:var(--soft);border-bottom:2px solid transparent;margin-bottom:-1px;padding:9px 3px;font-weight:500}
+#maia-handbook .m-tabs button[aria-pressed=true]{color:var(--rich);border-color:currentColor;font-weight:600}
+#maia-handbook article .m-tabs+h2{margin-top:23px}
+#maia-handbook article pre{background:var(--code);border:1px solid var(--edge);border-radius:10px;white-space:normal;margin:15px 0 16px;overflow:hidden}
+#maia-handbook .m-code-head{display:flex;align-items:center;justify-content:space-between;padding:4px 12px 4px 17px;border-bottom:1px solid var(--edge);gap:8px;color:var(--soft);font:12px/1.55 var(--mono)}
+#maia-handbook article pre code{display:block;white-space:pre-wrap;overflow-wrap:anywhere;padding:14px 17px 16px;font:13px/1.8 var(--mono);color:var(--pre)}
+#maia-handbook article pre.m-license{white-space:pre-wrap;padding:16px;overflow-wrap:anywhere;font:12px/1.7 var(--mono);color:var(--pre)}
+#maia-handbook .m-verify code,#maia-handbook article pre code{background:transparent;border-radius:0}
+#maia-handbook .m-verify code{padding-block:0;padding-right:0}
+#maia-handbook .m-foot a[href$="license/"]{display:inline-flex;text-decoration:underline;text-decoration-color:var(--edge);text-underline-offset:3px}
+#maia-handbook .m-next{border-top:1px solid var(--edge);margin-top:36px;padding-top:20px;display:flex;justify-content:space-between;gap:14px;align-items:center}
+#maia-handbook .m-next a{display:flex;gap:8px;align-items:center;color:var(--rich);font-size:14px;font-weight:530}
+#maia-handbook .m-next a:first-child svg{transform:rotate(180deg)}
+#maia-handbook .m-next a:hover{text-decoration:underline}
+#maia-handbook article details{font-size:14px;color:var(--rich)}
+#maia-handbook article details summary{cursor:pointer}
+#maia-handbook article details p{font:13px/1.8 var(--mono);background:var(--wash);padding:12px 15px;border-radius:7px}
+#maia-handbook .m-aside{padding-top:4px}
+#maia-handbook .m-aside h3{margin-left:0}
+#maia-handbook .m-aside a{color:var(--soft);display:block;padding:7px 0 7px 15px;line-height:1.5;font-size:13px;border-left:1px solid var(--edge)}
+#maia-handbook .m-aside a[aria-current],#maia-handbook .m-aside a:hover{border-color:var(--rich);color:var(--rich);font-weight:550}
+#maia-handbook .m-list a{display:flex;align-items:center;gap:12px;padding:12px 6px;border-bottom:1px solid var(--edge);color:var(--text)}
+#maia-handbook .m-list a svg:first-child{color:var(--rich)}
+#maia-handbook .m-list a svg:last-child{margin-left:auto;width:16px}
+#maia-handbook :is(.m-popmenu,.m-popsearch){position:absolute;right:max(4%,(100% - 1160px) / 2);width:min(460px,92%);top:calc(100% - 5px);background:var(--paper);border-radius:12px;box-shadow:0 10px 45px #10295422,0 1px 8px #1029540a;border:1px solid var(--edge);padding:10px}
+#maia-handbook .m-popmenu{width:min(320px,92%)}
+#maia-handbook .m-query{display:flex;align-items:center;padding:0 5px 0 11px;gap:10px;background:var(--wash);border:1px solid var(--edge);border-radius:8px;color:var(--soft)}
+#maia-handbook .m-query input{width:100%;min-width:0;height:42px;padding:0;border:0;background:transparent;color:var(--ink);font-size:16px}
+#maia-handbook .m-query input::placeholder{color:var(--soft)}
+#maia-handbook .m-query input:focus-visible{outline-offset:1px;border-radius:5px}
+#maia-handbook .m-results{font-size:14px;margin-top:6px;color:var(--text)}
+#maia-handbook .m-results a{padding:9px 10px;display:flex;align-items:center;gap:12px;border-radius:8px;line-height:1.5;min-height:44px}
+#maia-handbook .m-results a:is(:hover,:focus-visible),#maia-handbook .m-results a:first-of-type{background:var(--tint);color:var(--rich)}
+#maia-handbook .m-results a svg{margin-left:auto;width:16px}
+#maia-handbook .m-results small{display:block;font-size:12px;color:var(--soft);padding:6px 10px}
+#maia-handbook .m-results a small{padding:0;margin-left:auto}
+@container maia (max-width:1170px){
+ #maia-handbook .m-shell{width:91%}
+ #maia-handbook .m-reader{grid-template-columns:185px minmax(0,1fr) 135px;gap:3%}
+ #maia-handbook .m-art{width:61%;right:-5%}
+ #maia-handbook .m-side{padding-right:13px}
+ #maia-handbook .m-map{padding:28px 0}
+ #maia-handbook .m-item{padding:18px 17px;gap:10px}
+ #maia-handbook .m-grid{gap:14px}
+ #maia-handbook .m-item h3{font-size:17px}
+ #maia-handbook .m-item p{font-size:13px}
+ #maia-handbook .m-section h2{font-size:21px}
+ #maia-handbook .m-bar{height:64px}
+}
+@container maia (max-width:985px){
+ #maia-handbook .m-reader{grid-template-columns:175px minmax(0,1fr);gap:4%}
+ #maia-handbook .m-aside{display:none}
+ #maia-handbook .m-logo{font-size:20px;gap:7px}
+ #maia-handbook .m-logo svg{width:32px}
+ #maia-handbook .m-tools{gap:9px}
+ #maia-handbook .m-nav{font-size:13px;gap:19px}
+ #maia-handbook .m-item{padding:16px 13px;gap:11px 8px}
+ #maia-handbook .m-grid{gap:12px}
+ #maia-handbook .m-hero p{font-size:14px}
+ #maia-handbook .m-hero-in{min-height:280px}
+ #maia-handbook .m-art{right:-6%}
+ #maia-handbook .m-intro{padding:32px 0}
+ #maia-handbook .m-actions{margin-top:20px}
+ #maia-handbook .m-symbol{width:34px;height:34px}
+ #maia-handbook .m-symbol .m-ico{width:21px;height:21px}
+}
+@container maia (max-width:875px){
+ #maia-handbook .m-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+ #maia-handbook .m-item{padding:16px;column-gap:12px}
+ #maia-handbook .m-verify{gap:10px;padding:12px}
+ #maia-handbook .m-verify code{padding-left:10px;font-size:12px}
+ #maia-handbook .m-search{display:none}
+ #maia-handbook .m-small-search{display:grid}
+ #maia-handbook .m-art{right:-8%;width:60%}
+ #maia-handbook .m-hero h1{font-size:36px}
+ #maia-handbook .m-hero p{font-size:13.5px}
+ #maia-handbook .m-hero-in{min-height:0}
+ #maia-handbook .m-intro{width:58%}
+ #maia-handbook .m-nav{gap:15px}
+ #maia-handbook .m-actions a{font-size:14px;padding:0 16px;min-height:42px}
+}
+@container maia (max-width:740px){
+ #maia-handbook .m-nav,#maia-handbook .m-side{display:none}
+ #maia-handbook .m-menu{display:grid}
+ #maia-handbook .m-reader{display:block;padding:25px 0}
+ #maia-handbook .m-hero h1{font-size:4.8cqw}
+ #maia-handbook .m-bar{height:59px}
+ #maia-handbook .m-hero p br{display:none}
+ #maia-handbook .m-intro{width:56%}
+ #maia-handbook .m-item{padding:15px}
+ #maia-handbook .m-actions{gap:10px}
+ #maia-handbook .m-verify code{border-left:none;padding:0}
+ #maia-handbook .m-hero p{text-wrap:pretty}
+ #maia-handbook .m-verify .m-answer{font-size:12px}
+ #maia-handbook .m-verify{display:grid;grid-template-columns:1fr auto;gap:5px 8px;padding:13px 16px 9px}
+ #maia-handbook .m-verify .m-answer{grid-column:2;grid-row:1}
+ #maia-handbook .m-verify strong{grid-column:1;grid-row:1}
+ #maia-handbook .m-verify code{grid-column:1/-1;grid-row:2;margin-right:36px}
+ #maia-handbook .m-verify .m-copy{grid-column:2;grid-row:2;justify-self:end}
+ #maia-handbook .m-hero .m-actions a{padding:0 13px;gap:7px}
+}
+@container maia (max-width:610px){
+ #maia-handbook .m-shell{width:90%}
+ #maia-handbook .m-bar{gap:6px}
+ #maia-handbook .m-tool{width:36px;height:42px}
+ #maia-handbook .m-tools{gap:3px}
+ #maia-handbook .m-hero{background:radial-gradient(ellipse 68% 50% at 50% 78%,var(--glow),transparent 85%),linear-gradient(160deg,var(--paper),var(--hero))}
+ #maia-handbook .m-hero-in{display:flex;flex-direction:column}
+ #maia-handbook .m-intro{padding:30px 0 0;width:100%;text-align:center}
+ #maia-handbook .m-hero .m-eyebrow{justify-content:center;font-size:10px;gap:8px}
+ #maia-handbook .m-eyebrow:before{display:none}
+ #maia-handbook .m-eyebrow span{font-size:11px}
+ #maia-handbook .m-hero h1{font-size:clamp(30px,8.6cqw,39px);margin:10px 0}
+ #maia-handbook .m-hero p{line-height:1.74;font-size:clamp(12.8px,3.65cqw,15px);margin:auto;max-width:385px;text-wrap:balance}
+ #maia-handbook .m-hero p br{display:initial}
+ #maia-handbook .m-hero .m-actions{margin-top:18px;justify-content:center;gap:12px}
+ #maia-handbook .m-hero .m-actions a{font-size:14px;min-height:42px;gap:9px;padding:0 16px}
+ #maia-handbook .m-art{position:relative;inset:auto;transform:translateX(-3%);margin:11px 0 5px;width:min(105%,402px);align-self:center;flex-shrink:0}
+ #maia-handbook .m-section{margin-bottom:10px}
+ #maia-handbook .m-section h2{font-size:19px}
+ #maia-handbook .m-map{padding:18px 0 22px}
+ #maia-handbook .m-grid{grid-template-columns:1fr;gap:0}
+ #maia-handbook .m-item{padding:15px 0;gap:3px 12px;border:0;border-radius:0;box-shadow:none;border-bottom:1px solid var(--fine)}
+ #maia-handbook .m-item:hover{background:var(--wash);box-shadow:none;border-color:var(--edge)}
+ #maia-handbook .m-item .m-symbol{grid-row:1/3;width:36px;height:36px}
+ #maia-handbook .m-item h3{grid-column:2;font-size:16px}
+ #maia-handbook .m-item p{grid-column:2;font-size:13px;line-height:1.5}
+ #maia-handbook .m-item .m-go{grid-column:3;grid-row:1/3}
+ #maia-handbook .m-item:last-child{border:0}
+ #maia-handbook .m-verify{font-size:13px;margin-top:10px;padding:12px 10px 8px}
+ #maia-handbook .m-verify code{font-size:clamp(10.5px,3cqw,13px)}
+ #maia-handbook .m-verify .m-copy{width:32px;height:35px}
+ #maia-handbook .m-link{font-size:13px;height:36px}
+ #maia-handbook article h1{font-size:28px}
+ #maia-handbook article h2{font-size:19px;margin-top:24px}
+ #maia-handbook article pre code{font-size:12px;padding:13px}
+ #maia-handbook .m-code-head{padding-left:13px}
+ #maia-handbook .m-next a{font-size:13px;gap:3px}
+ #maia-handbook .m-foot{font-size:11px}
+}
+@container maia (max-width:350px){
+ #maia-handbook .m-hero p{font-size:12px}
+ #maia-handbook .m-item p{font-size:12px}
+ #maia-handbook .m-item{column-gap:7px}
+ #maia-handbook .m-verify strong{gap:4px}
+ #maia-handbook .m-hero .m-actions a{padding:0 12px}
+}
+@media(pointer:coarse){
+ #maia-handbook .m-tool,#maia-handbook .m-copy{min-width:44px;min-height:44px}
+ #maia-handbook :is(.m-nav,.m-actions,.m-popmenu,.m-side,.m-link,.m-crumb,.m-foot,.m-next,.m-aside) a,#maia-handbook .m-link{min-height:44px}
+ #maia-handbook .m-verify code{margin-right:44px}
+}
+
+/* Multi-page reading layout. The underlying links and tables work without JS. */
+#maia-handbook:not(.interactive) :is(.m-tools button,.m-copy){display:none}
+#maia-handbook .m-foot img{width:22px;height:22px}
+#maia-handbook .m-crumb{flex-wrap:wrap;row-gap:4px}
+#maia-handbook .m-crumb span{min-width:0}
+#maia-handbook .m-reader.m-wide{grid-template-columns:18% minmax(0,1fr)}
+#maia-handbook :is(.m-side,.m-aside){position:sticky;top:94px;max-height:calc(100vh - 112px);overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--edge) transparent}
+#maia-handbook .m-sub{padding-left:13px;border-left:1px solid var(--edge);margin:8px 0 16px 20px}
+#maia-handbook .m-sub a{padding:6px 0;font-size:13px;color:var(--soft);display:block}
+#maia-handbook .m-sub a:is([aria-current],:hover){color:var(--rich);background:none}
+#maia-handbook :is(.m-sub,.m-sections) a[aria-current]{color:var(--rich);font-weight:600}
+#maia-handbook .m-sections{display:none}
+#maia-handbook :is(.m-popmenu,.m-results){max-height:min(62vh,580px);overflow-y:auto;overscroll-behavior:contain}
+#maia-handbook .m-results a small{font-weight:400;margin:3px 0 0;line-height:1.55}
+#maia-handbook .m-source{font-size:12px;color:var(--soft);padding-top:24px}
+#maia-handbook .m-source a:hover{text-decoration:underline}
+#maia-handbook .m-next a:last-of-type{text-align:right}
+#maia-handbook .m-prose :is(h1,h2,h3,h4,h5,span[id]){scroll-margin-top:100px}
+#maia-handbook .m-prose h3{font-size:18px;margin:26px 0 10px;line-height:1.55}
+#maia-handbook .m-prose h4{font-size:16px;margin:22px 0 8px}
+#maia-handbook .m-prose :is(ol,ul){padding-left:1.45em;color:var(--text);margin-block:12px}
+#maia-handbook .m-prose li{margin:6px 0;padding-left:4px}
+#maia-handbook .m-prose li::marker{color:var(--rich)}
+#maia-handbook .m-prose :is(strong,b){color:var(--ink);font-weight:600}
+#maia-handbook .m-prose :is(h2,h3,h4,p,li,td,th,figcaption)>a{color:var(--rich);text-decoration:underline;text-decoration-color:color-mix(in srgb,currentColor 35%,transparent);text-underline-offset:3px}
+#maia-handbook .m-prose a:hover{text-decoration-color:currentColor}
+#maia-handbook .m-prose :not(pre)>code{background:var(--tint);color:var(--pre);padding:.12em .32em;border-radius:4px;font:.9em/1.65 var(--mono)}
+#maia-handbook .m-prose a code{color:inherit}
+#maia-handbook .m-prose blockquote{background:var(--wash);margin:14px 0;padding:5px 16px;border-left:3px solid var(--rich);border-radius:0 7px 7px 0}
+#maia-handbook .m-prose hr{border:0;border-top:1px solid var(--edge);margin:26px 0}
+#maia-handbook .m-table{max-width:100%;overflow-x:auto;margin:14px 0 18px;border:1px solid var(--edge);border-radius:9px}
+#maia-handbook .m-table table{border-spacing:0;width:100%;font-size:14px;line-height:1.75;color:var(--text)}
+#maia-handbook .m-table :is(td,th){padding:10px 13px;text-align:left;vertical-align:top;min-width:7em}
+#maia-handbook .m-table th{font-weight:600;background:var(--wash);color:var(--ink)}
+#maia-handbook .m-table td{border-top:1px solid var(--edge)}
+#maia-handbook .m-table td:only-child{min-width:0}
+#maia-handbook .m-table :is(td,th):nth-child(n+3){min-width:11em}
+#maia-handbook .m-prose .m-intro-text{font-size:16px;line-height:1.8}
+#maia-handbook .m-code-head{font-family:var(--mono)}
+#maia-handbook .hljs-comment{color:var(--soft)}
+#maia-handbook :is(.hljs-string,.hljs-built_in,.hljs-title,.hljs-selector-tag){color:var(--green)}
+#maia-handbook :is(.hljs-section,.hljs-attr,.hljs-keyword,.hljs-literal){color:var(--rich)}
+#maia-handbook :is(.hljs-variable,.hljs-number){color:light-dark(#7845ba,#cda4fc)}
+#maia-handbook .m-diagram{margin-block:22px}
+#maia-handbook .m-diagram img{display:block;border:1px solid var(--edge);border-radius:10px;background:#f7faff;max-width:100%;height:auto;max-height:680px;object-fit:contain;margin:auto;cursor:zoom-in}
+#maia-handbook .m-diagram figcaption{display:flex;align-items:start;justify-content:space-between;gap:12px;margin-top:8px;font-size:13px}
+#maia-handbook .m-diagram details{font-size:inherit;min-width:0}
+#maia-handbook .m-diagram details[open]{flex:1}
+#maia-handbook .m-diagram figcaption>a{white-space:nowrap}
+#maia-handbook .m-list section{margin:30px 0}
+#maia-handbook .m-list section>div{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(238px,100%),1fr));column-gap:22px}
+#maia-handbook .m-list section>h2{display:flex;align-items:center;gap:10px;color:var(--ink)}
+#maia-handbook .m-list h2 svg{color:var(--rich)}
+#maia-handbook .m-list a{font-size:14px}
+@container maia (max-width:985px){
+  #maia-handbook .m-reader.m-wide{grid-template-columns:175px minmax(0,1fr)}
+  #maia-handbook .m-logo img{width:32px;height:32px}
+}
+@container maia (max-width:740px){
+  #maia-handbook .m-sections{display:block;margin-bottom:20px;font-size:14px;background:var(--wash);padding:8px 14px;border-radius:8px;color:var(--text)}
+  #maia-handbook .m-sections summary{cursor:pointer;font-weight:550}
+  #maia-handbook .m-sections a{display:block;padding:10px 0;border-top:1px solid var(--edge)}
+  #maia-handbook .m-sections a:first-of-type{margin-top:8px}
+  #maia-handbook .m-table :is(td,th){padding:8px;font-size:13px}
+  #maia-handbook .m-table :is(td,th):first-child{min-width:6em}
+  #maia-handbook .m-table :is(td,th):nth-child(2):not(:last-child){min-width:10em}
+  #maia-handbook .m-diagram figcaption:has(details[open]){flex-direction:column}
+  #maia-handbook .m-diagram details[open]{width:100%}
+}
+@media print{
+  #maia-handbook :is(.m-header,.m-side,.m-aside,.m-sections,.m-next,.m-tools,.m-tabs,.m-copy){display:none}
+  #maia-handbook .m-reader{display:block;width:100%}
+  #maia-handbook section[data-os][hidden]{display:block!important}
+}

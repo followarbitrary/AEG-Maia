@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 707.6255000000001 815" width="707.6255000000001" height="815" style="--bg:#f7faff;--fg:#193455;--accent:#255fe8;background:var(--bg)">
+<style>
+
+  text { font-family: 'system-ui', system-ui, sans-serif; }
+  svg {
+    /* Derived from --bg and --fg (overridable via --line, --accent, etc.) */
+    --_text:          var(--fg);
+    --_text-sec:      var(--muted, color-mix(in srgb, var(--fg) 60%, var(--bg)));
+    --_text-muted:    var(--muted, color-mix(in srgb, var(--fg) 40%, var(--bg)));
+    --_text-faint:    color-mix(in srgb, var(--fg) 25%, var(--bg));
+    --_line:          var(--line, color-mix(in srgb, var(--fg) 50%, var(--bg)));
+    --_arrow:         var(--accent, color-mix(in srgb, var(--fg) 85%, var(--bg)));
+    --_node-fill:     var(--surface, color-mix(in srgb, var(--fg) 3%, var(--bg)));
+    --_node-stroke:   var(--border, color-mix(in srgb, var(--fg) 20%, var(--bg)));
+    --_group-fill:    var(--bg);
+    --_group-hdr:     color-mix(in srgb, var(--fg) 5%, var(--bg));
+    --_inner-stroke:  color-mix(in srgb, var(--fg) 12%, var(--bg));
+    --_key-badge:     color-mix(in srgb, var(--fg) 10%, var(--bg));
+  }
+</style>
+<defs>
+  <marker id="seq-arrow" markerWidth="8" markerHeight="5" refX="8" refY="2.5" orient="auto-start-reverse">
+    <polygon points="0 0, 8 2.5, 0 5" fill="var(--_arrow)" />
+  </marker>
+  <marker id="seq-arrow-open" markerWidth="8" markerHeight="5" refX="8" refY="2.5" orient="auto-start-reverse">
+    <polyline points="0 0, 8 2.5, 0 5" fill="none" stroke="var(--_arrow)" stroke-width="1" />
+  </marker>
+</defs>
+<line class="lifeline" data-actor="C" x1="70" y1="70" x2="70" y2="785" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<line class="lifeline" data-actor="W1" x1="210" y1="70" x2="210" y2="785" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<line class="lifeline" data-actor="M" x1="350" y1="70" x2="350" y2="785" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<line class="lifeline" data-actor="W2" x1="490" y1="70" x2="490" y2="785" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<line class="lifeline" data-actor="U" x1="632.4925000000001" y1="70" x2="632.4925000000001" y2="785" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<g class="message" data-from="C" data-to="W1" data-label="Request 1" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="70" y1="90" x2="210" y2="90" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="140" y="80" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Request 1</text>
+</g>
+<g class="message" data-from="W1" data-to="U" data-label="Socket A" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="210" y1="130" x2="632.4925000000001" y2="130" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="421.24625000000003" y="120" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Socket A</text>
+</g>
+<g class="message" data-from="W1" data-to="M" data-label="异步登记 A" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="210" y1="170" x2="350" y2="170" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="280" y="160" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">异步登记 A</text>
+</g>
+<g class="message" data-from="M" data-to="W1" data-label="Accepted" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="350" y1="210" x2="210" y2="210" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="280" y="200" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Accepted</text>
+</g>
+<g class="message" data-from="M" data-to="W2" data-label="预装 A 和会话索引" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="350" y1="250" x2="490" y2="250" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="420" y="240" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">预装 A 和会话索引</text>
+</g>
+<g class="message" data-from="M" data-to="W1" data-label="Pause / Freeze" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="350" y1="290" x2="210" y2="290" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="280" y="280" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Pause / Freeze</text>
+</g>
+<g class="message" data-from="W1" data-to="M" data-label="Frozen" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="210" y1="330" x2="350" y2="330" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="280" y="320" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Frozen</text>
+</g>
+<g class="message" data-from="M" data-to="W2" data-label="Seal" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="350" y1="370" x2="490" y2="370" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="420" y="360" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Seal</text>
+</g>
+<g class="message" data-from="W2" data-to="M" data-label="Prepared" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="490" y1="410" x2="350" y2="410" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="420" y="400" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Prepared</text>
+</g>
+<g class="message" data-from="M" data-to="W2" data-label="提交并按监听下发分区授权 Permit 和 Grant" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="350" y1="450" x2="490" y2="450" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="420" y="440" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">提交并按监听下发分区授权 Permit 和 Grant</text>
+</g>
+<g class="message" data-from="W2" data-to="M" data-label="Ready" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="490" y1="490" x2="350" y2="490" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="420" y="480" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Ready</text>
+</g>
+<g class="message" data-from="M" data-to="W2" data-label="Serve" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="350" y1="530" x2="490" y2="530" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="420" y="520" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Serve</text>
+</g>
+<g class="message" data-from="W2" data-to="M" data-label="Reading，完成首轮探测后按监听确认 Covered 和 Serving" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="490" y1="570" x2="350" y2="570" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="420" y="560" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Reading，完成首轮探测后按监听确认 Covered 和 Serving</text>
+</g>
+<g class="message" data-from="U" data-to="W2" data-label="Response 1 经原 A 返回" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="632.4925000000001" y1="625" x2="490" y2="625" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="561.24625" y="615" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Response 1 经原 A 返回</text>
+</g>
+<g class="message" data-from="W2" data-to="C" data-label="使用原监听源地址回复" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="490" y1="665" x2="70" y2="665" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="280" y="655" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">使用原监听源地址回复</text>
+</g>
+<g class="message" data-from="C" data-to="W2" data-label="Request 2" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="70" y1="705" x2="490" y2="705" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="280" y="695" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Request 2</text>
+</g>
+<g class="message" data-from="W2" data-to="U" data-label="继续使用 A" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="490" y1="745" x2="632.4925000000001" y2="745" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="561.24625" y="735" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">继续使用 A</text>
+</g>
+<g class="note" data-position="over" data-actors="W1">
+  <polygon points="107.48099999999998,578 306.519,578 312.519,584 312.519,601 107.48099999999998,601" fill="var(--bg)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <polygon points="306.519,578 312.519,584 306.519,584" fill="var(--_inner-stroke)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="210" y="589.5" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">释放 UDP 引用，其他业务单独排空</text>
+</g>
+<g class="actor" data-id="C" data-label="Client" data-type="participant">
+  <rect x="30" y="30" width="80" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="70" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">Client</text>
+</g>
+<g class="actor" data-id="W1" data-label="Worker Gen 1" data-type="participant">
+  <rect x="154.8635" y="30" width="110.273" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="210" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">Worker Gen 1</text>
+</g>
+<g class="actor" data-id="M" data-label="Master" data-type="participant">
+  <rect x="310" y="30" width="80" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="350" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">Master</text>
+</g>
+<g class="actor" data-id="W2" data-label="Worker Gen 2" data-type="participant">
+  <rect x="432.6405" y="30" width="114.71900000000001" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="490" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">Worker Gen 2</text>
+</g>
+<g class="actor" data-id="U" data-label="Upstream" data-type="participant">
+  <rect x="587.3595" y="30" width="90.266" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="632.4925000000001" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">Upstream</text>
+</g>
+</svg>

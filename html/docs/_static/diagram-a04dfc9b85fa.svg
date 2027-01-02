@@ -1,0 +1,166 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 893.4699999999999 1232" width="893.4699999999999" height="1232" style="--bg:#f7faff;--fg:#193455;--accent:#255fe8;background:var(--bg)">
+<style>
+
+  text { font-family: 'system-ui', system-ui, sans-serif; }
+  svg {
+    /* Derived from --bg and --fg (overridable via --line, --accent, etc.) */
+    --_text:          var(--fg);
+    --_text-sec:      var(--muted, color-mix(in srgb, var(--fg) 60%, var(--bg)));
+    --_text-muted:    var(--muted, color-mix(in srgb, var(--fg) 40%, var(--bg)));
+    --_text-faint:    color-mix(in srgb, var(--fg) 25%, var(--bg));
+    --_line:          var(--line, color-mix(in srgb, var(--fg) 50%, var(--bg)));
+    --_arrow:         var(--accent, color-mix(in srgb, var(--fg) 85%, var(--bg)));
+    --_node-fill:     var(--surface, color-mix(in srgb, var(--fg) 3%, var(--bg)));
+    --_node-stroke:   var(--border, color-mix(in srgb, var(--fg) 20%, var(--bg)));
+    --_group-fill:    var(--bg);
+    --_group-hdr:     color-mix(in srgb, var(--fg) 5%, var(--bg));
+    --_inner-stroke:  color-mix(in srgb, var(--fg) 12%, var(--bg));
+    --_key-badge:     color-mix(in srgb, var(--fg) 10%, var(--bg));
+  }
+</style>
+<defs>
+  <marker id="seq-arrow" markerWidth="8" markerHeight="5" refX="8" refY="2.5" orient="auto-start-reverse">
+    <polygon points="0 0, 8 2.5, 0 5" fill="var(--_arrow)" />
+  </marker>
+  <marker id="seq-arrow-open" markerWidth="8" markerHeight="5" refX="8" refY="2.5" orient="auto-start-reverse">
+    <polyline points="0 0, 8 2.5, 0 5" fill="none" stroke="var(--_arrow)" stroke-width="1" />
+  </marker>
+</defs>
+<g class="block" data-type="alt" data-label="首次签发且本地无有效证书">
+  <rect x="567.996" y="238" width="295.47399999999993" height="124" rx="0" ry="0" fill="none" stroke="var(--_node-stroke)" stroke-width="1" />
+  <rect x="567.996" y="238" width="196.51000000000002" height="18" fill="var(--_group-hdr)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="573.996" y="247" font-size="11" font-weight="600" fill="var(--_text-sec)" dy="3.8499999999999996">alt [首次签发且本地无有效证书]</text>
+  <line x1="567.996" y1="306" x2="863.4699999999999" y2="306" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+  <text x="575.996" y="320" font-size="11" text-anchor="start" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">[正在续期且旧证书有效]</text>
+</g>
+<line class="lifeline" data-actor="M" x1="70" y1="70" x2="70" y2="1202" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<line class="lifeline" data-actor="W" x1="210" y1="70" x2="210" y2="1202" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<line class="lifeline" data-actor="S" x1="352.122" y1="70" x2="352.122" y2="1202" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<line class="lifeline" data-actor="A" x1="492.122" y1="70" x2="492.122" y2="1202" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<line class="lifeline" data-actor="H" x1="655.733" y1="70" x2="655.733" y2="1202" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<line class="lifeline" data-actor="C" x1="813.4699999999999" y1="70" x2="813.4699999999999" y2="1202" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<g class="message" data-from="M" data-to="S" data-label="创建验证区和证书槽" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="70" y1="90" x2="352.122" y2="90" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="211.061" y="80" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">创建验证区和证书槽</text>
+</g>
+<g class="message" data-from="M" data-to="S" data-label="确认当前代已提交" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="70" y1="130" x2="352.122" y2="130" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="211.061" y="120" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">确认当前代已提交</text>
+</g>
+<g class="message" data-from="W" data-to="A" data-label="创建订单并获取授权" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="210" y1="170" x2="492.122" y2="170" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="351.06100000000004" y="160" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">创建订单并获取授权</text>
+</g>
+<g class="message" data-from="C" data-to="H" data-label="在签发期间发起 TLS 握手" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="813.4699999999999" y1="210" x2="655.733" y2="210" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="734.6015" y="200" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">在签发期间发起 TLS 握手</text>
+</g>
+<g class="message" data-from="H" data-to="C" data-label="本次握手失败" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="655.733" y1="278" x2="813.4699999999999" y2="278" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="734.6015" y="268" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">本次握手失败</text>
+</g>
+<g class="message" data-from="H" data-to="C" data-label="使用旧证书完成握手" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="655.733" y1="342" x2="813.4699999999999" y2="342" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="734.6015" y="332" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">使用旧证书完成握手</text>
+</g>
+<g class="message" data-from="A" data-to="W" data-label="HTTP-01 挑战和 token" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="492.122" y1="382" x2="210" y2="382" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="351.06100000000004" y="372" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">HTTP-01 挑战和 token</text>
+</g>
+<g class="message" data-from="W" data-to="S" data-label="发布域名、token 的摘要和公钥指纹" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="210" y1="422" x2="352.122" y2="422" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="281.06100000000004" y="412" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">发布域名、token 的摘要和公钥指纹</text>
+</g>
+<g class="message" data-from="W" data-to="A" data-label="通知验证已就绪" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="210" y1="462" x2="492.122" y2="462" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="351.06100000000004" y="452" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">通知验证已就绪</text>
+</g>
+<g class="message" data-from="A" data-to="H" data-label="GET /.well-known/acme-challenge/{token}" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="492.122" y1="502" x2="655.733" y2="502" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="573.9275" y="492" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">GET /.well-known/acme-challenge/{token}</text>
+</g>
+<g class="message" data-from="H" data-to="S" data-label="按 Host 和原始 token 查询" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="655.733" y1="542" x2="352.122" y2="542" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="503.9275" y="532" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">按 Host 和原始 token 查询</text>
+</g>
+<g class="message" data-from="S" data-to="H" data-label="有效的挑战记录" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="352.122" y1="582" x2="655.733" y2="582" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="503.9275" y="572" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">有效的挑战记录</text>
+</g>
+<g class="message" data-from="H" data-to="A" data-label="EarlyRespond 返回 200 和 key authorization" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="655.733" y1="622" x2="492.122" y2="622" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="573.9275" y="612" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">EarlyRespond 返回 200 和 key authorization</text>
+</g>
+<g class="message" data-from="W" data-to="A" data-label="轮询授权" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="210" y1="662" x2="492.122" y2="662" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="351.06100000000004" y="652" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">轮询授权</text>
+</g>
+<g class="message" data-from="A" data-to="W" data-label="授权通过" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="492.122" y1="702" x2="210" y2="702" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="351.06100000000004" y="692" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">授权通过</text>
+</g>
+<g class="message" data-from="W" data-to="S" data-label="清理挑战记录" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="210" y1="742" x2="352.122" y2="742" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="281.06100000000004" y="732" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">清理挑战记录</text>
+</g>
+<g class="message" data-from="W" data-to="A" data-label="提交 CSR 并下载证书" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="210" y1="782" x2="492.122" y2="782" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="351.06100000000004" y="772" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">提交 CSR 并下载证书</text>
+</g>
+<g class="message" data-from="A" data-to="W" data-label="返回证书链" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="492.122" y1="822" x2="210" y2="822" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="351.06100000000004" y="812" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">返回证书链</text>
+</g>
+<g class="message" data-from="W" data-to="W" data-label="校验并持久化证书和私钥" data-line-style="solid" data-arrow-head="filled" data-self="true">
+  <polyline points="210,862 240,862 240,882 210,882" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="248" y="872" font-size="11" text-anchor="start" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">校验并持久化证书和私钥</text>
+</g>
+<g class="message" data-from="W" data-to="S" data-label="写入备用槽并切换版本" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="210" y1="932" x2="352.122" y2="932" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="281.06100000000004" y="922" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">写入备用槽并切换版本</text>
+</g>
+<g class="message" data-from="W" data-to="H" data-label="通知版本变化" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="210" y1="972" x2="655.733" y2="972" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="432.8665" y="962" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">通知版本变化</text>
+</g>
+<g class="message" data-from="H" data-to="S" data-label="读取同一版本的证书链和私钥" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="655.733" y1="1012" x2="352.122" y2="1012" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="503.9275" y="1002" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">读取同一版本的证书链和私钥</text>
+</g>
+<g class="message" data-from="H" data-to="H" data-label="发布到本地 TLS 上下文" data-line-style="solid" data-arrow-head="filled" data-self="true">
+  <polyline points="655.733,1052 685.733,1052 685.733,1072 655.733,1072" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="693.733" y="1062" font-size="11" text-anchor="start" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">发布到本地 TLS 上下文</text>
+</g>
+<g class="message" data-from="C" data-to="H" data-label="新建 TCP TLS 或 QUIC 连接" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="813.4699999999999" y1="1122" x2="655.733" y2="1122" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="734.6015" y="1112" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">新建 TCP TLS 或 QUIC 连接</text>
+</g>
+<g class="message" data-from="H" data-to="C" data-label="使用新证书完成握手" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="655.733" y1="1162" x2="813.4699999999999" y2="1162" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="734.6015" y="1152" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">使用新证书完成握手</text>
+</g>
+<g class="actor" data-id="M" data-label="Master" data-type="participant">
+  <rect x="30" y="30" width="80" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="70" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">Master</text>
+</g>
+<g class="actor" data-id="W" data-label="持锁 Worker" data-type="participant">
+  <rect x="154.493" y="30" width="111.01400000000001" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="210" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">持锁 Worker</text>
+</g>
+<g class="actor" data-id="S" data-label="共享内存" data-type="participant">
+  <rect x="305.507" y="30" width="93.22999999999999" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="352.122" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">共享内存</text>
+</g>
+<g class="actor" data-id="A" data-label="ACME CA" data-type="participant">
+  <rect x="446.24800000000005" y="30" width="91.74799999999999" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="492.122" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">ACME CA</text>
+</g>
+<g class="actor" data-id="H" data-label="接收请求的 Worker" data-type="participant">
+  <rect x="577.996" y="30" width="155.474" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="655.733" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">接收请求的 Worker</text>
+</g>
+<g class="actor" data-id="C" data-label="客户端" data-type="participant">
+  <rect x="773.4699999999999" y="30" width="80" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="813.4699999999999" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">客户端</text>
+</g>
+</svg>

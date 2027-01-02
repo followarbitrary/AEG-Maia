@@ -33,14 +33,19 @@ impl Scratch {
     fn unified_example(&self, options: &[&str]) -> Config {
         let source = examples();
         let mut text = std::fs::read_to_string(source.join("maia.toml")).unwrap();
-        for name in options {
-            text = enable_optional(&text, name);
+        let mut http = std::fs::read_to_string(source.join("listeners/http.toml")).unwrap();
+        for &name in options {
+            let file = match name {
+                "COMPRESSION" => &mut http,
+                _ => &mut text,
+            };
+            *file = enable_optional(file, name);
         }
-        // Preserve relative includes while editing only the temporary entry file.
+        // Preserve relative includes while editing only the temporary configuration.
         std::fs::create_dir_all(self.0.join("listeners")).unwrap();
-        for relative in ["listeners/http.toml", "listeners/https.toml"] {
-            std::fs::copy(source.join(relative), self.0.join(relative)).unwrap();
-        }
+        std::fs::write(self.0.join("listeners/http.toml"), http).unwrap();
+        let https = "listeners/https.toml";
+        std::fs::copy(source.join(https), self.0.join(https)).unwrap();
         let entry = self.0.join("maia.toml");
         std::fs::write(&entry, text).unwrap();
         Config::load(entry).unwrap()
@@ -185,6 +190,31 @@ fn unified_example_optional_echo_tables_validate() {
 }
 
 #[test]
+fn unified_example_optional_compression_applies_only_to_the_home_page() {
+    let scratch = Scratch::new();
+    let config = scratch.unified_example(&["COMPRESSION"]);
+    let routes = config.modules["http"]["listeners"][0]["routes"]
+        .as_array()
+        .unwrap();
+    let home = routes
+        .iter()
+        .find(|r| r["path"].as_str() == Some("/"))
+        .unwrap();
+    assert_eq!(home["static_root"].as_str(), Some("html"));
+    assert_eq!(home["compression"]["gzip"].as_bool(), Some(true));
+    assert_eq!(home["compression"]["brotli"].as_bool(), Some(true));
+    assert_eq!(
+        routes
+            .iter()
+            .filter(|r| r.get("compression").is_some())
+            .count(),
+        1
+    );
+    let result = scratch.check(&config);
+    assert!(result.status.success(), "{result:?}");
+}
+
+#[test]
 fn unified_example_appends_optional_routes_to_the_http_include() {
     let scratch = Scratch::new();
     let config = scratch.unified_example(&["PROXY", "UPSTREAM", "BALANCED"]);
@@ -215,7 +245,7 @@ fn check_listener_routes(config: &Config) {
     let http = &listeners[0];
     assert_eq!(http["address"].as_str(), Some("127.0.0.1:8080"));
     assert_eq!(http["tls"].as_bool(), Some(false));
-    assert_eq!(http["routes"].as_array().unwrap().len(), 6);
+    assert_eq!(http["routes"].as_array().unwrap().len(), 7);
     assert_eq!(body(http, "/health"), Some("ok\n"));
     assert_eq!(body(http, "/admin"), None);
 
@@ -228,6 +258,14 @@ fn check_listener_routes(config: &Config) {
     );
     let site = &https["sites"][0];
     assert_eq!(site["server_names"][0].as_str(), Some("localhost"));
+    assert!(https.get("routes").is_none());
+    assert!(
+        site["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|route| route.get("static_root").is_none())
+    );
     assert_eq!(body(site, "/health"), Some("admin\n"));
     assert_eq!(body(site, "/admin"), Some("TLS only\n"));
 }

@@ -2,20 +2,25 @@
 # The router checks exact paths, then the longest prefix, then regexes in order.
 # More route options and examples are in section 6 of ../maia.toml.
 
+# Start from the repository root or deploy html under the working directory.
+# Remove both static routes when serving your own site without the manual.
 [[routes]]
-path = "/"                                  # Match the home page.
-body = "Hello from Maia HTTP!\n"             # Send this UTF-8 text as the response body.
-headers = { "Content-Type" = "text/plain; charset=utf-8" } # Set response headers.
-match_type = "exact"                        # Match the entire literal path by default.
+path = "/"                                  # Serve html/index.html.
+match_type = "exact"                        # Leave all other paths to their own routes.
 method = "GET"                              # Accept GET and implicit HEAD by default.
-status = 200                                # Set the final HTTP status for an inline response.
+static_root = "html"
 
 # BEGIN OPTIONAL COMPRESSION
 # [routes.compression]                      # Compress eligible home page responses.
 # gzip = true                               # Allow gzip when the client accepts it.
 # brotli = true                             # Allow Brotli when the client accepts it.
-# min_length = 0                            # Compress even this small body. The default is 1024 bytes.
+# min_length = 0                            # Allow any nonempty body. The default is 1024 bytes.
 # END OPTIONAL COMPRESSION
+
+[[routes]]
+match_type = "prefix"
+path = "/docs/"                             # Include chapters and their CSS, JS and images.
+static_root = "html"                        # Keep the full path, including docs/.
 
 [[routes]]
 # Health checks use this exact path on port 8080.

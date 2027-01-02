@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 511.86749999999995 710.3" width="511.86749999999995" height="710.3" style="--bg:#f7faff;--fg:#193455;--accent:#255fe8;background:var(--bg)">
+<style>
+
+  text { font-family: 'system-ui', system-ui, sans-serif; }
+  svg {
+    /* Derived from --bg and --fg (overridable via --line, --accent, etc.) */
+    --_text:          var(--fg);
+    --_text-sec:      var(--muted, color-mix(in srgb, var(--fg) 60%, var(--bg)));
+    --_text-muted:    var(--muted, color-mix(in srgb, var(--fg) 40%, var(--bg)));
+    --_text-faint:    color-mix(in srgb, var(--fg) 25%, var(--bg));
+    --_line:          var(--line, color-mix(in srgb, var(--fg) 50%, var(--bg)));
+    --_arrow:         var(--accent, color-mix(in srgb, var(--fg) 85%, var(--bg)));
+    --_node-fill:     var(--surface, color-mix(in srgb, var(--fg) 3%, var(--bg)));
+    --_node-stroke:   var(--border, color-mix(in srgb, var(--fg) 20%, var(--bg)));
+    --_group-fill:    var(--bg);
+    --_group-hdr:     color-mix(in srgb, var(--fg) 5%, var(--bg));
+    --_inner-stroke:  color-mix(in srgb, var(--fg) 12%, var(--bg));
+    --_key-badge:     color-mix(in srgb, var(--fg) 10%, var(--bg));
+  }
+</style>
+<defs>
+  <marker id="arrowhead" markerWidth="8" markerHeight="5" refX="7" refY="2.5" orient="auto">
+    <polygon points="0 0, 8 2.5, 0 5" fill="var(--_arrow)" stroke="var(--_arrow)" stroke-width="0.75" stroke-linejoin="round" />
+  </marker>
+  <marker id="arrowhead-start" markerWidth="8" markerHeight="5" refX="1" refY="2.5" orient="auto-start-reverse">
+    <polygon points="8 0, 0 2.5, 8 5" fill="var(--_arrow)" stroke="var(--_arrow)" stroke-width="0.75" stroke-linejoin="round" />
+  </marker>
+</defs>
+<polyline class="edge" data-from="C" data-to="L" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="358.8299166666667,143.8 358.8299166666667,179.8 313.8010833333333,179.8 313.8010833333333,191.8" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="M" data-to="L" data-style="dotted" data-arrow-start="false" data-arrow-end="true" data-label="持有并按 PID 复制" points="186.36991666666665,58.900000000000006 186.36991666666665,179.8 231.39875,179.8 231.39875,191.8" fill="none" stroke="var(--_line)" stroke-width="1" stroke-dasharray="4 4" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="L" data-to="R" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="直接 recv" points="231.39875,228.70000000000002 231.39875,264.70000000000005 177.97441666666666,264.70000000000005 177.97441666666666,345" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="L" data-to="O" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="直接 recv" points="313.8010833333333,228.70000000000002 313.8010833333333,264.70000000000005 410.3535,264.70000000000005 410.35349999999994,345" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="R" data-to="A" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="本地命中" points="150.72875,381.9 150.72875,417.9000000000001 125.59649999999999,417.9000000000001 125.59649999999999,498.20000000000005" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="O" data-to="B" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="本地命中" points="410.35349999999994,381.9 410.3535,486.20000000000005 392.35766666666666,486.20000000000005 392.35766666666666,498.20000000000005" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="R" data-to="B" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="同代跨进程 · 一次转交" points="205.22008333333332,381.9 205.22008333333332,417.9000000000001 277.5638333333333,417.9000000000001 277.5638333333333,486.20000000000005 324.7753333333333,486.20000000000005 324.7753333333333,498.20000000000005" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="A" data-to="U" data-style="solid" data-arrow-start="true" data-arrow-end="true" data-label="独占 IO" points="125.59649999999999,535.1 125.59649999999999,651.4" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" marker-start="url(#arrowhead-start)" />
+<polyline class="edge" data-from="B" data-to="V" data-style="solid" data-arrow-start="true" data-arrow-end="true" data-label="独占 IO" points="358.5665,535.1 358.56649999999996,651.4" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" marker-start="url(#arrowhead-start)" />
+<g class="edge-label" data-from="M" data-to="L" data-label="持有并按 PID 复制">
+  <rect x="131.36991666666665" y="118.5" width="109.12600000000002" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="185.93291666666667" y="133.65" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">持有并按 PID 复制</text>
+</g>
+<g class="edge-label" data-from="L" data-to="R" data-label="直接 recv">
+  <rect x="144.97441666666666" y="271.70000000000005" width="65.764" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="177.85641666666666" y="286.85" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">直接 recv</text>
+</g>
+<g class="edge-label" data-from="L" data-to="O" data-label="直接 recv">
+  <rect x="377.3535" y="271.70000000000005" width="65.764" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="410.2355" y="286.85" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">直接 recv</text>
+</g>
+<g class="edge-label" data-from="R" data-to="A" data-label="本地命中">
+  <rect x="92.59649999999999" y="424.9000000000001" width="65.17" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="125.1815" y="440.05000000000007" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">本地命中</text>
+</g>
+<g class="edge-label" data-from="O" data-to="B" data-label="本地命中">
+  <rect x="377.3535" y="424.9000000000001" width="65.17" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="409.9385" y="440.05000000000007" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">本地命中</text>
+</g>
+<g class="edge-label" data-from="R" data-to="B" data-label="同代跨进程 · 一次转交">
+  <rect x="210.06383333333335" y="424.9000000000001" width="134.074" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="277.10083333333336" y="440.05000000000007" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">同代跨进程 · 一次转交</text>
+</g>
+<g class="edge-label" data-from="A" data-to="U" data-label="独占 IO">
+  <rect x="99.09649999999999" y="578.1" width="52.696000000000005" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="125.44449999999999" y="593.25" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">独占 IO</text>
+</g>
+<g class="edge-label" data-from="B" data-to="V" data-label="独占 IO">
+  <rect x="332.06649999999996" y="578.1" width="52.696000000000005" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="358.4145" y="593.25" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">独占 IO</text>
+</g>
+<g class="node" data-id="C" data-label="客户端 · 同一 UDP 地址" data-shape="rectangle">
+  <rect x="264.4959166666667" y="106.9" width="188.66799999999995" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="358.8299166666667" y="125.35000000000001" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">客户端 · 同一 UDP 地址</text>
+</g>
+<g class="node" data-id="L" data-label="一个独占绑定的公共监听 socket" data-shape="rectangle">
+  <rect x="148.99641666666668" y="191.8" width="247.20699999999997" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="272.5999166666667" y="210.25" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">一个独占绑定的公共监听 socket</text>
+</g>
+<g class="node" data-id="M" data-label="Master · 独占绑定一次" data-shape="rectangle">
+  <rect x="93.88841666666667" y="22" width="184.96299999999997" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="186.36991666666665" y="40.45" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">Master · 独占绑定一次</text>
+</g>
+<g class="node" data-id="R" data-label="Worker 0 · Receiver" data-shape="rectangle">
+  <rect x="96.23741666666666" y="345" width="163.474" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="177.97441666666666" y="363.45" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">Worker 0 · Receiver</text>
+</g>
+<g class="node" data-id="O" data-label="Worker 1 · Receiver" data-shape="rectangle">
+  <rect x="330.8395" y="345" width="159.028" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="410.3535" y="363.45" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">Worker 1 · Receiver</text>
+</g>
+<g class="node" data-id="A" data-label="Worker 0 · 分片 A 的 Owner" data-shape="rectangle">
+  <rect x="22" y="498.20000000000005" width="207.19299999999998" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="125.59649999999999" y="516.6500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">Worker 0 · 分片 A 的 Owner</text>
+</g>
+<g class="node" data-id="B" data-label="Worker 1 · 分片 B 的 Owner" data-shape="rectangle">
+  <rect x="257.193" y="498.20000000000005" width="202.74699999999999" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="358.56649999999996" y="516.6500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">Worker 1 · 分片 B 的 Owner</text>
+</g>
+<g class="node" data-id="U" data-label="上游 socket U" data-shape="rectangle">
+  <rect x="63.12549999999999" y="651.4" width="124.94200000000001" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="125.59649999999999" y="669.85" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">上游 socket U</text>
+</g>
+<g class="node" data-id="V" data-label="上游 socket V" data-shape="rectangle">
+  <rect x="296.09549999999996" y="651.4" width="124.94200000000001" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="358.56649999999996" y="669.85" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">上游 socket V</text>
+</g>
+</svg>

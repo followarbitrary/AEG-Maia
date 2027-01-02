@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>快速开始与最小配置 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../docs/_static/site.css?v=7cdaec05b99b">
+
+<script defer src="../../docs/_static/site.js?v=2a27a64611d5" data-search-index="../../docs/_static/search.js?v=be48605d94bb"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../"><img alt="" src="../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../">文档首页</a>
+    <a href="../../docs/start/">快速开始</a><a href="../../docs/config/">配置参考</a><a href="../../docs/reports/">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../docs/">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../docs/"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../docs/http/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../docs/http/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a><div class="m-sub"><a href="../../docs/http/" aria-current="page">快速开始与最小配置</a><a href="../../docs/http/architecture/">架构、请求与换代</a><a href="../../docs/http/sites/">监听与虚拟主机</a><a href="../../docs/http/http2/">HTTP/1 与 HTTP/2</a><a href="../../docs/http/http3/">HTTP/3 与连接迁移</a><a href="../../docs/http/quic/">QUIC 多 Worker 分流</a><a href="../../docs/http/routes/">路由与响应头</a><a href="../../docs/http/limits/">限额、超时与容量</a><a href="../../docs/http/access/">可信代理与访问日志</a><a href="../../docs/http/proxy-protocol/">PROXY protocol</a><a href="../../docs/http/phases/">九阶段执行引擎</a><a href="../../docs/http/pipeline/">阶段扩展与排空</a><a href="../../docs/http/handler/">Handler 与流式传输</a><a href="../../docs/http/compression/">压缩与预压缩</a><a href="../../docs/http/cache/">路由响应缓存</a><a href="../../docs/http/static/">静态文件服务</a><a href="../../docs/http/fastcgi/">FastCGI 与 PHP-FPM</a><a href="../../docs/http/proxy/">反向代理</a><a href="../../docs/http/upstreams/">上游组与健康检查</a><a href="../../docs/http/upstream-tls/">上游 TLS 与转发</a><a href="../../docs/http/grpc/">gRPC 反向代理</a><a href="../../docs/http/pool/">上游超时与连接池</a><a href="../../docs/http/websocket/">WebSocket 服务与代理</a><a href="../../docs/http/verify/">验证与排查</a></div>
+<a href="../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../docs/">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>HTTP 服务</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../docs/http/" aria-current="page">快速开始与最小配置</a><a href="../../docs/http/architecture/">架构、请求与换代</a><a href="../../docs/http/sites/">监听与虚拟主机</a><a href="../../docs/http/http2/">HTTP/1 与 HTTP/2</a><a href="../../docs/http/http3/">HTTP/3 与连接迁移</a><a href="../../docs/http/quic/">QUIC 多 Worker 分流</a><a href="../../docs/http/routes/">路由与响应头</a><a href="../../docs/http/limits/">限额、超时与容量</a><a href="../../docs/http/access/">可信代理与访问日志</a><a href="../../docs/http/proxy-protocol/">PROXY protocol</a><a href="../../docs/http/phases/">九阶段执行引擎</a><a href="../../docs/http/pipeline/">阶段扩展与排空</a><a href="../../docs/http/handler/">Handler 与流式传输</a><a href="../../docs/http/compression/">压缩与预压缩</a><a href="../../docs/http/cache/">路由响应缓存</a><a href="../../docs/http/static/">静态文件服务</a><a href="../../docs/http/fastcgi/">FastCGI 与 PHP-FPM</a><a href="../../docs/http/proxy/">反向代理</a><a href="../../docs/http/upstreams/">上游组与健康检查</a><a href="../../docs/http/upstream-tls/">上游 TLS 与转发</a><a href="../../docs/http/grpc/">gRPC 反向代理</a><a href="../../docs/http/pool/">上游超时与连接池</a><a href="../../docs/http/websocket/">WebSocket 服务与代理</a><a href="../../docs/http/verify/">验证与排查</a></details>
+    <article data-page="http" class="m-prose"><h1>HTTP 服务</h1><p class="m-intro-text">配置协议和站点，处理请求，提供静态内容或连接上游服务。</p><p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/Cargo.toml"><code>maia-module-http</code></a> 在同一个服务实例中支持 HTTP/1.0、HTTP/1.1、HTTP/2 和 HTTP/3。它按监听和请求主机选择站点，再把各协议的请求交给该站点的路由和处理器，可以直接返回内容、提供静态文件、连接 FastCGI 应用、反向代理或建立 WebSocket 会话。<a href="../../docs/core/#core-架构">Core</a> 负责进程、监听和通用传输，HTTP 模块负责协议、站点与请求策略。</p>
+<p><a href="#快速开始">快速开始</a> · <a href="../../docs/http/architecture/#模块架构">模块架构</a> · <a href="../../docs/http/architecture/#请求处理流程">请求处理流程</a> · <a href="../../docs/http/architecture/#换代与排空">换代与排空</a> · <a href="../../docs/http/verify/#验证与排查">验证与排查</a> · <a href="../../docs/">文档目录</a></p>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>配置任务</th>
+<th>参考</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>选择传输和站点</td>
+<td><a href="../../docs/http/sites/#按监听配置协议和-tls">按监听配置协议和 TLS</a> · <a href="../../docs/http/sites/#按监听配置独立路由">按监听配置独立路由</a> · <a href="../../docs/http/sites/#多协议共存与-alpn">多协议与 ALPN</a> · <a href="../../docs/http/http2/#http1-传输与限制">HTTP/1</a> · <a href="../../docs/http/http2/#启用-http2">HTTP/2</a> · <a href="../../docs/http/http3/#启用-http3">HTTP/3</a> · <a href="../../docs/http/sites/#虚拟主机与独立站点">双站点</a> · <a href="../../docs/tls/">证书与 SNI</a></td>
+</tr>
+<tr>
+<td>处理请求</td>
+<td><a href="../../docs/http/routes/#路由与运行限制">路由规则</a> · <a href="../../docs/http/routes/#客户端响应头">客户端响应头</a> · <a href="../../docs/http/phases/">阶段扩展</a> · <a href="../../docs/http/handler/#自定义-handler-和流式传输">Handler 与流式传输</a> · <a href="../../docs/http/compression/#动态压缩与预压缩文件">响应压缩</a> · <a href="../../docs/http/cache/#路由响应缓存">响应缓存</a> · <a href="../../docs/http/static/#静态文件服务">静态文件</a></td>
+</tr>
+<tr>
+<td>连接上游</td>
+<td><a href="../../docs/http/fastcgi/#fastcgi-与-php-fpm">FastCGI 与 PHP-FPM</a> · <a href="../../docs/http/proxy/#反向代理">反向代理</a> · <a href="../../docs/http/proxy/#路由级代理配置">路由级代理配置</a> · <a href="../../docs/http/upstream-tls/#请求与响应转发">全双工与 trailers</a> · <a href="../../docs/http/grpc/#grpc-反向代理">gRPC</a> · <a href="../../docs/http/upstreams/#命名上游组">命名组</a> · <a href="../../docs/http/upstreams/#负载均衡和健康检查">负载均衡和健康检查</a> · <a href="../../docs/http/upstream-tls/#上游-tls">上游 TLS</a> · <a href="../../docs/http/pool/#上游连接池">连接池</a></td>
+</tr>
+<tr>
+<td>建立双向会话</td>
+<td><a href="../../docs/http/websocket/#websocket-服务端">WebSocket 服务端</a> · <a href="../../docs/http/websocket/#websocket-反向代理">WebSocket 反向代理</a></td>
+</tr>
+<tr>
+<td>部署与观测</td>
+<td><a href="../../docs/http/limits/#http-资源限额与超时">资源限额与超时</a> · <a href="../../docs/http/limits/#http-容量规划">容量规划</a> · <a href="../../docs/http/access/#可信入口代理与共享-nat-出口">可信代理和 NAT</a> · <a href="../../docs/http/access/#访问日志与请求-id">访问日志</a></td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="快速开始">快速开始</h2>
+<p>以下 Linux 命令使用 <a href="../../docs/config/plans/#buildshttp-onlytoml">HTTP-only 计划</a>，从<strong>仓库根目录</strong>执行。Windows 可用<a href="../../docs/start/#windows-快速开始">默认装配与 PowerShell 命令</a>。<a href="../../docs/config/maia/">主配置</a>在 <code>127.0.0.1:8080</code> 提供明文 HTTP/1，无需证书或上游。</p>
+<p>若已启动根 README 的默认示例，直接执行下面的 <code>curl</code> 请求即可。此时停止、重载和切换配置都使用原来的 <code>default</code> 程序，跳过 <code>http-only</code> 的构建和启动。</p>
+<pre data-lang="sh"><code>cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/http-only.toml --output-dir target/assembled/http-only --release
+maia=./target/assembled/http-only/target/release/aeg-maia
+<span class="hljs-string">&quot;<span class="hljs-variable">$maia</span>&quot;</span> check -c examples/maia.toml
+<span class="hljs-string">&quot;<span class="hljs-variable">$maia</span>&quot;</span> run -c examples/maia.toml</code></pre>
+<p><code>check</code> 成功打印 <code>ok</code>，<code>run</code> 在前台运行。另开终端验证精确、前缀和正则路由。</p>
+<pre data-lang="sh"><code>curl -I http://127.0.0.1:8080/              <span class="hljs-comment"># 200，手册首页，Content-Type 为 text/html</span>
+curl -i http://127.0.0.1:8080/health        <span class="hljs-comment"># 200，正文 ok，带 X-Request-Id</span>
+curl -i http://127.0.0.1:8080/users/42      <span class="hljs-comment"># 200，正文 matched users</span>
+curl -i http://127.0.0.1:8080/items/42      <span class="hljs-comment"># 200，正文 matched a numeric item</span>
+curl -i -X POST http://127.0.0.1:8080/health <span class="hljs-comment"># 405，带 Allow</span></code></pre>
+<p>使用本页装配时，执行 <code>./target/assembled/http-only/target/release/aeg-maia -s stop</code> 停止服务。使用默认装配时，按<a href="../../docs/start/#构建与运行">根文档</a>停止服务。</p>
+<p>推荐在主配置中集中声明监听，按监听拆分路由。修改子文件后，仍用 <code>-c examples/maia.toml</code> 检查整套配置。服务运行中可以用 <a href="../../docs/ops/reload/#按配置变化重载"><code>-s reload-if-changed</code></a> 加载修改。</p>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>文件</th>
+<th>配置内容</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="../../docs/config/maia/">maia.toml</a></td>
+<td>进程、定时器、日志和 HTTP 模块选项。每个 <code>[[modules.http.listeners]]</code> 指定地址、协议、TLS 和要导入的文件。</td>
+</tr>
+<tr>
+<td><a href="../../docs/config/http/">listeners/http.toml</a></td>
+<td>8080 监听的七条 <code>[[routes]]</code>。精确路径 <code>/</code> 为手册首页，<code>/docs/</code> 前缀提供章节和静态资源，<code>/health</code> 返回 <code>ok</code>。</td>
+</tr>
+<tr>
+<td><a href="../../docs/config/https/">listeners/https.toml</a></td>
+<td>启用 <code>OPTIONAL TLS</code> 后，8443 监听使用 <code>[[sites]]</code> 和 <code>[[sites.routes]]</code> 为 <code>localhost</code> 提供 <code>/health</code> 和 <code>/admin</code>。</td>
+</tr>
+</tbody>
+</table></div>
+<p>手册使用<a href="../../docs/http/static/#静态文件服务">静态文件服务</a>，<code>static_root = &quot;html&quot;</code> 相对于启动工作目录解析。浏览器打开 <a href="../../">手册首页</a> 或 <a href="../../docs/http/">HTTP 章节</a>。目录链接保留末尾的斜杠，裸路径 <code>/docs</code> 不匹配。部署自己的站点时，替换首页路由并移除 <code>/docs/</code> 路由即可。模块不会向自定义监听或空路由表自动注入手册。</p>
+<p>下文的独立示例常用 <code>[[modules.http.routes]]</code> 声明模块顶层路由。将这些路由添加到 8080 时，在 <code>listeners/http.toml</code> 中写 <code>[[routes]]</code>。添加到 8443 的 <code>localhost</code> 站点时，在该站点下写 <code>[[sites.routes]]</code>。更多用法见<a href="../../docs/config/">配置示例</a>。</p>
+<h3 id="最小配置">最小配置</h3>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/module.toml">模块清单</a>指定的<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/lib.rs">注册入口</a>加入一个 <code>http</code> 实例，<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/config.rs">默认配置</a>没有监听。将下面的内容保存为 <code>target/http-min.toml</code>，把 <code>check</code> 和 <code>run</code> 的 <code>-c</code> 参数改成这个路径。它只提供 <code>/health</code> 和 <code>/json</code> 两条路由。只需在 HTTP 模块中声明监听。即使同时编入 Echo，两个 Echo 实例默认也不会开启端口。</p>
+<pre data-lang="toml"><code><span class="hljs-section">[modules.http]</span>
+<span class="hljs-attr">listen</span> = [{ address = <span class="hljs-string">&quot;127.0.0.1:8080&quot;</span> }]
+<span class="hljs-attr">allowed_hosts</span> = [<span class="hljs-string">&quot;localhost&quot;</span>, <span class="hljs-string">&quot;127.0.0.1&quot;</span>, <span class="hljs-string">&quot;api.example.com&quot;</span>]
+
+<span class="hljs-section">[[modules.http.routes]]</span>
+<span class="hljs-attr">path</span> = <span class="hljs-string">&quot;/health&quot;</span>
+<span class="hljs-attr">method</span> = <span class="hljs-string">&quot;GET&quot;</span>
+<span class="hljs-attr">status</span> = <span class="hljs-number">200</span>
+<span class="hljs-attr">body</span> = <span class="hljs-string">&quot;ok\n&quot;</span>
+<span class="hljs-attr">headers</span> = { <span class="hljs-string">&quot;Content-Type&quot;</span> = <span class="hljs-string">&quot;text/plain; charset=utf-8&quot;</span> }
+
+<span class="hljs-section">[[modules.http.routes]]</span>
+<span class="hljs-attr">path</span> = <span class="hljs-string">&quot;/json&quot;</span>
+<span class="hljs-attr">body</span> = <span class="hljs-string">&#x27;{&quot;ok&quot;:true}&#x27;</span>
+<span class="hljs-attr">headers</span> = { <span class="hljs-string">&quot;Content-Type&quot;</span> = <span class="hljs-string">&quot;application/json&quot;</span> }</code></pre>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/README.md">modules/http/README.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../docs/core/protocols/"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>Core 与业务协议</a>
+    <a href="../../docs/http/architecture/">架构、请求与换代<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#快速开始">快速开始</a><a href="#最小配置">最小配置</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../docs/license/">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

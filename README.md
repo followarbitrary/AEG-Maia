@@ -1,5 +1,7 @@
 # AEG Maia
 
+<img src="assets/maia.svg" alt="AEG Maia" width="80" height="80" align="right">
+
 AEG Maia 是面向 Linux 和 Windows 的 Rust 多进程运行时。单线程 master 管理配置、监听和进程换代，worker 在各自的事件循环中处理连接。可以直接装配 [HTTP 服务](modules/http/README.md) 或 [Stream TCP/UDP 四层代理](modules/stream/README.md)，也可以参考 [Echo](modules/echo/src/lib.rs) 接入自己的协议。
 
 本项目采用 [MITNC-1.0（MIT + NO CLAUDE）](LICENSE) 许可证。第 2 条明确排除 Anthropic 及该条定义的相关方。其他用户可在遵守许可条款的前提下使用、修改、分发和商用本项目。
@@ -24,6 +26,8 @@ AEG Maia 是面向 Linux 和 Windows 的 Rust 多进程运行时。单线程 mas
 为减小 `target` 占用，[Cargo 配置](.cargo/config.toml) 默认关闭开发构建和测试的增量编译与调试信息，保留调试断言和溢出检查。`release` 构建不受影响。修改代码后重新编译可能更慢，可临时设置环境变量 `CARGO_INCREMENTAL=1` 恢复增量编译。需要源码级调试时，运行 `cargo --config profile.dev.debug=2 test`。
 
 Linux 和 Windows 都用 [examples/maia.toml](examples/maia.toml) 作为主配置，默认在 `127.0.0.1:8080` 提供明文 HTTP/1。主配置声明运行时选项和监听地址，每个监听通过 [`include`](#用-include-拆分配置) 加载自己的路由。默认启用 [HTTP 路由](examples/listeners/http.toml)，按 [TLS 说明](docs/tls.md#装配与运行)启用 8443 后，还可访问 [HTTPS 站点](examples/listeners/https.toml)。
+
+启动后打开 [AEG Maia 使用手册](http://127.0.0.1:8080/)，从[文档目录](http://127.0.0.1:8080/docs/)进入各章节。`/health` 仍返回 `ok`。示例从启动工作目录读取 [html](html/)，随应用部署时请保留该目录和 `examples/` 的相对位置。页面已经生成，运行时无需 Node.js 或外网。手册更新和独立打包见[生成说明](tools/handbook/README.md)。
 
 ### Linux 快速开始
 
@@ -440,7 +444,8 @@ sequenceDiagram
         Note over M: 全员按时激活，提交新代
         M->>Old: 收回 UDP 接收权，发送 Quit
         Old-->>M: 停止接收新连接，报告 Quiesced
-        M->>New: 可用 UdpGrant 先授予已交接队列，全部就绪后授予 UdpOwnership
+        M->>New: 可用 UdpGrant 先授予已交接队列
+        M->>New: 全部就绪后授予 UdpOwnership
         Note over Old: 排空请求，停止模块
         Note over Old,M: master 确认旧进程退出后回收资源
     else 提交前启动失败或超时

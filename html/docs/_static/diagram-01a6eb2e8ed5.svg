@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 418.33000000000004 650" width="418.33000000000004" height="650" style="--bg:#f7faff;--fg:#193455;--accent:#255fe8;background:var(--bg)">
+<style>
+
+  text { font-family: 'system-ui', system-ui, sans-serif; }
+  svg {
+    /* Derived from --bg and --fg (overridable via --line, --accent, etc.) */
+    --_text:          var(--fg);
+    --_text-sec:      var(--muted, color-mix(in srgb, var(--fg) 60%, var(--bg)));
+    --_text-muted:    var(--muted, color-mix(in srgb, var(--fg) 40%, var(--bg)));
+    --_text-faint:    color-mix(in srgb, var(--fg) 25%, var(--bg));
+    --_line:          var(--line, color-mix(in srgb, var(--fg) 50%, var(--bg)));
+    --_arrow:         var(--accent, color-mix(in srgb, var(--fg) 85%, var(--bg)));
+    --_node-fill:     var(--surface, color-mix(in srgb, var(--fg) 3%, var(--bg)));
+    --_node-stroke:   var(--border, color-mix(in srgb, var(--fg) 20%, var(--bg)));
+    --_group-fill:    var(--bg);
+    --_group-hdr:     color-mix(in srgb, var(--fg) 5%, var(--bg));
+    --_inner-stroke:  color-mix(in srgb, var(--fg) 12%, var(--bg));
+    --_key-badge:     color-mix(in srgb, var(--fg) 10%, var(--bg));
+  }
+</style>
+<defs>
+  <marker id="seq-arrow" markerWidth="8" markerHeight="5" refX="8" refY="2.5" orient="auto-start-reverse">
+    <polygon points="0 0, 8 2.5, 0 5" fill="var(--_arrow)" />
+  </marker>
+  <marker id="seq-arrow-open" markerWidth="8" markerHeight="5" refX="8" refY="2.5" orient="auto-start-reverse">
+    <polyline points="0 0, 8 2.5, 0 5" fill="none" stroke="var(--_arrow)" stroke-width="1" />
+  </marker>
+</defs>
+<line class="lifeline" data-actor="W" x1="70" y1="70" x2="70" y2="620" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<line class="lifeline" data-actor="M" x1="210" y1="70" x2="210" y2="620" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<g class="message" data-from="W" data-to="M" data-label="Request · 请求重装 q4" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="70" y1="90" x2="210" y2="90" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="140" y="80" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Request · 请求重装 q4</text>
+</g>
+<g class="message" data-from="M" data-to="M" data-label="核对分区归属并预留端点" data-line-style="solid" data-arrow-head="filled" data-self="true">
+  <polyline points="210,130 240,130 240,150 210,150" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="248" y="140" font-size="11" text-anchor="start" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">核对分区归属并预留端点</text>
+</g>
+<g class="message" data-from="M" data-to="W" data-label="Stop" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="210" y1="200" x2="70" y2="200" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="140" y="190" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Stop</text>
+</g>
+<g class="message" data-from="W" data-to="W" data-label="隔离 q4 入口，结清待办，解除本地引用" data-line-style="solid" data-arrow-head="filled" data-self="true">
+  <polyline points="70,240 100,240 100,260 70,260" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="108" y="250" font-size="11" text-anchor="start" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">隔离 q4 入口，结清待办，解除本地引用</text>
+</g>
+<g class="message" data-from="W" data-to="M" data-label="Stopped" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="70" y1="310" x2="210" y2="310" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="140" y="300" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Stopped</text>
+</g>
+<g class="message" data-from="M" data-to="W" data-label="仅为 q4 安装已登记的上游套接字" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="210" y1="350" x2="70" y2="350" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="140" y="340" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">仅为 q4 安装已登记的上游套接字</text>
+</g>
+<g class="message" data-from="M" data-to="W" data-label="Seal" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="210" y1="390" x2="70" y2="390" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="140" y="380" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Seal</text>
+</g>
+<g class="message" data-from="W" data-to="M" data-label="Prepared" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="70" y1="430" x2="210" y2="430" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="140" y="420" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Prepared</text>
+</g>
+<g class="message" data-from="M" data-to="W" data-label="Grant" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="210" y1="470" x2="70" y2="470" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="140" y="460" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Grant</text>
+</g>
+<g class="message" data-from="W" data-to="W" data-label="恢复 q4，探测就绪事件" data-line-style="solid" data-arrow-head="filled" data-self="true">
+  <polyline points="70,510 100,510 100,530 70,530" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="108" y="520" font-size="11" text-anchor="start" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">恢复 q4，探测就绪事件</text>
+</g>
+<g class="message" data-from="W" data-to="M" data-label="Covered" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="70" y1="580" x2="210" y2="580" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="140" y="570" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Covered</text>
+</g>
+<g class="actor" data-id="W" data-label="Worker" data-type="participant">
+  <rect x="30" y="30" width="80" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="70" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">Worker</text>
+</g>
+<g class="actor" data-id="M" data-label="Master" data-type="participant">
+  <rect x="170" y="30" width="80" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="210" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">Master</text>
+</g>
+</svg>

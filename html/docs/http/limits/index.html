@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>限额、超时与容量 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=7cdaec05b99b">
+
+<script defer src="../../../docs/_static/site.js?v=2a27a64611d5" data-search-index="../../../docs/_static/search.js?v=be48605d94bb"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/">快速开始</a><a href="../../../docs/config/">配置参考</a><a href="../../../docs/reports/">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a><div class="m-sub"><a href="../../../docs/http/">快速开始与最小配置</a><a href="../../../docs/http/architecture/">架构、请求与换代</a><a href="../../../docs/http/sites/">监听与虚拟主机</a><a href="../../../docs/http/http2/">HTTP/1 与 HTTP/2</a><a href="../../../docs/http/http3/">HTTP/3 与连接迁移</a><a href="../../../docs/http/quic/">QUIC 多 Worker 分流</a><a href="../../../docs/http/routes/">路由与响应头</a><a href="../../../docs/http/limits/" aria-current="page">限额、超时与容量</a><a href="../../../docs/http/access/">可信代理与访问日志</a><a href="../../../docs/http/proxy-protocol/">PROXY protocol</a><a href="../../../docs/http/phases/">九阶段执行引擎</a><a href="../../../docs/http/pipeline/">阶段扩展与排空</a><a href="../../../docs/http/handler/">Handler 与流式传输</a><a href="../../../docs/http/compression/">压缩与预压缩</a><a href="../../../docs/http/cache/">路由响应缓存</a><a href="../../../docs/http/static/">静态文件服务</a><a href="../../../docs/http/fastcgi/">FastCGI 与 PHP-FPM</a><a href="../../../docs/http/proxy/">反向代理</a><a href="../../../docs/http/upstreams/">上游组与健康检查</a><a href="../../../docs/http/upstream-tls/">上游 TLS 与转发</a><a href="../../../docs/http/grpc/">gRPC 反向代理</a><a href="../../../docs/http/pool/">上游超时与连接池</a><a href="../../../docs/http/websocket/">WebSocket 服务与代理</a><a href="../../../docs/http/verify/">验证与排查</a></div>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/http/">HTTP 服务</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>限额、超时与容量</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/http/">快速开始与最小配置</a><a href="../../../docs/http/architecture/">架构、请求与换代</a><a href="../../../docs/http/sites/">监听与虚拟主机</a><a href="../../../docs/http/http2/">HTTP/1 与 HTTP/2</a><a href="../../../docs/http/http3/">HTTP/3 与连接迁移</a><a href="../../../docs/http/quic/">QUIC 多 Worker 分流</a><a href="../../../docs/http/routes/">路由与响应头</a><a href="../../../docs/http/limits/" aria-current="page">限额、超时与容量</a><a href="../../../docs/http/access/">可信代理与访问日志</a><a href="../../../docs/http/proxy-protocol/">PROXY protocol</a><a href="../../../docs/http/phases/">九阶段执行引擎</a><a href="../../../docs/http/pipeline/">阶段扩展与排空</a><a href="../../../docs/http/handler/">Handler 与流式传输</a><a href="../../../docs/http/compression/">压缩与预压缩</a><a href="../../../docs/http/cache/">路由响应缓存</a><a href="../../../docs/http/static/">静态文件服务</a><a href="../../../docs/http/fastcgi/">FastCGI 与 PHP-FPM</a><a href="../../../docs/http/proxy/">反向代理</a><a href="../../../docs/http/upstreams/">上游组与健康检查</a><a href="../../../docs/http/upstream-tls/">上游 TLS 与转发</a><a href="../../../docs/http/grpc/">gRPC 反向代理</a><a href="../../../docs/http/pool/">上游超时与连接池</a><a href="../../../docs/http/websocket/">WebSocket 服务与代理</a><a href="../../../docs/http/verify/">验证与排查</a></details>
+    <article data-page="http" class="m-prose"><h1>限额、超时与容量</h1><h2 id="http-资源限额与超时">HTTP 资源限额与超时</h2>
+<ul>
+<li><strong>共用映射的所有 HTTP 监听和 worker 共用 TCP 与 QUIC 连接总数、IP 配额和缓冲预算</strong>，包括补拉进程和正在排空的旧代。默认 <code>max_connections = 1024</code>，配置 4 个 worker 也只接纳 1024 条连接。任何 worker 都可使用空闲名额。曾按 worker 数拆分限额的部署，请按整个实例的目标配置总连接数、单 IP 限额和缓冲预算。</li>
+<li>reload 可调整上述限额和 worker 数量。新 worker 按新配置检查所有代的实际占用，旧 worker 按原配置完成在途请求。下调限额本身不会强制断开在途连接。HTTP/3 的在途连接也继续计费。比如旧代还占用 80 条连接时将上限调到 64，新代要等总数降到 63 才能再接纳一条。提高 <code>max_connections</code> 或 <code>max_concurrent_streams</code> 前请核对<a href="#http-容量规划">共享区容量</a>。</li>
+<li><code>max_header_bytes</code> 默认 16384，最多 64 个普通头字段。<code>max_body_bytes</code> 默认 65536，<code>idle_timeout_ms</code> 默认 15000。单条配置路由的内联正文最多 64 KiB；自定义响应头最多 59 项、15872 字节，开启<a href="../../../docs/http/compression/#动态压缩与预压缩文件">响应压缩</a>后最多 57 项、15808 字节，<a href="../../../docs/http/static/#静态文件服务">静态文件路由</a>还需给范围和校验字段留出位置。最终响应头总计最多 64 项、16 KiB；配置总大小仍受二进制控制快照256KiB上限约束。系统按协议生成正文长度、传输编码、连接控制和请求 ID 字段，配置不得覆写帧边界或逐跳头。</li>
+<li><code>max_connections_per_ip</code> 默认 64，设为 0 关闭默认单 IP 限制。接收连接时超出总数或直连 IP 限制，只有单独启用明文 HTTP/1 的监听才尝试一次非阻塞 503 后关闭。明文混合监听、明文 HTTP/2 和尚未完成 TLS 握手的 TCP 连接直接关闭，HTTP/3 丢弃新连接的 Initial 包。同一映射下每秒最多写一条 HTTP 接入拒绝告警，后续拒绝计数合并到下一条告警。QUIC 按批累计本地连接上限与共享准入拒绝的尝试次数，重试会重复计数。详见<a href="../../../docs/http/access/#可信入口代理与共享-nat-出口">可信入口代理与共享 NAT 出口</a>。</li>
+<li><code>max_buffer_bytes</code> 默认 67108864（64 MiB），限制共用映射的所有 worker 跨轮保留的 HTTP 输入、解析和输出缓冲总容量。<a href="../../../docs/http/http3/#启用-http3">HTTP/3</a> 的 QUIC 缓冲和首条 ClientHello 也计入该预算。若旧代占用已超过新预算，新代可用额度为 0。预算不覆盖<a href="../../../docs/http/cache/#路由响应缓存">路由响应缓存</a>、内核套接字、QUIC 服务端固定收包槽、TLS 库的内部状态、日志、业务对象和单轮临时分配，进程 RSS 可能更高。</li>
+<li>当 <code>max_buffer_bytes / max_connections</code> 至少为 32 KiB 时，允许按以下规则预扣或复用额度。预扣会占用真实共享额度，用量清零或连接关闭时归还。较小预算下按实际容量记账。
+<ul>
+<li>HTTP/1 可复用已登记的不超过 512 B 的额度。混合 TCP 监听在选定 HTTP/1 后才启用复用。仅启用 HTTP/1 的 TCP 监听接入可信代理时，可以在登记连接的同时预扣 512 B，前提是扣款后仍有至少一半预算可用。单代配置下这部分预留最多占总预算的 1/64。更大的缓冲缩小时，可信代理连接可在已有扣款内保留 512 B，直到用量清零。符合下述静态文件预扣条件时只扣一份。</li>
+<li>仅启用明文 HTTP/1 且任一路由配置了静态文件服务时，接入时可在同一把锁内为每个连接登记 2 KiB 可复用额度，前提是计费后仍有至少一半预算可用。默认路由和各虚拟主机的连接都适用，单代配置下这部分预留最多占总预算的 1/16。</li>
+<li>HTTP/2 在分配流槽时可预扣 512 B，QUIC 连接在缓冲增长时可额外预扣 4 KiB。两者都要求预扣后至少留出 8 KiB 的共享写入空间。</li>
+<li>HTTP/2 短请求可复用首次预扣。增额成功或缩容时无法确认共享余量至少为 8 KiB，就恢复按实际用量记账。QUIC 缩容时若检测到共享余量不足 8 KiB，按实际用量归还。否则，连接内闲置额度超过 8 KiB 时只保留 4 KiB。</li>
+</ul>
+</li>
+<li>HTTP/1 超预算时尽力返回 503 并关闭。内置 HTTP/1 反代分块响应的解码缓冲起始为 1 KiB 或与响应头一同读入的剩余字节数，取较大值。较长的元数据行先申请额度再扩容，最多 8 KiB。已经发出响应头后若额度不足则终止传输。</li>
+<li>HTTP/1 每个工作线程最多保留四个上游请求缓冲、一个定长响应预读缓冲和一个下游响应缓冲，每个最多 2 KiB。只有容量与本次申请完全一致时才复用，在用缓冲仍按实际容量计费。短响应头最多复用四个字段，旧内容先清空，名称和值分别最多保留 128 字节的空间。</li>
+<li>FastCGI 共用上述小请求缓冲，每个工作线程还可保留一个 8 KiB 的响应读取缓冲和一个上限为 16 KiB 的上传缓冲。空闲时这两块缓冲不计入 <code>max_buffer_bytes</code>，在用时按实际容量计费。只有上传缓冲容量与本次申请完全一致时才会复用。</li>
+<li>Windows HTTP/1 反代可直接接管超过 4 KiB 的定长响应预读正文。较短的部分预读正文交给读取器消费，释放后即归还额度。HTTP、QUIC 连接表及轮询数组容量达到 64 且占用持续两秒不超过四分之一时，worker 会尝试缩容。进程将内存归还给系统的时机还取决于分配器。</li>
+<li>Linux 和 Windows 的 HTTP/1 定长上传在请求头解析完成、上游允许继续接收后，可以从接收块直接交给转发器。流水线请求仍由解析器处理。两端都是明文的内置反代在上一批写完后可将后续单批增至 24 KiB，受剩余正文长度、可用缓冲和每轮 32 KiB 读写总限额约束。首批、TLS 和分块编码仍按最多 8 KiB 读取。Windows 每个读线程复用 24 KiB 接收块，另可缓存一块已发完的 24 KiB 上传缓冲。短写时待发块仍归连接持有并计费。</li>
+<li>HTTP/2 每条连接固定预留 16 KiB，其中 8 KiB 用于 HPACK 收发两张动态表，8 KiB 用于可复用发送缓冲。输入缓冲、头部块分片、排队的 DATA 以及动态表和发送缓冲超出预留的部分按实际容量另计。自定义处理器的 <code>Reply::Buffered</code> 正文按每流保留的完整长度计入，内置路由共享的内联正文无需逐流重复计费。每流定长正文的读取空间按正文长度和 8 KiB 的较小值预留，未知长度按 8 KiB 预留。连接预留失败时关闭连接，单流缓冲不足时尽力向该流返回 503。</li>
+<li>HTTP/2 的 <code>check</code> 为一条连接、完整接收窗口、头部块、帧和小响应留出空间，要求 <code>max_buffer_bytes</code> 至少为 <code>107016 + max(max_header_bytes, 16384)</code> 字节。默认头部上限下最低为 123,400 字节。</li>
+<li>每个请求从首字节开始计时。<code>header_timeout_ms</code> 默认 5000，<code>body_timeout_ms</code> 默认 30000，后者包含读头耗时。读写进展只刷新空闲计时，不推迟绝对期限。HTTP/1 和 HTTP/2 的头部和请求体分别经过 <code>min_read_grace_ms</code>（默认 2000）后检查平均速率。<code>min_read_bytes_per_sec</code> 默认 128，设为 0 仅停用速率检查。chunked 请求体只计实体字节。HTTP/3 只检查正文读取速率。HTTP/1 请求未收完就超时或速率过低时返回 408 并关闭。HTTP/2 每个流独立计时。流或连接的接收窗口耗尽时，暂停受影响流的正文最低读速率计时，窗口更新刷出或对端已使用新额度时恢复。与上游等待重叠的时间只扣除一次。空闲和绝对期限仍生效。上传超时可单独向该流返回 408，连接前言、帧或头部块接收超时会关闭连接。</li>
+<li>每个响应从入队所在轮次开始计时，<code>write_timeout_ms</code>（默认 30000）涵盖错误响应和 TLS 刷写。经过 <code>min_write_grace_ms</code>（默认 2000）后，检查本次响应的平均发送速率。<code>min_write_bytes_per_sec</code> 默认 128，设为 0 只停用速率检查。两个时间配置均接受 1 到 86400000 毫秒。HTTP/3 按流检查生成的正文速率。HTTP/1 和 HTTP/2 按实际写入套接字的字节计数，HTTPS 包括 TLS 记录开销，接收数据和排队的明文不算发送进展。HTTP/2 还按流检查 DATA 发送进度，单流超时可重置该流。连接写入超时或速率过低时直接关闭连接。异步读取器在等待上游或磁盘数据时暂停最低写速率计时。客户端写阻塞、TLS 刷写和等待流控窗口期间已有数据可发送时仍检查写速率。详见<a href="../../../docs/http/pool/#上游响应超时">上游响应超时</a>。</li>
+<li>Linux worker 在同一个 epoll 上等待控制、监听、已连接 TCP 和后台唤醒事件。已连接 TCP 使用边沿触发（ET）。HTTP/1 和 HTTP/2 在 worker 私有的分页连接池内复用槽位，使用代数校验迟到事件。普通网络事件保持 epoll 返回顺序，直接交给 HTTP，不再进入就绪队列排序。同一批内的上下游事件命中同一连接时合并处理。每次等待的事件数上限由 <code>process.network_event_batch</code> 控制，默认 512。控制、监听和 UDP 保留各自的处理预算和触发方式。</li>
+<li>定时器、异步完成、排空和预算耗尽后的续跑仍使用独立队列，每轮最多处理 64 项，达到 1 ms 后在两条连接之间让出。首项保证推进，单次回调耗时可能超过预算。自定义 TCP 模块应读写至 <code>WouldBlock</code>，提前让出时必须主动续跑。Windows 沿用原生等待机制。</li>
+<li>HTTP/1 和 HTTP/2 每条连接按 32 KiB 的 I/O 预算推进。文件线程上的原生发送单独按批次限制。每轮每连接 HTTP/1 最多处理 4 个请求。HTTP/2 最多解析 64 帧（其中 HEADERS 最多 4 帧），轮流推进最多 8 个就绪或超时的流。发送窗口恢复后，优先调度等待最久且有可用窗口的流。等待读写的明文连接只订阅所需事件，TLS 兴趣由核心维护。连接超时由 worker 定时器唤醒，支持 wheel 和 rbtree。预算耗尽或还有就绪连接时，下一轮网络轮询零等待，已缓冲的流水请求无需额外网络事件。</li>
+<li>QUIT 唤醒所有 HTTP 连接，关闭空闲 keep-alive，在途请求仍受原有期限约束。排空期间 HTTP/1 连接还受 <code>header_timeout_ms</code>、<code>body_timeout_ms</code>、<code>idle_timeout_ms</code> 三者最大值限制，HTTP/2 连接受 <code>body_timeout_ms</code> 和 <code>write_timeout_ms</code> 中较大值限制。HTTP/3 排空保护时间为头部和正文期限中的较大值，加上空闲、最长上游响应和写出期限。最长上游响应期限取模块默认值与各路由覆盖值中的最大值。新确认的响应流数据会刷新此保护时间，各阶段自身期限不变。进程级 <code>drain_timeout_ms</code> 可更早终止排空，0 保留原有的无进程级期限语义。重载成功后新 worker 使用新路由，旧 TCP 请求和已接纳的 QUIC 请求流按旧快照排空。</li>
+<li>Windows 上刚写完响应的 HTTP/1 长连接在排空时会短暂等待客户端紧接着发来的请求。定时器在最后一次活动后 50 毫秒唤醒连接，仍受更早的超时限制。唤醒后再检查一次套接字，仍无数据就关闭。旧 worker 最多再处理一个请求，回复时声明 <code>Connection: close</code>。从未处理过请求的空闲连接立即关闭。</li>
+<li>HTTP/1 未完成请求缓存解析进度：头部只扫描新增数据及最多3字节的分隔符重叠，完整头部仅解码一次，避免细分片输入造成二次复杂度；没有新输入时不重新解析或复制请求头。CRLF / 头结束标记搜索及换行校验使用 <code>memchr</code> 的 SIMD 加速（支持的 CPU 自动选择、其他平台回退），不需要 nightly 或 <code>target-cpu=native</code>。已缓存的 pipeline 仍按每tick预算继续推进。已可靠识别为 HEAD 的请求即使被协议检查拒绝，错误响应也不发送 body。</li>
+<li>HTTP 各版本共用 token、URI 和字段值的字节校验。HTTP/2、HTTP/3 在一次扫描中校验普通字段名的合法字符和小写约束。x86_64 使用 SSSE3，AArch64 使用 NEON。长度从 8 字节起启用向量查表，所有加载均在切片内完成。更短的输入和不支持相应指令的 CPU 走标量路径。
+HPACK 和 QPACK 遇到以连续五位短码开头的 Huffman 字符串时，每组 5 字节可解出 8 个字符。其余内容由共享状态表每步读取 4 位，并校验结束符和填充。可用 <code>cargo bench --manifest-path modules/http/Cargo.toml --bench huffman</code> 测量解码耗时。
+HTTP/1 解析器的请求行空格、完整头部的 CRLF 分行及字段冒号也直接调用架构搜索后端：x86_64 使用 SSE2，较长输入在检测到 AVX2 后使用32字节扫描；AArch64 使用 NEON。结构解码仅在有界头部已通过 CRLF / UTF-8 校验后进行，不扫描正文或 pipeline 后继。</li>
+</ul>
+<h2 id="http-容量规划">HTTP 容量规划</h2>
+<p>Core 按 HTTP 模块申报的<a href="../../../docs/core/ipc/#跨代共享区">共享区布局</a>预留准入表、上游状态池、缓存失效计数器和共享缓存区。即使最初没有 HTTP 监听，也可以在 reload 时启用。四个区域与其他模块共用 <code>region_bytes</code>，实际 HTTP 请求和响应缓冲仍在 worker 进程内，单独受 <code>max_buffer_bytes</code> 限制。</p>
+<p>四个 Zone 的布局版本均为 1。准入表用 <code>LEASEIP2</code> 标识租约和 IP 键的解释规则，上游池用 <code>UPGROUP1</code> 标识有效组配置的键规则，缓存用 <code>CACHEEP2</code> 标识按监听端点划分的失效计数器，用 <code>CACHEHT1</code> 标识回源登记和响应存储格式。Worker 在启动时挂接各自的 Region。准入表和上游池各用一把独立锁，前者需要同时扣减全局总量和 IP 配额，后者需要原子维护组目录、节点快照及负载计数。两把锁不嵌套。调低限额或增删后端沿用现有映射。兼容的二进制热升级沿用映射，变更区域布局需要完整重启。Zone 头、锁、状态和对齐空间也计入预算，升级时请先用新程序执行 <code>check</code>。</p>
+<p>持锁者死亡或更新中断后，准入表先核对已提交租约的类型、归属、IP 引用和计费总量，上游池先核对目录、节点链、快照选择和负载行。校验通过后各自重建派生索引或计数。校验失败会隔离对应的 Zone，后续操作返回错误。上游池为候选代登记组之前先检查可用块数，空间不足时保留旧组快照供原代补拉使用。</p>
+<ul>
+<li><code>http::cache_epochs</code> 预留 <code>clamp(floor(region_bytes / 256), 1, 65536)</code> 个 8 字节原子计数器，默认共 32 KiB。即使未启用缓存也预留。修改其布局需要完整重启。</li>
+<li><code>http::admission</code> 的容量为 <code>C = min(floor(region_bytes / 128), 131072)</code> 条记录。两种平台上的表均占 <code>48 + 72 × C</code> 字节，另计锁和对齐开销。每条 TCP 或 QUIC 连接占一条记录，每个 HTTP/2 或 HTTP/3 在途请求流再占一条。所有代共用这张表，reload 后旧代的连接和流仍占用记录。</li>
+<li>仅监听 HTTP/1 时，<code>check</code> 要求 <code>max_connections ≤ C</code>。如果启用了 HTTP/2 或 HTTP/3 上游的主动健康检查，还需要至少一条流记录，即 <code>max_connections + 1 ≤ C</code>。监听 HTTP/2 或 HTTP/3 时，要求 <code>max_connections + max_concurrent_streams ≤ C</code>。同时启用两者时共用流记录，按同一上限检查一次。无监听时仍预留共享区，跳过容量检查。</li>
+<li>准入表为连接预留 <code>max_connections</code> 条记录，HTTP/2 和 HTTP/3 在途请求流合计最多使用 <code>C - max_connections</code> 条。默认 <code>C = 8192</code>，预留 1024 条连接记录后，可用流记录为 7168 条。每个 worker 的 HTTP/2 和 HTTP/3 上游连接合用一条流记录来统计缓冲。若无法分配这条记录，新连接由单个请求或 WebSocket 会话独占并计费。普通请求还为接收窗口、帧队列和头部解码预留 256 KiB，超出该连接预算会终止此次转发。流记录耗尽时，HTTP/2 用 <code>REFUSED_STREAM</code>、HTTP/3 用 <code>H3_REQUEST_REJECTED</code> 拒绝新流。提高 <code>max_concurrent_streams</code> 不会增加共享区的流记录总数。</li>
+<li>64 位 Linux 的多 worker HTTP/3 服务可以暂存直连请求用过的流记录。仅复用由同一 worker 持有且从未收取流级 IP 或缓冲费用的记录。每个 worker 最多暂存 64 条，同代合计最多为流额度的 1/16，仍计入共享上限。空闲或排空时归还，检测到物理余量或流额度余量不超过 1024 条时也会归还。突发流量和换代期间，其他 worker 可能暂时无法使用这些记录。</li>
+<li><code>http::cache_hot</code> 为所有缓存路由预留 <code>H = clamp(floor(region_bytes / 8) - 256, 512, 33554432)</code> 字节。目录有 <code>N = clamp(floor(H / 1024), 1, 8192)</code> 个槽，响应区占 <code>H - 16 - 96 × N</code> 字节。默认 127 槽，响应和元数据共可用 118,608 字节。增加 <code>region_bytes</code> 可提高容量。</li>
+<li><code>http::upstream_pool</code> 预留 <code>3 × floor(region_bytes / 8) - H - 256</code> 字节，默认 256 KiB。之前使用 384 KiB 默认池的部署升级前应执行配置检查，必要时增大 <code>region_bytes</code>。被路由引用的多节点组和显式开启健康检查的单节点组使用该池。每个使用该池的 worker、每个不同的组和组内每个节点各占一个 104 字节的块。多条路由引用同一<a href="../../../docs/http/upstreams/#命名上游组">命名组</a>只计一组，内联代理按路由分别计算。</li>
+<li>对使用 <code>least_conn</code> 的多节点组，设节点数为 N，绑定该组的各代存活 worker 共 W 个。该组还需 <code>(W + 1) × ceil(N / 23)</code> 个块，分别存放节点总计数和各 worker 的占用。两个节点、四个 worker 的单组部署总计 <code>4 + 1 + 2 + 5 = 12</code> 块，即 1248 字节。其他策略不需要这些额外块。</li>
+<li>reload 时请为并存的 worker 和不同版本的上游配置留足空间。新旧代优先复用相同的组。仍由存活进程使用的组会保留，旧进程退出后才可回收其独占的空间。若候选代没有足够空间启动，master 保留原活跃代。</li>
+</ul>
+<p>准入表记录连接和流的归属、IP 计数、保留的缓冲容量和拒绝告警计数。持锁进程异常退出后，其他 worker 从完整记录重建索引。master 确认退出后，存活或补拉的 worker 按槽位和启动序号分批归还配额，禁用自动补拉时也能回收。只有申请新额度时遇到锁竞争或尚有待归还的额度，才在快速尝试后继续让出 CPU 并重试。同一 worker 相邻两次刷新之间共用 2 ms 的额外重试软预算。查询可用缓冲、缩减占用、释放连接或流槽时，单次操作最多探测一次共享锁。未能立即完成的退款在本地排队，共享表仍保留原有扣款。真实超限直接拒绝，共享区故障交给 worker 错误处理。重试耗尽仍拒绝新增占用。重试只涉及准入表，不会重发上游请求。</p>
+<p>HTTP/1 可信代理请求在申请客户端 IP 名额时，如果共享表暂忙且登记尚未执行，worker 可保留已解码的请求头、请求 ID 和未处理的输入，先处理其他连接。每次等待 1 ms 后再尝试，最多延后 4 次。保留的缓冲仍须足额记账，原有超时和排空期限仍生效。归还旧名额后才会登记新请求，准入成功后才进入业务处理。实际超限、无法给保留的输入记账或重试耗尽时仍尝试返回 503 并关闭连接。</p>
+<p>HTTP/2 新流登记若因共享表繁忙而未执行，且该连接已登记的缓冲额度足以保留未读帧，worker 会先处理其他工作，再按原顺序重试。每个新流最多延后 4 个调度轮次，各轮仍共用该 worker 的 2 ms 软预算。延后期间不重复扣减帧、流或 HPACK 速率额度，不重置读超时。真实流配额耗尽时立即返回 <code>REFUSED_STREAM</code>。持续繁忙或无法在已有额度内保留帧时也会拒绝新流。</p>
+<p>HTTP/3 新流同样只在共享登记尚未执行时延后，最多重试 4 轮。等待期间由 QUIC 对接收数据计费并保留首次到达时间，流量限制只统计一次。排空、配额耗尽或重试用尽时拒绝该流。同轮完整处理的 HTTP/3 请求头无需单独登记，异步响应和未收齐的请求仍须在跨轮前完成登记。</p>
+<p>出现登记失败时，worker 每秒最多汇总一次 <code>HTTP reservations refused</code>。其中 <code>admission_busy</code> 统计繁忙导致的申请失败，<code>buffer_limit</code> 统计共享表拒绝的缓冲增额。两者均按申请次数计数。HTTP/1、HTTP/2、HTTP/3 的准入延后分别按秒汇总到 INFO 日志的 <code>h1_deferred</code>、<code>h2_deferred</code>、<code>h3_deferred</code>。同一请求可计多次，最终成功或未能保留输入的请求均可能触发此计数。连接和 IP 容量限制仍独立生效。</p>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/README.md">modules/http/README.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/http/routes/"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>路由与响应头</a>
+    <a href="../../../docs/http/access/">可信代理与访问日志<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#http-资源限额与超时">HTTP 资源限额与超时</a><a href="#http-容量规划">HTTP 容量规划</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Worker 绑核、降权与限制 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=7cdaec05b99b">
+
+<script defer src="../../../docs/_static/site.js?v=2a27a64611d5" data-search-index="../../../docs/_static/search.js?v=be48605d94bb"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/">快速开始</a><a href="../../../docs/config/">配置参考</a><a href="../../../docs/reports/">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a><div class="m-sub"><a href="../../../docs/ops/">进程控制与运行状态</a><a href="../../../docs/ops/resources/" aria-current="page">Worker 绑核、降权与限制</a><a href="../../../docs/ops/reload/">配置重载与回滚</a><a href="../../../docs/ops/upgrade/">二进制热升级</a><a href="../../../docs/ops/echo/">用 Echo 观察换代</a><a href="../../../docs/ops/windows/">Windows 运行方式</a><a href="../../../docs/ops/logging/">日志与变量</a><a href="../../../docs/ops/rotation/">日志写入与轮转</a><a href="../../../docs/ops/ingress/">HTTP/3 双后端切换</a></div>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/ops/">部署与运维</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>Worker 绑核、降权与限制</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/ops/">进程控制与运行状态</a><a href="../../../docs/ops/resources/" aria-current="page">Worker 绑核、降权与限制</a><a href="../../../docs/ops/reload/">配置重载与回滚</a><a href="../../../docs/ops/upgrade/">二进制热升级</a><a href="../../../docs/ops/echo/">用 Echo 观察换代</a><a href="../../../docs/ops/windows/">Windows 运行方式</a><a href="../../../docs/ops/logging/">日志与变量</a><a href="../../../docs/ops/rotation/">日志写入与轮转</a><a href="../../../docs/ops/ingress/">HTTP/3 双后端切换</a></details>
+    <article data-page="ops" class="m-prose"><h1>Worker 绑核、降权与限制</h1><p>以下为 Linux 示例。将设置合入现有的 <code>[process]</code> 表，使用本机为服务分配的非 root UID 和 GID，并按部署环境调整资源预算。省略这三项配置时，Worker 继承 Master 的 CPU 掩码、身份和资源限额。</p>
+<pre data-lang="toml"><code><span class="hljs-section">[process]</span>
+<span class="hljs-attr">workers</span> = <span class="hljs-number">4</span>
+<span class="hljs-attr">worker_cpu_affinity</span> = <span class="hljs-string">&quot;auto&quot;</span>
+<span class="hljs-attr">worker_identity</span> = { uid = <span class="hljs-number">1001</span>, gid = <span class="hljs-number">1001</span> }
+
+<span class="hljs-section">[process.worker_limits]</span>
+<span class="hljs-attr">nofile</span> = <span class="hljs-number">65536</span>
+<span class="hljs-attr">core_bytes</span> = <span class="hljs-number">0</span>
+<span class="hljs-attr">address_space_bytes</span> = <span class="hljs-number">4294967296</span></code></pre>
+<h2 id="绑核">绑核</h2>
+<ul>
+<li>Linux 和 Windows 支持 <code>worker_cpu_affinity</code>。默认值 <code>[]</code> 让操作系统在原掩码范围内调度。设为 <code>&quot;auto&quot;</code> 时，按允许的逻辑 CPU 编号升序循环分配。例如允许 1、3 两个 CPU 时，四个 Worker 依次绑定 1、3、1、3。</li>
+<li>Linux 可选 <code>worker_cpu_affinity = &quot;auto_avoid_rx&quot;</code>。Master 在准备每一代时读一次 <code>/proc/softirqs</code>，按允许核的 <code>NET_RX</code> 累计次数升序循环分配，次数相同时优先较小的核编号。读取失败、列缺失或格式异常时回退到 <code>&quot;auto&quot;</code>。<code>check</code> 只校验掩码，Windows 拒绝此选项。旧版 Worker 无法识别新选项，升级后再启用。</li>
+<li>也可指定 <code>worker_cpu_affinity = [1, 3, 3, 1]</code>。列表长度须等于 <code>workers</code>，允许重复。编号按平台的实际掩码解释。Linux 使用 <code>cpu_set_t</code>，Windows 使用主处理器组内的进程掩码。目标平台的 <code>check</code> 会检查允许范围，macOS 只做结构校验。</li>
+<li>Master 保持原掩码。分配依据是本代的启动顺序，跨代复用或跳过进程槽位不会错位。同代补拉沿用原分配。重载可重新分配 CPU，排空中的 Worker 保持原设置。CPU 下线或可用掩码改变导致无法绑定时，该 Worker 启动失败。</li>
+</ul>
+<p><code>NET_RX</code> 包括回环和其他设备的流量。累计次数不能代表当前收包耗时，启动后也不会跟随 IRQ 迁移。建议在典型负载下检查两次 <code>/proc/softirqs</code> 和 <code>/proc/interrupts</code>，根据实际收包负载选择 CPU。收包核固定时可显式指定其余核。绑核不改变 IRQ 路由或宿主机对 vCPU 的调度。</p>
+<h2 id="特权进程的职责">特权进程的职责</h2>
+<p>Linux 中由前台 Master 保留启动身份。以具备相应权限的账号启动后，Master 负责绑定监听端口、管理 PID 文件、准备共享内存、读取配置和证书、打开日志、重载及补拉。它不处理业务请求。Worker 继承已打开的监听、日志和本代 TLS 上下文。换证时使用 <code>-s reload</code>，仅替换 PEM 文件不会触发 <code>-s reload-if-changed</code>。</p>
+<p><code>worker_identity</code> 要求同时填写非零的数字 UID 和 GID，最大值为 4294967294。新增、更改或删除身份配置都要重启 Master，避免漏写配置后启动高权限 Worker。Linux 子进程在创建日志线程和调用模块 <code>start</code> 前执行以下步骤。</p>
+<ol>
+<li>应用 CPU 亲和性和资源限额。</li>
+<li>清空附加组，设置实际、有效、保存的 <a href="https://man7.org/linux/man-pages/man2/setresuid.2.html">GID 和 UID</a>，清空<a href="https://man7.org/linux/man-pages/man2/capset.2.html">有效、许可和可继承能力</a>，启用 <a href="https://man7.org/linux/man-pages/man2/PR_SET_NO_NEW_PRIVS.2const.html">no_new_privs</a>。</li>
+<li>身份切换会清除<a href="https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html">父进程死亡信号</a>，因此随后重新设置 SIGKILL 并复查父 PID。Master 异常退出时 Worker 不会遗留监听。</li>
+</ol>
+<p>只有配置身份时才执行第 2 步。若目标 UID 与 Master 的实际、有效 UID 均不同，Master 必须保留有效的 <code>CAP_KILL</code>，以便在启动回滚和强制停机时终止已降权的子进程。Master 在每次 fork 前检查这一条件，权限不足时不创建该子进程。操作权限不足或任一设置失败时，Worker 退出，候选代回滚。首次启动失败时没有旧代可以接管。<code>check</code> 不切换身份或实际设置资源限额。</p>
+<p>部署时让服务账号只能读取必要的静态目录、解析器配置和业务文件。配置、证书、日志目录和可执行文件的写权限应保留给管理账号。降权不会隔离同一地址空间中的可信模块，Worker 仍持有 TLS 私钥对应的签名能力。模块注册、配置校验等 Master 回调同样需要受信任。Windows 会拒绝 Linux 的身份及限额配置。</p>
+<h2 id="硬限制">硬限制</h2>
+<p>只为列出的项目调用 <a href="https://man7.org/linux/man-pages/man2/getrlimit.2.html">setrlimit</a>，软、硬上限都设为指定值。重载对新代生效，同代补拉重新应用配置。Master 保持原限额，需要为跨代并存的监听、控制通道、日志和临时描述符预留空间。</p>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>配置键</th>
+<th>Linux 限额</th>
+<th>单位和注意事项</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>nofile</code></td>
+<td><code>RLIMIT_NOFILE</code></td>
+<td>可分配的最大描述符编号加一，需覆盖监听、客户端、上游连接和内部 FD</td>
+</tr>
+<tr>
+<td><code>address_space_bytes</code></td>
+<td><code>RLIMIT_AS</code></td>
+<td>虚拟地址空间字节数，计入继承的映射、线程栈和堆，区别于常驻物理内存</td>
+</tr>
+<tr>
+<td><code>cpu_seconds</code></td>
+<td><code>RLIMIT_CPU</code></td>
+<td>每个进程生命周期内累计 CPU 秒数，达到硬限额会终止 Worker，长驻服务慎用</td>
+</tr>
+<tr>
+<td><code>file_size_bytes</code></td>
+<td><code>RLIMIT_FSIZE</code></td>
+<td>可写文件的最大字节数，含继承的日志文件，超限可能收到 SIGXFSZ</td>
+</tr>
+<tr>
+<td><code>core_bytes</code></td>
+<td><code>RLIMIT_CORE</code></td>
+<td>普通 core 文件最大字节数，0 禁用，管道式系统转储另行管理</td>
+</tr>
+<tr>
+<td><code>nproc</code></td>
+<td><code>RLIMIT_NPROC</code></td>
+<td>按实际 UID 统计线程，包括其他进程和排空代。规划时须覆盖日志、解析器等线程，root 等有例外</td>
+</tr>
+</tbody>
+</table></div>
+<p>仅 <code>core_bytes</code> 和 <code>file_size_bytes</code> 可为 0。首次上线前应核对系统上限、峰值并发和重载时的开销。过低的限额会导致分配失败或进程退出，持续补拉失败会触发 <code>process.restart</code> 的重试上限。</p>
+<h2 id="核验">核验</h2>
+<p>在 Linux 上以有权查看进程信息的账号运行。将 PID 路径替换为实际值。</p>
+<pre data-lang="sh"><code>master=$(<span class="hljs-built_in">cat</span> aeg-maia.pid)
+<span class="hljs-keyword">for</span> pid <span class="hljs-keyword">in</span> <span class="hljs-string">&quot;<span class="hljs-variable">$master</span>&quot;</span> $(<span class="hljs-built_in">cat</span> <span class="hljs-string">&quot;/proc/<span class="hljs-variable">$master</span>/task/<span class="hljs-variable">$master</span>/children&quot;</span>); <span class="hljs-keyword">do</span>
+    <span class="hljs-built_in">echo</span> <span class="hljs-string">&quot;PID <span class="hljs-variable">$pid</span>&quot;</span>
+    grep -E <span class="hljs-string">&#x27;^(Uid|Gid|Groups|CapEff|NoNewPrivs|Cpus_allowed_list):&#x27;</span> <span class="hljs-string">&quot;/proc/<span class="hljs-variable">$pid</span>/status&quot;</span>
+    <span class="hljs-built_in">cat</span> <span class="hljs-string">&quot;/proc/<span class="hljs-variable">$pid</span>/limits&quot;</span>
+<span class="hljs-keyword">done</span></code></pre>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/tests/runtime/worker_policy.rs">进程测试</a>验证限额生效、重载回滚、补拉、Master 异常退出和身份不变。<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/tests/https_runtime/inbound_tls.rs">入站 TLS 测试</a>验证 Worker 在无权打开证书目录时仍可使用 Master 准备的证书和日志，且 CA 轮换可正常生效。需要 root 的两项测试仅在隔离的 Linux 测试环境中显式启用，见 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/.github/workflows/ci.yml">CI</a>。</p>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/docs/worker-process.md">docs/worker-process.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>进程控制与运行状态</a>
+    <a href="../../../docs/ops/reload/">配置重载与回滚<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#绑核">绑核</a><a href="#特权进程的职责">特权进程的职责</a><a href="#硬限制">硬限制</a><a href="#核验">核验</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

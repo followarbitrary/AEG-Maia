@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>运行项目测试 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=7cdaec05b99b">
+
+<script defer src="../../../docs/_static/site.js?v=2a27a64611d5" data-search-index="../../../docs/_static/search.js?v=be48605d94bb"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/">快速开始</a><a href="../../../docs/config/">配置参考</a><a href="../../../docs/reports/">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a><div class="m-sub"><a href="../../../docs/dev/">编译与装配</a><a href="../../../docs/dev/module/">模块开发与生命周期</a><a href="../../../docs/dev/echo/">Echo 模块实例</a><a href="../../../docs/dev/delivery/">配置、验证与交付</a><a href="../../../docs/dev/handbook/">构建与更新手册</a><a href="../../../docs/dev/tests/" aria-current="page">运行项目测试</a><a href="../../../docs/dev/load/">HTTP 负载工具</a></div>
+<h3>运维与验证</h3><a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/dev/">模块开发</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>运行项目测试</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/dev/">编译与装配</a><a href="../../../docs/dev/module/">模块开发与生命周期</a><a href="../../../docs/dev/echo/">Echo 模块实例</a><a href="../../../docs/dev/delivery/">配置、验证与交付</a><a href="../../../docs/dev/handbook/">构建与更新手册</a><a href="../../../docs/dev/tests/" aria-current="page">运行项目测试</a><a href="../../../docs/dev/load/">HTTP 负载工具</a></details>
+    <article data-page="dev" class="m-prose"><h1>运行项目测试</h1><h2 id="验证">验证</h2>
+<p>根 Cargo 清单只面向 core。<code>cargo test</code> 不会自动测试独立业务 crate 或构建应用。默认目标包括 Linux 和 Windows 的 <code>peer_runtime</code>、<code>timer_runtime</code> 和 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/tests/udp_upgrade.rs"><code>udp_upgrade</code></a>。这些测试自带 Probe，在真实进程中运行。需要装配产物的回归由 <code>runtime-tests</code> 测试 feature 启用。</p>
+<pre data-lang="sh"><code><span class="hljs-comment"># core 单元/文档与默认测试目标</span>
+cargo <span class="hljs-built_in">test</span> --all-targets
+cargo <span class="hljs-built_in">test</span> --doc
+<span class="hljs-comment"># 独立业务模块和前置工具</span>
+cargo <span class="hljs-built_in">test</span> --manifest-path modules/http/Cargo.toml
+cargo <span class="hljs-built_in">test</span> --manifest-path modules/echo/Cargo.toml
+cargo <span class="hljs-built_in">test</span> --manifest-path modules/stream/Cargo.toml
+cargo <span class="hljs-built_in">test</span> --manifest-path tools/maia-build/Cargo.toml</code></pre>
+<p>Linux 上的完整运行期测试需要默认装配、HTTPS 装配、Stream 装配、<code>openssl</code> 和 <code>curl</code>。常规测试包含 HTTP/2 明文、ALPN、代理和二进制热升级回归。启用 <code>quic-client</code> 后还覆盖 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/tests/https_runtime/quic_workers.rs">HTTP/3 多 worker 分流与换代</a>和<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/tests/https_runtime/inbound_tls.rs">HTTP/3 入站 mTLS</a>。<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/tests/https_runtime/upgrade.rs">HTTP/3 热升级测试</a> 使用 Maia 的 HTTP/3 上游客户端验证在途上传和下载。另有独立的 curl 互操作测试，需要 curl 支持 HTTP/3。</p>
+<pre data-lang="sh"><code>cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default --release
+cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/https.toml --output-dir target/assembled/http-tls --release
+cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/stream.toml --output-dir target/assembled/stream --release
+<span class="hljs-built_in">export</span> AEG_MAIA_STREAM_TEST_BIN=<span class="hljs-string">&quot;<span class="hljs-variable">$PWD</span>/target/assembled/stream/target/release/aeg-maia&quot;</span>
+<span class="hljs-built_in">export</span> AEG_MAIA_TEST_BIN=<span class="hljs-string">&quot;<span class="hljs-variable">$PWD</span>/target/assembled/default/target/release/aeg-maia&quot;</span>
+<span class="hljs-built_in">export</span> AEG_MAIA_TLS_TEST_BIN=<span class="hljs-string">&quot;<span class="hljs-variable">$PWD</span>/target/assembled/http-tls/target/release/aeg-maia&quot;</span>
+cargo <span class="hljs-built_in">test</span> --locked --all-features --all-targets
+
+<span class="hljs-comment"># 只复测 Linux 热升级时，可用以下两条命令代替上面的全量测试</span>
+cargo <span class="hljs-built_in">test</span> --locked --<span class="hljs-built_in">test</span> udp_upgrade
+cargo <span class="hljs-built_in">test</span> --locked --features runtime-tests --<span class="hljs-built_in">test</span> runtime --<span class="hljs-built_in">test</span> https_runtime binary_upgrade
+
+<span class="hljs-comment"># curl --version 显示 HTTP3 时，单独运行 HTTP/3 证书验证、重载、大文件下载和上游提前响应测试</span>
+cargo <span class="hljs-built_in">test</span> --features runtime-tests --<span class="hljs-built_in">test</span> https_runtime http3_verified_reload -- --ignored
+
+<span class="hljs-comment"># 可选，当前 Python 环境需安装 grpcio，openssl req 需支持 -addext</span>
+<span class="hljs-comment"># 验证 gRPC 明文与双端 TLS 的四种调用模式、取消和 Trailers-Only</span>
+python3 tests/common/grpc_proxy.py
+
+<span class="hljs-comment"># 可选，用独立 Go 上游和客户端验证 HTTP/2 和 HTTP/3 反代、双向流、trailers 和并发复用</span>
+go build -C tools/http-load -mod=<span class="hljs-built_in">readonly</span> -o ../../target/proxy-origin ../../tests/common/proxy_origin.go
+cargo <span class="hljs-built_in">test</span> --locked --features runtime-tests --<span class="hljs-built_in">test</span> https_runtime multiplexed_proxy -- --include-ignored --nocapture
+
+<span class="hljs-comment"># 可选，用独立 Go 客户端和上游验证 HTTP/3 WebSocket 回显、跨版本反代、握手拒绝和双向数据</span>
+<span class="hljs-built_in">mkdir</span> -p target/ws-run
+go build -C tools/http-load -mod=<span class="hljs-built_in">readonly</span> -o ../../target/ws-run/ws-connect ../../tests/common/websocket_connect.go
+cargo <span class="hljs-built_in">test</span> --locked --features runtime-tests --<span class="hljs-built_in">test</span> https_runtime websocket_connect -- --ignored --nocapture
+</code></pre>
+<p>在 Windows 上完成默认和 Stream Release 装配后，可以验证进程换代、IPC、崩溃恢复、共享限额、代理、静态文件、TLS、HTTP/2 和 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/tests/windows_runtime/upgrade.rs">TCP</a>、<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/tests/udp_upgrade.rs">UDP</a>、<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/tests/windows_runtime/quic_upgrade.rs">HTTP/3</a> 热升级。若另行构建了 HTTPS 装配，可设置 <code>AEG_MAIA_TLS_TEST_BIN</code> 指向它，以验证不同模块组合间的接管。最后一条额外测试需要 PowerShell 7.4 以上以及支持 MsQuic 的 .NET 环境，会强制使用 HTTP/3。</p>
+<pre data-lang="powershell"><code>$env:AEG_MAIA_STREAM_TEST_BIN = (Resolve-Path &quot;target/assembled/stream/target/release/aeg-maia.exe&quot;).Path
+$env:AEG_MAIA_TEST_BIN = (Resolve-Path &quot;target/assembled/default/target/release/aeg-maia.exe&quot;).Path
+cargo test --locked --features runtime-tests --all-targets
+cargo test --locked --features runtime-tests --test windows_runtime -- --ignored --exact tls::verified_http3_get_over_msquic_before_and_after_reload</code></pre>
+<p>各平台的专有回归需要在对应系统执行。交叉编译只检查构建。</p>
+<p><code>--locked</code> / <code>--offline</code> 的可复现构建、各 crate 格式与 Clippy 检查说明见<a href="../../../docs/dev/delivery/#验证与交付">开发指引</a>。对应的自动化检查见 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/.github/workflows/ci.yml">CI 工作流</a>。</p>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/README.md">README.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/dev/handbook/"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>构建与更新手册</a>
+    <a href="../../../docs/dev/load/">HTTP 负载工具<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#验证">验证</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>构建与更新手册 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=7cdaec05b99b">
+
+<script defer src="../../../docs/_static/site.js?v=2a27a64611d5" data-search-index="../../../docs/_static/search.js?v=be48605d94bb"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/">快速开始</a><a href="../../../docs/config/">配置参考</a><a href="../../../docs/reports/">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a><div class="m-sub"><a href="../../../docs/dev/">编译与装配</a><a href="../../../docs/dev/module/">模块开发与生命周期</a><a href="../../../docs/dev/echo/">Echo 模块实例</a><a href="../../../docs/dev/delivery/">配置、验证与交付</a><a href="../../../docs/dev/handbook/" aria-current="page">构建与更新手册</a><a href="../../../docs/dev/tests/">运行项目测试</a><a href="../../../docs/dev/load/">HTTP 负载工具</a></div>
+<h3>运维与验证</h3><a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/dev/">模块开发</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>构建与更新手册</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/dev/">编译与装配</a><a href="../../../docs/dev/module/">模块开发与生命周期</a><a href="../../../docs/dev/echo/">Echo 模块实例</a><a href="../../../docs/dev/delivery/">配置、验证与交付</a><a href="../../../docs/dev/handbook/" aria-current="page">构建与更新手册</a><a href="../../../docs/dev/tests/">运行项目测试</a><a href="../../../docs/dev/load/">HTTP 负载工具</a></details>
+    <article data-page="dev" class="m-prose"><h1>构建与更新手册</h1><p>手册随默认 HTTP 示例交付。启动后访问 <a href="../../../">手册首页</a> 或 <a href="../../../docs/">文档目录</a>。页面和图表全部在本地读取，运行服务不依赖文档构建工具。</p>
+<h2 id="更新页面">更新页面</h2>
+<p>在仓库根目录使用 Node.js 22 或更高版本和 npm。首次安装按锁文件下载构建依赖，依赖已安装时生成过程可以离线进行。</p>
+<pre data-lang="sh"><code>npm --prefix tools/handbook ci --ignore-scripts
+npm --prefix tools/handbook run build
+npm --prefix tools/handbook <span class="hljs-built_in">test</span>
+npm --prefix tools/handbook run check</code></pre>
+<p>在原 Markdown、构建计划或示例配置中维护内容。<code>tools/handbook/content.mjs</code> 选择章节、页面地址、选用段落和归档清单。新增文档时一并登记。图表在构建时转成 SVG，保留可查看的图定义。章节链接在生成时重写，源码引用指向项目仓库。只发布 <code>html/</code>，请勿将静态根目录设置为仓库根目录。</p>
+<p><code>build</code> 生成静态站点，<code>check</code> 在内存中重新生成并检查文件、链接和锚点。修改文档后应将生成结果一起交付。站点首页使用 <code>assets/maia.svg</code>，多尺寸图标来自 <code>assets/maia.ico</code>。</p>
+<h2 id="更新实测数据">更新实测数据</h2>
+<p>第九章只发布与当前程序构建一致的一次实测。受测构建的完整提交号、版本、环境和原始记录保存在 <code>tools/handbook/report/measurements/</code>。页面只使用通过校验的数值。代码或依赖变更后请重新生成页面。未完成复测时，报告页显示“当前版本尚无实测数据”。文档、导航和样式的修改不会改变程序构建身份。</p>
+<p>维护者在受测提交的干净源码中计算程序输入摘要，连同完整提交号写入 <code>tools/handbook/program.json</code>。摘要覆盖 Rust 源文件、构建清单、依赖锁文件、构建计划和负载工具，排除独立测试目录及文件末尾受条件编译保护的单元测试模块。构建器先核对摘要，再验证提交号和本批记录。请在复测后一起更新原始记录、摘要和 <code>report/measurements.mjs</code> 的版本约束。原始记录不进入 <code>html/</code>。</p>
+<pre data-lang="sh"><code>git rev-parse HEAD
+node --input-type=module -e <span class="hljs-string">&quot;import { inputsDigest } from &#x27;./tools/handbook/revision.mjs&#x27;; console.log(inputsDigest())&quot;</span></code></pre>
+<h2 id="部署示例">部署示例</h2>
+<p>在启动工作目录保留 <code>examples/</code>、<code>html/</code> 和装配好的可执行文件。使用 <code>aeg-maia check -c examples/maia.toml</code> 核对配置，随后运行 <code>aeg-maia run -c examples/maia.toml</code>。验证首页、章节和健康检查后再切换访问入口。单独更新站点时可在运行目录外准备新目录，验证后替换静态目录。</p>
+<p>以下命令在 Linux 上打包默认装配的发布程序、默认 HTTP 配置、手册和许可。在仓库根目录完成默认发布构建后执行。解压后在解压目录中运行 <code>./aeg-maia run -c examples/maia.toml</code>。</p>
+<pre data-lang="sh"><code>npm --prefix tools/handbook run check
+tar -czf target/maia-http-example.tar.gz LICENSE html examples/maia.toml \
+  examples/listeners/http.toml examples/listeners/https.toml \
+  -C target/assembled/default/target/release aeg-maia</code></pre>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/tools/handbook/README.md">tools/handbook/README.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/dev/delivery/"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>配置、验证与交付</a>
+    <a href="../../../docs/dev/tests/">运行项目测试<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#更新页面">更新页面</a><a href="#更新实测数据">更新实测数据</a><a href="#部署示例">部署示例</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

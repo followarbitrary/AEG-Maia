@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>路由响应缓存 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=7cdaec05b99b">
+
+<script defer src="../../../docs/_static/site.js?v=2a27a64611d5" data-search-index="../../../docs/_static/search.js?v=be48605d94bb"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/">快速开始</a><a href="../../../docs/config/">配置参考</a><a href="../../../docs/reports/">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a><div class="m-sub"><a href="../../../docs/http/">快速开始与最小配置</a><a href="../../../docs/http/architecture/">架构、请求与换代</a><a href="../../../docs/http/sites/">监听与虚拟主机</a><a href="../../../docs/http/http2/">HTTP/1 与 HTTP/2</a><a href="../../../docs/http/http3/">HTTP/3 与连接迁移</a><a href="../../../docs/http/quic/">QUIC 多 Worker 分流</a><a href="../../../docs/http/routes/">路由与响应头</a><a href="../../../docs/http/limits/">限额、超时与容量</a><a href="../../../docs/http/access/">可信代理与访问日志</a><a href="../../../docs/http/proxy-protocol/">PROXY protocol</a><a href="../../../docs/http/phases/">九阶段执行引擎</a><a href="../../../docs/http/pipeline/">阶段扩展与排空</a><a href="../../../docs/http/handler/">Handler 与流式传输</a><a href="../../../docs/http/compression/">压缩与预压缩</a><a href="../../../docs/http/cache/" aria-current="page">路由响应缓存</a><a href="../../../docs/http/static/">静态文件服务</a><a href="../../../docs/http/fastcgi/">FastCGI 与 PHP-FPM</a><a href="../../../docs/http/proxy/">反向代理</a><a href="../../../docs/http/upstreams/">上游组与健康检查</a><a href="../../../docs/http/upstream-tls/">上游 TLS 与转发</a><a href="../../../docs/http/grpc/">gRPC 反向代理</a><a href="../../../docs/http/pool/">上游超时与连接池</a><a href="../../../docs/http/websocket/">WebSocket 服务与代理</a><a href="../../../docs/http/verify/">验证与排查</a></div>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/http/">HTTP 服务</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>路由响应缓存</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/http/">快速开始与最小配置</a><a href="../../../docs/http/architecture/">架构、请求与换代</a><a href="../../../docs/http/sites/">监听与虚拟主机</a><a href="../../../docs/http/http2/">HTTP/1 与 HTTP/2</a><a href="../../../docs/http/http3/">HTTP/3 与连接迁移</a><a href="../../../docs/http/quic/">QUIC 多 Worker 分流</a><a href="../../../docs/http/routes/">路由与响应头</a><a href="../../../docs/http/limits/">限额、超时与容量</a><a href="../../../docs/http/access/">可信代理与访问日志</a><a href="../../../docs/http/proxy-protocol/">PROXY protocol</a><a href="../../../docs/http/phases/">九阶段执行引擎</a><a href="../../../docs/http/pipeline/">阶段扩展与排空</a><a href="../../../docs/http/handler/">Handler 与流式传输</a><a href="../../../docs/http/compression/">压缩与预压缩</a><a href="../../../docs/http/cache/" aria-current="page">路由响应缓存</a><a href="../../../docs/http/static/">静态文件服务</a><a href="../../../docs/http/fastcgi/">FastCGI 与 PHP-FPM</a><a href="../../../docs/http/proxy/">反向代理</a><a href="../../../docs/http/upstreams/">上游组与健康检查</a><a href="../../../docs/http/upstream-tls/">上游 TLS 与转发</a><a href="../../../docs/http/grpc/">gRPC 反向代理</a><a href="../../../docs/http/pool/">上游超时与连接池</a><a href="../../../docs/http/websocket/">WebSocket 服务与代理</a><a href="../../../docs/http/verify/">验证与排查</a></details>
+    <article data-page="http" class="m-prose"><h1 id="路由响应缓存">路由响应缓存</h1>
+<p>在需要缓存的 <code>GET</code> 路由里加 <code>cache = {}</code> 即可使用默认值。省略 <code>cache</code> 时关闭。HTTP/1、HTTP/2 和 HTTP/3 都支持静态文件、反代、内联响应和通过 <code>Router::with_handler_factory</code> 绑定的自定义路由。直接调用 <code>route.build_handler()</code> 或替换整个路由器时不会自动添加这一层。</p>
+<p><strong>只对公开且可在用户间共享的内容启用。</strong> 命中时仍检查 Host、路径和准入限制，但会跳过文件查找、上游访问和业务处理器。不要用于按客户端 IP、登录状态或其他身份信息返回不同内容的接口。下面分别缓存静态目录和一个公开接口。</p>
+<pre data-lang="toml"><code><span class="hljs-section">[[modules.http.routes]]</span>
+<span class="hljs-attr">match_type</span> = <span class="hljs-string">&quot;prefix&quot;</span>
+<span class="hljs-attr">path</span> = <span class="hljs-string">&quot;/assets/&quot;</span>
+<span class="hljs-attr">static_root</span> = <span class="hljs-string">&quot;public&quot;</span>
+<span class="hljs-attr">cache</span> = { ttl_secs = <span class="hljs-number">60</span>, max_entries = <span class="hljs-number">1024</span>, max_bytes = <span class="hljs-number">8388608</span>, max_object_bytes = <span class="hljs-number">262144</span> }
+
+<span class="hljs-section">[[modules.http.routes]]</span>
+<span class="hljs-attr">path</span> = <span class="hljs-string">&quot;/catalog&quot;</span>
+<span class="hljs-attr">proxy_pass</span> = <span class="hljs-string">&quot;127.0.0.1:9000&quot;</span>
+<span class="hljs-section">[modules.http.routes.cache]</span>
+<span class="hljs-attr">ttl_secs</span> = <span class="hljs-number">10</span>
+<span class="hljs-attr">coalesce</span> = <span class="hljs-literal">true</span>
+<span class="hljs-attr">coalesce_timeout_ms</span> = <span class="hljs-number">1000</span>
+<span class="hljs-attr">stale_if_error_secs</span> = <span class="hljs-number">60</span>
+<span class="hljs-attr">stale_while_revalidate_secs</span> = <span class="hljs-number">5</span>
+<span class="hljs-attr">purge</span> = <span class="hljs-literal">true</span>
+<span class="hljs-attr">disk_path</span> = <span class="hljs-string">&quot;/var/cache/maia/catalog&quot;</span>
+<span class="hljs-attr">disk_max_bytes</span> = <span class="hljs-number">268435456</span></code></pre>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>路由内的字段</th>
+<th style="text-align:right">默认值</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>cache.ttl_secs</code></td>
+<td style="text-align:right">60</td>
+<td>最长新鲜时间，1 到 604800 秒。命中不续期</td>
+</tr>
+<tr>
+<td><code>cache.max_entries</code></td>
+<td style="text-align:right">1024</td>
+<td>可命中条目上限，1 到 65536。在途填充也占名额，满额时允许暂存一个替换候选，仍受字节预算限制</td>
+</tr>
+<tr>
+<td><code>cache.max_bytes</code></td>
+<td style="text-align:right">8388608</td>
+<td>每条路由、每个 worker 独立的字节预算，1 到 <code>isize::MAX</code></td>
+</tr>
+<tr>
+<td><code>cache.max_object_bytes</code></td>
+<td style="text-align:right">65536</td>
+<td>单份正文上限，1 到 16777216 字节，不能超过 <code>max_bytes</code></td>
+</tr>
+<tr>
+<td><code>cache.coalesce</code></td>
+<td style="text-align:right">false</td>
+<td>共享映射内各 worker 对同一键的并发 GET 等待首个请求完成填充</td>
+</tr>
+<tr>
+<td><code>cache.coalesce_timeout_ms</code></td>
+<td style="text-align:right">1000</td>
+<td>等待上限，1 到 86400000 毫秒。超时后独立回源</td>
+</tr>
+<tr>
+<td><code>cache.stale_if_error_secs</code></td>
+<td style="text-align:right">0</td>
+<td>过期后允许回源失败时回退的秒数，0 到 604800</td>
+</tr>
+<tr>
+<td><code>cache.stale_while_revalidate_secs</code></td>
+<td style="text-align:right">0</td>
+<td>过期后可立即返回旧副本并异步更新的秒数，0 到 604800</td>
+</tr>
+<tr>
+<td><code>cache.purge</code></td>
+<td style="text-align:right">false</td>
+<td>为此路由增加仅限本机的 <code>PURGE</code> 方法</td>
+</tr>
+<tr>
+<td><code>cache.disk_path</code></td>
+<td style="text-align:right">未设置</td>
+<td>可选的二级缓存目录，省略时只使用内存</td>
+</tr>
+<tr>
+<td><code>cache.disk_max_bytes</code></td>
+<td style="text-align:right">268435456</td>
+<td>目录内已发布文件的总字节预算，必须为正数</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="复用和失效">复用和失效</h3>
+<ul>
+<li>仅存完整的无请求体 GET 的 200 响应。隐式 HEAD 可命中 GET，独立配置的 HEAD 走自己的处理器。命中响应带 <code>Age</code>，每次生成新的 <code>X-Request-Id</code>。独立配置路由时，缓存和失效操作按监听隔离。缓存键及失效目标区分明文和 TLS、Host（忽略大小写，保留端口）、当前 <code>Request.uri</code> 中的编码路径与查询串。缓存键还区分 <code>Accept</code>、<code>Accept-Encoding</code>、<code>Accept-Language</code>、<code>Origin</code>、<code>User-Agent</code> 等<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/cache.rs">受支持的请求头</a>。每个 worker 的内存缓存对同一目标最多保留 32 种表示。未开启压缩且未配置 <code>Vary</code> 的内置静态文件处理器对这些请求头返回相同的内容，复用同一份缓存。反代和自定义处理器保留请求头区分。</li>
+<li>带 Cookie、授权、范围、条件、缓存指令或未识别请求头的请求直接访问原处理器，不读取或更新缓存。含 <code>private</code>、<code>no-store</code>、<code>no-cache</code>、<code>Set-Cookie</code> 等的响应不入缓存。<code>Vary</code> 只接受 <code>Accept</code>、<code>Accept-Encoding</code>、<code>Accept-Language</code>。响应的 <code>s-maxage</code>、<code>max-age</code>、<code>Expires</code> 依次优先，扣除已消耗的时间后还受本地 TTL 限制。缺少这些指令时使用配置 TTL。默认过期后重新取完整响应。</li>
+<li>内置路由器上的 POST、PUT、DELETE 等写请求得到 2xx 或 3xx 后，<strong>共用映射的所有 worker</strong> 的目标版本同时失效，包括各请求头变体、过期副本、在途填充和磁盘副本。其他 worker 在查找、接收响应头、发布正文和过期回退时核对<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/cache/shared.rs">共享计数器</a>。同槽的其他目标可能多一次未命中。已开始发给客户端的响应可以继续完成。上游提前发出 2xx 且继续双向传输时，响应结束或取消会再次失效。旧 worker 即使未配置该目标的缓存，也会发布写入失效。独立 master 和其他机器之间不共享计数。</li>
+<li>reload 期间，旧 worker 在排空时完成的写请求仍会使同一监听端点上的新缓存失效，包括默认路由与独立路由互换、同地址的 TCP 与 UDP 监听拆分或合并。继承默认路由的监听继续共用缓存。只有一个计数器的路由直接读取该计数器。需要核对多个计数器的路由在发布时记录目标的变更通知。未过期的内存副本只要通知值未变即可复用，通知变化后重新核对本路由的计数器。详见<a href="../../../docs/core/shared-memory/">共享内存</a>。</li>
+<li>静态文件命中时不重新检查源文件。替换文件后，可从本机发送 <code>curl -i -X PURGE -H 'Host: edge.test' http://127.0.0.1:8080/catalog</code>。协议、Host（含端口）、编码路径和查询串须与目标一致。独立配置路由时，须向缓存该响应的监听发送请求。成功返回 204，即使条目已不存在。实际套接字对端、应用 PROXY 头后的来源地址和最终客户端地址都必须是回环地址，否则返回 403。配置了 <code>cache.purge</code> 的路由组不能再声明同名方法。前置代理应拒绝外部 PURGE，尤其是通过本机代理转发时。</li>
+</ul>
+<h3 id="回源与过期策略">回源与过期策略</h3>
+<ul>
+<li>启用合并后，首个 GET 在读取磁盘或请求源站前登记。其他请求异步等待，共享完整可缓存的结果。首个请求取消、填充过期、拒存、等待超时或资源不足时，等待者可以独立回源。磁盘读取和合并等待分别受各自的时限约束，等待结束后需要回源时，从开始回源起计算响应头超时。每条路由每个 worker 最多登记 <code>min(max_entries, 1024)</code> 个键，每个键最多 256 个等待者。每个 worker 只有第一个等待者需要每 4 ms 复查一次共享目录。同一 worker 的其他请求通过本地唤醒通知恢复。登记包含 worker 的槽位、启动序号、租期和唯一令牌。确认持有者退出或租期结束后，其他 worker 可以接手。旧持有者的迟到响应仍可返回原请求，但不能释放新登记或覆盖接手者的缓存。没有取得登记的独立回源请求也不回填。</li>
+<li>两个过期窗口都从新鲜期结束时起算。后台刷新窗口内先返回带实际 <code>Age</code> 的旧副本，首个 GET 触发一次完整回源。同一 worker 对相同键同时只刷新一次，启用合并时跨 worker 协调刷新。完整响应到达后才替换旧值。窗口结束后先回源，仍在错误回退窗口内时，收到 500、502、503、504 或响应头超时可返回旧副本。已发送响应头后发生的正文错误不会切换内容。</li>
+<li>源站的 <code>stale-if-error</code> 和 <code>stale-while-revalidate</code> 可以缩短对应窗口。含 <code>must-revalidate</code>、<code>proxy-revalidate</code> 或 <code>s-maxage</code> 的响应禁止过期复用。开启过期复用的路由回源收到 404、410 或源站撤销共享许可时，所有 worker 停用该目标的旧副本。即使收到该响应的 worker 没有本地副本，或请求为隐式 HEAD，也会通知其他 worker。没有任一过期策略时到期即停止复用。</li>
+<li>后台刷新复用原 worker 的连接和文件服务，每个 worker 最多 8 个任务，每个任务每轮读取至多 32 KiB。每个任务占一个空闲流记录，保留的请求和回源缓冲受 <code>max_buffer_bytes</code> 限制。采用代理响应超时并限制在 30 秒以内。资源不足时跳过本次刷新，worker 排空时取消在途任务。</li>
+</ul>
+<h3 id="存储与回收">存储与回收</h3>
+<ul>
+<li>每个 worker 优先查询本地 LRU。内存缓存把一部分完整响应写入 <code>http::cache_hot</code> 环形区。启用合并时，其他 worker 可直接复用相同键的完整响应。未启用合并时，同代内存缓存仍独立，reload 后可从共享区恢复仍然新鲜的副本。旧记录被覆盖、单个响应放不下或目录探测的 8 个槽都在使用时，允许独立回源。大对象可启用磁盘缓存，首个请求的登记保留到异步写盘完成。</li>
+<li>共享区和磁盘用同一套键。监听端点和 TLS、PROXY 配置、站点、路由、实际引用的上游、允许的 Host、可信代理及处理阶段配置共同决定命名空间。只调整 worker 数量或路由顺序不会使已有响应失效。reload 和保留映射的兼容升级复用匹配的命名空间，完整重启使用新命名空间。启动工作目录也参与命名空间计算，以区分相对路径指向的不同文件。只替换同路径静态文件、证书内容或自定义处理器代码时，配置指纹不会改变。若响应内容或适用对象发生变化，应在切换前发送 PURGE 或等待缓存过期。</li>
+<li>磁盘目录应为 worker 可读写的独立私有目录，放在静态服务根目录之外。磁盘只接收通过内存准入的完整对象。内联正文由进程内的路由直接持有，不写入共享缓存区或磁盘。磁盘命中保留原年龄和过期时间。失效立即阻止旧文件命中，文件在到期或容量淘汰时删除。</li>
+<li>每个 worker 的磁盘路由共用一个 I/O 线程，队列最多 32 个任务，在途记录预算 64 MiB。磁盘读等待上限 250 毫秒。目录不可写、队列满、文件损坏或读取超时均可继续使用内存和源站。目录按预算和对象上限分成至多 256 个分片，每片最多 256 个文件。按最早过期顺序淘汰，写入时及每 30 秒清理过期文件和遗留临时文件。原子替换期间每个正在写入的分片可额外占用一个临时文件。目录元数据和文件系统块对齐另计。</li>
+<li>同一目录使用一套分片数和额度，配置不同的路由应使用独立目录。重载改变分片布局时，新一代 worker 在首次写入或定期清理时先按新额度清理所有旧分片。遇到锁占用或 I/O 错误时跳过本次写入。切换成功后，旧代不能再按旧布局写入或清理。</li>
+<li><code>max_bytes</code> 计入正文、键、响应头、填充容量和对索引、分配开销的保守估算。内置内联正文已由路由持有，所有协议共用该分配，每个键只追加元数据。路由预算无法精确预测进程 RSS。估算总用量时要考虑启用缓存的路由数、worker 数和重载期间的新旧进程。正文与元数据之和超出预算时仍正常返回原响应。</li>
+<li>每个 worker 按路由维护 LRU 顺序。索引槽按需增长，移除条目后供后续填充复用。路由清空时释放扩容的槽数组。64 位平台上，使用默认上限 1,024 条时，每条路由的槽数组最多约 16 KiB。上限设为 65,536 条时，峰值容量对应约 1 MiB，条目减少后可能暂时保留。</li>
+<li>已收齐的缓冲响应可以按最近最少使用顺序替换旧条目。每次检查至多 32 个候选，无法腾出足够容量时保留原有条目。流式响应只用剩余字节暂存，已知长度先预留，未知长度按收到的数据增长。未开启合并时其他请求不等待填充。空间不足时跳过本次缓存。建议为正在传输的对象预留足够的字节预算，尤其是大文件。流式替换要等数据收齐才生效，超限、中断和截断不会挤走旧条目。被慢读者引用的条目在最后一次读取结束后才释放预算。</li>
+<li>每条有活动条目的路由至多使用一个 worker 定时器，分批回收已过期的条目和未完成的副本。写入失效会取消本地在途填充，其他 worker 在核对版本或到期时回收。</li>
+<li>HTTP/1 命中可以直接发送缓存中的共享字节。明文静态文件在确认可填充后才切换到文件线程读取，拒存时保留原生发送路径。未配置磁盘缓存时，Linux 明文 HTTP/1 对符合条件且至少 128 KiB 的文件使用匿名内存文件保存快照，封存后可用 <code>sendfile</code> 发送。每个进程最多占用 128 个此类描述符，同时限制在描述符软上限的 1/16 以内。无法创建快照时保留原文件发送。快照数据计入缓存预算，查看内存时还需考虑内核共享内存页。</li>
+</ul>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/README.md">modules/http/README.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/http/compression/"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>压缩与预压缩</a>
+    <a href="../../../docs/http/static/">静态文件服务<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#复用和失效">复用和失效</a><a href="#回源与过期策略">回源与过期策略</a><a href="#存储与回收">存储与回收</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

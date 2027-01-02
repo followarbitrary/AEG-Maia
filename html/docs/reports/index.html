@@ -1,0 +1,387 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>性能报告 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../docs/_static/site.css?v=7cdaec05b99b">
+<link rel="stylesheet" href="../../docs/_static/report.css?v=c7e3d1970a2a">
+<script defer src="../../docs/_static/site.js?v=2a27a64611d5" data-search-index="../../docs/_static/search.js?v=be48605d94bb"></script>
+<script defer src="../../docs/_static/report.js?v=4f15614e996f"></script>
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../"><img alt="" src="../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../">文档首页</a>
+    <a href="../../docs/start/">快速开始</a><a href="../../docs/config/">配置参考</a><a href="../../docs/reports/" aria-current="page">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../docs/">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../docs/"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../docs/reports/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader r-open">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../docs/reports/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../docs/">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>性能报告</span></nav>
+
+    <article data-page="reports"><div class="r-title"><h1>性能报告</h1>
+    <div class="r-release"><b>v0.1.0 · 4cab156</b><span>2027-01-02 实测</span></div>
+  </div>
+  <div class="r-interactive" hidden>
+    <div class="r-topics" role="group" aria-label="测试场景"><button type="button" data-test="http">HTTP/1.1</button>
+<button type="button" data-test="h2">HTTP/2</button>
+<button type="button" data-test="h3">HTTP/3</button>
+<button type="button" data-test="proxy">反向代理</button>
+<button type="button" data-test="files">静态文件</button>
+<button type="button" data-test="udp">UDP 重载</button></div>
+    <div class="r-head">
+      <div class="r-heading"><h2></h2><div class="r-meta"></div></div>
+      <div class="r-choices" role="group" aria-label="性能指标"></div>
+    </div>
+    <figure class="r-figure" aria-label="实测结果">
+      <div class="r-display">
+        <div class="r-left">
+          <div class="r-key"></div>
+          <div class="r-view">
+            <svg class="r-chart" role="img" xmlns="http://www.w3.org/2000/svg"></svg>
+            <div class="r-targets"></div>
+          </div>
+          <div class="r-x"></div>
+        </div>
+        <div class="r-side">
+          <div class="r-switch">
+            <b></b>
+            <div>
+              <button type="button" aria-label="上一轮" data-move="-1"><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg></button>
+              <button type="button" aria-label="下一轮" data-move="1"><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg></button>
+            </div>
+          </div>
+          <div class="r-current"></div>
+          <span class="r-announce" aria-live="polite"></span>
+        </div>
+      </div>
+      <figcaption><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg><span></span></figcaption>
+    </figure>
+    <div class="r-method"></div>
+    <details class="r-data"><summary>查看图表数据</summary><div></div></details>
+    <details class="r-origin"><summary>测试条件与数据来源</summary><div></div></details>
+  </div>
+  <div class="r-tables"><details name="report-scene" class="r-scene" data-scene="http">
+    <summary>HTTP/1.1 明文响应</summary>
+    <div class="r-meta">Linux ARM64 · 单 worker · 128 个长连接 · 2 B 内联响应</div>
+    <div class="r-summary">7 轮计时内完成 4,193,603 次请求，含收尾共校验 4,194,499 次，错误 0 次。</div>
+    <details name="report-metric" class="r-data" data-unit="请求/秒">
+    <summary>吞吐量</summary>
+    <div class="r-method">同机回环，预热 400 毫秒。每轮吞吐量按 2 秒计时窗口内成功完成的请求数计算。</div>
+    <table>
+      <caption>HTTP/1.1 明文响应 · 4cab156</caption>
+      <thead><tr><th>测试轮次</th><th>吞吐量（请求/秒）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="304561">304,561</td></tr><tr><td>第 2 轮</td><td data-value="313485.5">313,485.5</td></tr><tr><td>第 3 轮</td><td data-value="309161">309,161</td></tr><tr><td>第 4 轮</td><td data-value="281794.5">281,794.5</td></tr><tr><td>第 5 轮</td><td data-value="277839.5">277,839.5</td></tr><tr><td>第 6 轮</td><td data-value="304806">304,806</td></tr><tr><td>第 7 轮</td><td data-value="305154">305,154</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>304,806</td></tr></tfoot>
+    </table>
+  </details>
+<details name="report-metric" class="r-data" data-unit="ms">
+    <summary>P99</summary>
+    <div class="r-method">从客户端发出请求到完成响应校验，包含收尾请求。先算每轮的 P99，再取 7 轮中位数。</div>
+    <table>
+      <caption>HTTP/1.1 明文响应 · 4cab156</caption>
+      <thead><tr><th>测试轮次</th><th>P99（ms）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="0.617273">0.617</td></tr><tr><td>第 2 轮</td><td data-value="0.472152">0.472</td></tr><tr><td>第 3 轮</td><td data-value="0.476153">0.476</td></tr><tr><td>第 4 轮</td><td data-value="0.998387">0.998</td></tr><tr><td>第 5 轮</td><td data-value="0.97972">0.980</td></tr><tr><td>第 6 轮</td><td data-value="0.53575">0.536</td></tr><tr><td>第 7 轮</td><td data-value="0.544375">0.544</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>0.544</td></tr></tfoot>
+    </table>
+  </details>
+<details name="report-metric" class="r-data" data-unit="ms">
+    <summary>P99.9</summary>
+    <div class="r-method">从客户端发出请求到完成响应校验，包含收尾请求。先算每轮的 P99.9，再取 7 轮中位数。</div>
+    <table>
+      <caption>HTTP/1.1 明文响应 · 4cab156</caption>
+      <thead><tr><th>测试轮次</th><th>P99.9（ms）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="1.545245">1.545</td></tr><tr><td>第 2 轮</td><td data-value="0.541942">0.542</td></tr><tr><td>第 3 轮</td><td data-value="0.510693">0.511</td></tr><tr><td>第 4 轮</td><td data-value="1.498163">1.498</td></tr><tr><td>第 5 轮</td><td data-value="1.594786">1.595</td></tr><tr><td>第 6 轮</td><td data-value="0.746416">0.746</td></tr><tr><td>第 7 轮</td><td data-value="0.932166">0.932</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>0.932</td></tr></tfoot>
+    </table>
+  </details>
+    <details class="r-origin"><summary>测试条件与数据来源</summary>
+      <div>Apple M3 Pro 上的 Linux ARM64 虚拟机，4 vCPU、4 GiB 内存。仅通过同机回环测试，未注入延迟或丢包。HTTP 使用 1 个 worker，关闭访问日志。客户端闭环发压，每路预热 400 ms，每轮计时 2 秒。每个连接顺序发送 GET /bench，收到并校验上一次响应后再发送请求。结果仅适用于本次短时测试。
+        <code>AEG Maia · 4cab15639c7e6a7db146ab43ececf146ae574275</code>
+        <code>builds/http-only.toml · tools/http-load/run.py</code>
+        <code>tools/handbook/report/measurements/http.jsonl</code>
+      </div>
+    </details>
+  </details>
+<details name="report-scene" class="r-scene" data-scene="h2">
+    <summary>HTTP/2 加密响应</summary>
+    <div class="r-meta">Linux ARM64 · 单 worker · 4 个 TLS 连接 × 32 路流 · 2 B 内联响应</div>
+    <div class="r-summary">7 轮计时内完成 3,789,565 次请求，含收尾共校验 3,790,461 次，错误 0 次。</div>
+    <details name="report-metric" class="r-data" data-unit="请求/秒">
+    <summary>吞吐量</summary>
+    <div class="r-method">同机回环，预热 400 毫秒。每轮吞吐量按 2 秒计时窗口内成功完成的请求数计算。</div>
+    <table>
+      <caption>HTTP/2 加密响应 · 4cab156</caption>
+      <thead><tr><th>测试轮次</th><th>吞吐量（请求/秒）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="282686">282,686</td></tr><tr><td>第 2 轮</td><td data-value="291441">291,441</td></tr><tr><td>第 3 轮</td><td data-value="239975.5">239,975.5</td></tr><tr><td>第 4 轮</td><td data-value="240920">240,920</td></tr><tr><td>第 5 轮</td><td data-value="283673.5">283,673.5</td></tr><tr><td>第 6 轮</td><td data-value="280207.5">280,207.5</td></tr><tr><td>第 7 轮</td><td data-value="275879">275,879</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>280,207.5</td></tr></tfoot>
+    </table>
+  </details>
+<details name="report-metric" class="r-data" data-unit="ms">
+    <summary>P99</summary>
+    <div class="r-method">从客户端发出请求到完成响应校验，包含收尾请求。先算每轮的 P99，再取 7 轮中位数。</div>
+    <table>
+      <caption>HTTP/2 加密响应 · 4cab156</caption>
+      <thead><tr><th>测试轮次</th><th>P99（ms）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="1.140508">1.141</td></tr><tr><td>第 2 轮</td><td data-value="1.084884">1.085</td></tr><tr><td>第 3 轮</td><td data-value="1.730947">1.731</td></tr><tr><td>第 4 轮</td><td data-value="1.545578">1.546</td></tr><tr><td>第 5 轮</td><td data-value="1.13809">1.138</td></tr><tr><td>第 6 轮</td><td data-value="1.146749">1.147</td></tr><tr><td>第 7 轮</td><td data-value="1.189832">1.190</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>1.147</td></tr></tfoot>
+    </table>
+  </details>
+<details name="report-metric" class="r-data" data-unit="ms">
+    <summary>P99.9</summary>
+    <div class="r-method">从客户端发出请求到完成响应校验，包含收尾请求。先算每轮的 P99.9，再取 7 轮中位数。</div>
+    <table>
+      <caption>HTTP/2 加密响应 · 4cab156</caption>
+      <thead><tr><th>测试轮次</th><th>P99.9（ms）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="1.50458">1.505</td></tr><tr><td>第 2 轮</td><td data-value="1.386">1.386</td></tr><tr><td>第 3 轮</td><td data-value="4.350744">4.351</td></tr><tr><td>第 4 轮</td><td data-value="2.308514">2.309</td></tr><tr><td>第 5 轮</td><td data-value="1.488373">1.488</td></tr><tr><td>第 6 轮</td><td data-value="1.51754">1.518</td></tr><tr><td>第 7 轮</td><td data-value="3.21633">3.216</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>1.518</td></tr></tfoot>
+    </table>
+  </details>
+    <details class="r-origin"><summary>测试条件与数据来源</summary>
+      <div>Apple M3 Pro 上的 Linux ARM64 虚拟机，4 vCPU、4 GiB 内存。仅通过同机回环测试，未注入延迟或丢包。HTTP 使用 1 个 worker，关闭访问日志。客户端闭环发压，每路预热 400 ms，每轮计时 2 秒。通过 TLS 使用 HTTP/2。单连接每秒新建流上限配置为 100 万。结果仅适用于本次短时测试。
+        <code>AEG Maia · 4cab15639c7e6a7db146ab43ececf146ae574275</code>
+        <code>builds/http-only.toml · tools/http-load/run.py</code>
+        <code>tools/handbook/report/measurements/http.jsonl</code>
+      </div>
+    </details>
+  </details>
+<details name="report-scene" class="r-scene" data-scene="h3">
+    <summary>HTTP/3 加密响应</summary>
+    <div class="r-meta">Linux ARM64 · 单 worker · 4 个 QUIC 连接 × 32 路流 · 2 B 内联响应</div>
+    <div class="r-summary">7 轮计时内完成 3,603,644 次请求，含收尾共校验 3,604,540 次，错误 0 次。</div>
+    <details name="report-metric" class="r-data" data-unit="请求/秒">
+    <summary>吞吐量</summary>
+    <div class="r-method">同机回环，预热 400 毫秒。每轮吞吐量按 2 秒计时窗口内成功完成的请求数计算。</div>
+    <table>
+      <caption>HTTP/3 加密响应 · 4cab156</caption>
+      <thead><tr><th>测试轮次</th><th>吞吐量（请求/秒）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="272817.5">272,817.5</td></tr><tr><td>第 2 轮</td><td data-value="278228">278,228</td></tr><tr><td>第 3 轮</td><td data-value="255713">255,713</td></tr><tr><td>第 4 轮</td><td data-value="246271">246,271</td></tr><tr><td>第 5 轮</td><td data-value="255279.5">255,279.5</td></tr><tr><td>第 6 轮</td><td data-value="255375">255,375</td></tr><tr><td>第 7 轮</td><td data-value="238138">238,138</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>255,375</td></tr></tfoot>
+    </table>
+  </details>
+<details name="report-metric" class="r-data" data-unit="ms">
+    <summary>P99</summary>
+    <div class="r-method">从客户端发出请求到完成响应校验，包含收尾请求。先算每轮的 P99，再取 7 轮中位数。</div>
+    <table>
+      <caption>HTTP/3 加密响应 · 4cab156</caption>
+      <thead><tr><th>测试轮次</th><th>P99（ms）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="1.175339">1.175</td></tr><tr><td>第 2 轮</td><td data-value="1.150132">1.150</td></tr><tr><td>第 3 轮</td><td data-value="1.297961">1.298</td></tr><tr><td>第 4 轮</td><td data-value="1.400833">1.401</td></tr><tr><td>第 5 轮</td><td data-value="1.389457">1.389</td></tr><tr><td>第 6 轮</td><td data-value="1.326415">1.326</td></tr><tr><td>第 7 轮</td><td data-value="1.566415">1.566</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>1.326</td></tr></tfoot>
+    </table>
+  </details>
+<details name="report-metric" class="r-data" data-unit="ms">
+    <summary>P99.9</summary>
+    <div class="r-method">从客户端发出请求到完成响应校验，包含收尾请求。先算每轮的 P99.9，再取 7 轮中位数。</div>
+    <table>
+      <caption>HTTP/3 加密响应 · 4cab156</caption>
+      <thead><tr><th>测试轮次</th><th>P99.9（ms）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="1.465373">1.465</td></tr><tr><td>第 2 轮</td><td data-value="1.462915">1.463</td></tr><tr><td>第 3 轮</td><td data-value="1.655159">1.655</td></tr><tr><td>第 4 轮</td><td data-value="2.151602">2.152</td></tr><tr><td>第 5 轮</td><td data-value="2.434873">2.435</td></tr><tr><td>第 6 轮</td><td data-value="2.058373">2.058</td></tr><tr><td>第 7 轮</td><td data-value="2.092373">2.092</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>2.058</td></tr></tfoot>
+    </table>
+  </details>
+    <details class="r-origin"><summary>测试条件与数据来源</summary>
+      <div>Apple M3 Pro 上的 Linux ARM64 虚拟机，4 vCPU、4 GiB 内存。仅通过同机回环测试，未注入延迟或丢包。HTTP 使用 1 个 worker，关闭访问日志。客户端闭环发压，每路预热 400 ms，每轮计时 2 秒。通过 QUIC 使用 HTTP/3。关闭小响应合并，单连接每秒新建流上限配置为 100 万。结果仅适用于本次短时测试。
+        <code>AEG Maia · 4cab15639c7e6a7db146ab43ececf146ae574275</code>
+        <code>builds/http-only.toml · tools/http-load/run.py</code>
+        <code>tools/handbook/report/measurements/http.jsonl</code>
+      </div>
+    </details>
+  </details>
+<details name="report-scene" class="r-scene" data-scene="proxy">
+    <summary>HTTP/1.1 反向代理</summary>
+    <div class="r-meta">Linux ARM64 · 单 worker · 128 个长连接 · 2 B 上游响应</div>
+    <div class="r-summary">7 轮计时内完成 1,481,859 次请求，含收尾共校验 1,482,755 次，错误 0 次。</div>
+    <details name="report-metric" class="r-data" data-unit="请求/秒">
+    <summary>吞吐量</summary>
+    <div class="r-method">同机回环，预热 400 毫秒。每轮吞吐量按 2 秒计时窗口内成功完成的请求数计算。</div>
+    <table>
+      <caption>HTTP/1.1 反向代理 · 4cab156</caption>
+      <thead><tr><th>测试轮次</th><th>吞吐量（请求/秒）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="106827.5">106,827.5</td></tr><tr><td>第 2 轮</td><td data-value="108670">108,670</td></tr><tr><td>第 3 轮</td><td data-value="106622">106,622</td></tr><tr><td>第 4 轮</td><td data-value="106482.5">106,482.5</td></tr><tr><td>第 5 轮</td><td data-value="103432">103,432</td></tr><tr><td>第 6 轮</td><td data-value="104899.5">104,899.5</td></tr><tr><td>第 7 轮</td><td data-value="103996">103,996</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>106,482.5</td></tr></tfoot>
+    </table>
+  </details>
+<details name="report-metric" class="r-data" data-unit="ms">
+    <summary>P99</summary>
+    <div class="r-method">从客户端发出请求到完成响应校验，包含收尾请求。先算每轮的 P99，再取 7 轮中位数。</div>
+    <table>
+      <caption>HTTP/1.1 反向代理 · 4cab156</caption>
+      <thead><tr><th>测试轮次</th><th>P99（ms）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="1.377876">1.378</td></tr><tr><td>第 2 轮</td><td data-value="1.462581">1.463</td></tr><tr><td>第 3 轮</td><td data-value="1.771614">1.772</td></tr><tr><td>第 4 轮</td><td data-value="1.690574">1.691</td></tr><tr><td>第 5 轮</td><td data-value="1.96654">1.967</td></tr><tr><td>第 6 轮</td><td data-value="1.828457">1.828</td></tr><tr><td>第 7 轮</td><td data-value="1.800332">1.800</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>1.772</td></tr></tfoot>
+    </table>
+  </details>
+<details name="report-metric" class="r-data" data-unit="ms">
+    <summary>P99.9</summary>
+    <div class="r-method">从客户端发出请求到完成响应校验，包含收尾请求。先算每轮的 P99.9，再取 7 轮中位数。</div>
+    <table>
+      <caption>HTTP/1.1 反向代理 · 4cab156</caption>
+      <thead><tr><th>测试轮次</th><th>P99.9（ms）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="1.714407">1.714</td></tr><tr><td>第 2 轮</td><td data-value="1.799487">1.799</td></tr><tr><td>第 3 轮</td><td data-value="3.244069">3.244</td></tr><tr><td>第 4 轮</td><td data-value="2.403469">2.403</td></tr><tr><td>第 5 轮</td><td data-value="3.101664">3.102</td></tr><tr><td>第 6 轮</td><td data-value="6.453828">6.454</td></tr><tr><td>第 7 轮</td><td data-value="3.101456">3.101</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>3.101</td></tr></tfoot>
+    </table>
+  </details>
+    <details class="r-origin"><summary>测试条件与数据来源</summary>
+      <div>Apple M3 Pro 上的 Linux ARM64 虚拟机，4 vCPU、4 GiB 内存。仅通过同机回环测试，未注入延迟或丢包。HTTP 使用 1 个 worker，关闭访问日志。客户端闭环发压，每路预热 400 ms，每轮计时 2 秒。客户端与代理通过明文 HTTP/1.1 通信。上游为同机 Go 进程，返回固定长度响应，代理连接池最多保留 1,024 条空闲连接。结果仅适用于本次短时测试。
+        <code>AEG Maia · 4cab15639c7e6a7db146ab43ececf146ae574275</code>
+        <code>builds/http-only.toml · tools/http-load/run.py</code>
+        <code>tools/handbook/report/measurements/http.jsonl</code>
+      </div>
+    </details>
+  </details>
+<details name="report-scene" class="r-scene" data-scene="files">
+    <summary>HTTP/1.1 静态文件</summary>
+    <div class="r-meta">Linux ARM64 · 单 worker · 16 个长连接 · 4 KiB 热文件</div>
+    <div class="r-summary">7 轮计时内完成 839,308 次请求，含收尾共校验 839,420 次，错误 0 次。</div>
+    <details name="report-metric" class="r-data" data-unit="请求/秒">
+    <summary>吞吐量</summary>
+    <div class="r-method">同机回环，预热 400 毫秒。每轮吞吐量按 2 秒计时窗口内成功完成的请求数计算。</div>
+    <table>
+      <caption>HTTP/1.1 静态文件 · 4cab156</caption>
+      <thead><tr><th>测试轮次</th><th>吞吐量（请求/秒）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="59072.5">59,072.5</td></tr><tr><td>第 2 轮</td><td data-value="58905">58,905</td></tr><tr><td>第 3 轮</td><td data-value="60559.5">60,559.5</td></tr><tr><td>第 4 轮</td><td data-value="55461">55,461</td></tr><tr><td>第 5 轮</td><td data-value="60109">60,109</td></tr><tr><td>第 6 轮</td><td data-value="62218">62,218</td></tr><tr><td>第 7 轮</td><td data-value="63329">63,329</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>60,109</td></tr></tfoot>
+    </table>
+  </details>
+<details name="report-metric" class="r-data" data-unit="ms">
+    <summary>P99</summary>
+    <div class="r-method">从客户端发出请求到完成响应校验，包含收尾请求。先算每轮的 P99，再取 7 轮中位数。</div>
+    <table>
+      <caption>HTTP/1.1 静态文件 · 4cab156</caption>
+      <thead><tr><th>测试轮次</th><th>P99（ms）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="0.45675">0.457</td></tr><tr><td>第 2 轮</td><td data-value="0.651875">0.652</td></tr><tr><td>第 3 轮</td><td data-value="0.405083">0.405</td></tr><tr><td>第 4 轮</td><td data-value="0.821083">0.821</td></tr><tr><td>第 5 轮</td><td data-value="0.410208">0.410</td></tr><tr><td>第 6 轮</td><td data-value="0.393541">0.394</td></tr><tr><td>第 7 轮</td><td data-value="0.391417">0.391</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>0.410</td></tr></tfoot>
+    </table>
+  </details>
+<details name="report-metric" class="r-data" data-unit="ms">
+    <summary>P99.9</summary>
+    <div class="r-method">从客户端发出请求到完成响应校验，包含收尾请求。先算每轮的 P99.9，再取 7 轮中位数。</div>
+    <table>
+      <caption>HTTP/1.1 静态文件 · 4cab156</caption>
+      <thead><tr><th>测试轮次</th><th>P99.9（ms）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="0.874916">0.875</td></tr><tr><td>第 2 轮</td><td data-value="1.919956">1.920</td></tr><tr><td>第 3 轮</td><td data-value="0.542249">0.542</td></tr><tr><td>第 4 轮</td><td data-value="1.293457">1.293</td></tr><tr><td>第 5 轮</td><td data-value="0.537499">0.537</td></tr><tr><td>第 6 轮</td><td data-value="0.551166">0.551</td></tr><tr><td>第 7 轮</td><td data-value="0.540917">0.541</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>0.551</td></tr></tfoot>
+    </table>
+  </details>
+    <details class="r-origin"><summary>测试条件与数据来源</summary>
+      <div>Apple M3 Pro 上的 Linux ARM64 虚拟机，4 vCPU、4 GiB 内存。仅通过同机回环测试，未注入延迟或丢包。HTTP 使用 1 个 worker，关闭访问日志。客户端闭环发压，每路预热 400 ms，每轮计时 2 秒。通过明文 HTTP/1.1 反复请求同一份已预热的 /bench 文件。客户端使用标准库解析响应并校验全部 4,096 字节。此场景未请求手册首页。结果仅适用于本次短时测试。
+        <code>AEG Maia · 4cab15639c7e6a7db146ab43ececf146ae574275</code>
+        <code>builds/http-only.toml · tools/http-load/run.py</code>
+        <code>tools/handbook/report/measurements/static.jsonl</code>
+      </div>
+    </details>
+  </details>
+<details name="report-scene" class="r-scene" data-scene="udp">
+    <summary>普通 UDP 连续重载</summary>
+    <div class="r-meta">Linux ARM64 · 10,000 个持久会话 · 每批最多 64 个会话</div>
+    <div class="r-summary">连续重载后，10,000 个会话的源端口和后端均保持不变，新会话已接入新后端，错误 0 次。</div>
+    <details name="report-metric" class="r-data" data-unit="ms">
+    <summary>重载耗时</summary>
+    <div class="r-method">从发出重载命令计时，直到新一代 worker 就绪、旧一代全部退出。不含冷启动。</div>
+    <table>
+      <caption>普通 UDP 连续重载 · 4cab156</caption>
+      <thead><tr><th>重载轮次</th><th>重载耗时（ms）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="18.823">18.823</td></tr><tr><td>第 2 轮</td><td data-value="15.342">15.342</td></tr><tr><td>第 3 轮</td><td data-value="13.062">13.062</td></tr><tr><td>第 4 轮</td><td data-value="17.971">17.971</td></tr><tr><td>第 5 轮</td><td data-value="13.122">13.122</td></tr><tr><td>第 6 轮</td><td data-value="13.944">13.944</td></tr><tr><td>第 7 轮</td><td data-value="19.479">19.479</td></tr><tr><td>第 8 轮</td><td data-value="17.324">17.324</td></tr><tr><td>第 9 轮</td><td data-value="17.126">17.126</td></tr><tr><td>第 10 轮</td><td data-value="18.656">18.656</td></tr><tr><td>第 11 轮</td><td data-value="14.532">14.532</td></tr><tr><td>第 12 轮</td><td data-value="31.846">31.846</td></tr></tbody>
+      <tfoot><tr><th>12 轮中位数</th><td>17.225</td></tr></tfoot>
+    </table>
+  </details>
+<details name="report-metric" class="r-data" data-unit="ms">
+    <summary>窗口 P50</summary>
+    <div class="r-method">每轮遍历 10,000 个会话，统计 157 个窗口的完成时间。每个窗口最多收发 64 个会话的报文。</div>
+    <table>
+      <caption>普通 UDP 连续重载 · 4cab156</caption>
+      <thead><tr><th>重载轮次</th><th>窗口 P50（ms）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="0.296">0.296</td></tr><tr><td>第 2 轮</td><td data-value="0.296">0.296</td></tr><tr><td>第 3 轮</td><td data-value="0.301">0.301</td></tr><tr><td>第 4 轮</td><td data-value="0.312">0.312</td></tr><tr><td>第 5 轮</td><td data-value="0.3">0.300</td></tr><tr><td>第 6 轮</td><td data-value="0.306">0.306</td></tr><tr><td>第 7 轮</td><td data-value="0.297">0.297</td></tr><tr><td>第 8 轮</td><td data-value="0.298">0.298</td></tr><tr><td>第 9 轮</td><td data-value="0.33">0.330</td></tr><tr><td>第 10 轮</td><td data-value="0.304">0.304</td></tr><tr><td>第 11 轮</td><td data-value="0.305">0.305</td></tr><tr><td>第 12 轮</td><td data-value="0.329">0.329</td></tr></tbody>
+      <tfoot><tr><th>12 轮中位数</th><td>0.303</td></tr></tfoot>
+    </table>
+  </details>
+<details name="report-metric" class="r-data" data-unit="ms">
+    <summary>窗口 P99</summary>
+    <div class="r-method">每轮遍历 10,000 个会话，统计 157 个窗口的完成时间。每个窗口最多收发 64 个会话的报文。</div>
+    <table>
+      <caption>普通 UDP 连续重载 · 4cab156</caption>
+      <thead><tr><th>重载轮次</th><th>窗口 P99（ms）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="1.426">1.426</td></tr><tr><td>第 2 轮</td><td data-value="0.969">0.969</td></tr><tr><td>第 3 轮</td><td data-value="0.767">0.767</td></tr><tr><td>第 4 轮</td><td data-value="1.299">1.299</td></tr><tr><td>第 5 轮</td><td data-value="1.074">1.074</td></tr><tr><td>第 6 轮</td><td data-value="0.906">0.906</td></tr><tr><td>第 7 轮</td><td data-value="1.52">1.520</td></tr><tr><td>第 8 轮</td><td data-value="0.789">0.789</td></tr><tr><td>第 9 轮</td><td data-value="1.157">1.157</td></tr><tr><td>第 10 轮</td><td data-value="0.664">0.664</td></tr><tr><td>第 11 轮</td><td data-value="0.819">0.819</td></tr><tr><td>第 12 轮</td><td data-value="2.302">2.302</td></tr></tbody>
+      <tfoot><tr><th>12 轮中位数</th><td>1.022</td></tr></tfoot>
+    </table>
+  </details>
+    <details class="r-origin"><summary>测试条件与数据来源</summary>
+      <div>Apple M3 Pro 上的 Linux ARM64 虚拟机，4 vCPU、4 GiB 内存。仅通过同机回环测试，未注入延迟或丢包。从发出重载命令计时，直到新一代 worker 就绪、旧一代全部退出。不含冷启动。窗口延迟按整批回包计时。使用 Core 的 udp_sessions 验证普通 UDP 会话交接。起始 4 个 worker，随后按 2、3 交替配置。重载时每轮遍历所有会话一次，分成 157 个窗口，最后一个窗口含 16 个会话。结果仅适用于本次短时测试。
+        <code>AEG Maia · 4cab15639c7e6a7db146ab43ececf146ae574275</code>
+        <code>tools/udp_sessions.rs</code>
+        <code>tools/handbook/report/measurements/udp.txt</code>
+      </div>
+    </details>
+  </details></div></article>
+    <nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../docs/ops/ingress/"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>HTTP/3 双后端切换</a>
+    <a href="../../docs/">文档目录<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../docs/license/">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

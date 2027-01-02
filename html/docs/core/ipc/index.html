@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>IPC 与内存 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=7cdaec05b99b">
+
+<script defer src="../../../docs/_static/site.js?v=2a27a64611d5" data-search-index="../../../docs/_static/search.js?v=be48605d94bb"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/">快速开始</a><a href="../../../docs/config/">配置参考</a><a href="../../../docs/reports/">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a><div class="m-sub"><a href="../../../docs/core/">架构与启动</a><a href="../../../docs/core/workers/">模块与事件循环</a><a href="../../../docs/core/listeners/">监听、连接与解析</a><a href="../../../docs/core/timer/">定时器接口</a><a href="../../../docs/core/timer-runtime/">定时器调度</a><a href="../../../docs/core/ipc/" aria-current="page">IPC 与内存</a><a href="../../../docs/core/shared-memory/">跨代共享内存</a><a href="../../../docs/core/protocols/">Core 与业务协议</a></div>
+<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/core/">Core 运行时</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>IPC 与内存</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/core/">架构与启动</a><a href="../../../docs/core/workers/">模块与事件循环</a><a href="../../../docs/core/listeners/">监听、连接与解析</a><a href="../../../docs/core/timer/">定时器接口</a><a href="../../../docs/core/timer-runtime/">定时器调度</a><a href="../../../docs/core/ipc/" aria-current="page">IPC 与内存</a><a href="../../../docs/core/shared-memory/">跨代共享内存</a><a href="../../../docs/core/protocols/">Core 与业务协议</a></details>
+    <article data-page="core" class="m-prose"><h1 id="ipc-与内存">IPC 与内存</h1>
+<h3 id="通信-fd">通信 fd</h3>
+<p>本节介绍 Linux 的描述符和信号机制。Windows 的对应机制见 <a href="../../../docs/ops/windows/#windows-运行方式">Windows 运行方式</a>。两端都使用 v11 控制帧和独立的 peer 数据协议。每个 master 和它启动的 worker 须使用同一版本。新旧 master 之间使用独立的<a href="../../../docs/ops/upgrade/#二进制热升级">二进制热升级协议</a>，各自与本代 worker 通信。Rust 调用方需删除 <code>ProcessConfig</code> 字面量里的 <code>listen</code> 字段。直接用结构体字面量构造 <code>LogConfig</code>、<code>LogRotation</code>、<code>AccessLog</code>、<code>TlsContextSpec</code>、<code>HttpTlsConfig</code> 或 <code>TlsHandshakeInfo</code> 的调用方需补齐新增字段或沿用默认值。</p>
+<p>worker 在 epoll 报告控制通道就绪后才接收消息，每轮优先处理最多 64 帧，剩余帧由水平触发事件继续唤醒。Linux 的 <code>Channel::recv</code> 每个接收线程复用一组 256 KiB 帧缓冲和辅助数据缓冲，同一线程上的多个通道共用这组缓冲。</p>
+<p>master 与 worker 使用非阻塞 Unix SOCK_SEQPACKET socketpair 和 epoll。外部配置仍为 TOML。<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/ipc.rs">控制协议 v11</a> 使用 20 字节小端头（magic、version、kind、payload_len、fd_count、保留位），头与 payload 合计最多 256 KiB。Init 配置快照在 <code>workers</code> 之后用一个小端 u64 编码 <code>network_event_batch</code>，随后编码 CPU 亲和性、可选身份和六项可选进程限额。限额之后紧接 <code>pid_file</code>，监听地址随各模块配置传递。快照保留定时器后端标记，并按顺序用两个小端 u64 编码 <code>shared_bytes</code> 和 <code>region_bytes</code>。<code>UdpOwnership(bool)</code> 控制帧使用类型 10，载荷为一个字节，0 收回、1 授予全部 UDP 接收权。<code>UdpRelease(indices)</code> 使用类型 11，传递严格递增的监听索引，worker 释放对应队列的接收权后原样回执。若优雅停机与接收权交接重叠，类型 12 的 <code>QuitAwaitUdp</code> 要求已提交的新接收方先停止接纳请求，等旧代释放监听后只为旧 QUIC 流转交数据。类型 13 的 <code>UdpGrant(indices)</code> 可提前授予部分已完成交接的队列。以上消息均不携带 FD。Init 在日志输出列表后依次编码大小阈值、时间间隔、单字节的 <code>daily</code> 开关、可选字符串 <code>daily_at</code> 和 <code>cron</code>、保留份数和压缩开关。两项可选字符串各以 0 或 1 标记是否存在，存在时紧跟小端 u32 字节数及 UTF-8 内容。随后用小端 u32 编码 <code>logging.worker_queue_records</code>，再用小端 u64 编码 <code>logging.worker_queue_wait_ms</code>。Linux 的 <code>ReopenLog</code>（类型 14）按文件首次出现的顺序传递索引和一个 <code>SCM_RIGHTS</code> 描述符。Windows 的 <code>ReopenHandle</code>（类型 15）携带索引、master PID、句柄值和文件身份。worker 使用 <code>LogReopened</code>（类型 16）确认结果。二进制升级使用 <code>PrepareUpgrade</code>（类型 22）准备监听，提交后再用 <code>Activate</code> 开始接收。共享映射由 fork 继承。控制帧不传递映射内容、定时器对象、TimerId、节点或回调。</p>
+<p>协议分别编码固定宽度整数、布尔和枚举标记、带长度前缀的 UTF-8 字符串、路径及有界递归 TOML 值。模块配置保留整数、浮点和日期时间等类型，拒绝 nan 和 inf，编码不依赖 Rust 结构体布局、指针或主机字长。单集合最多 4096 项，整帧 TOML 最多 8192 个节点，嵌套深度最多 32 层，超限直接报错。</p>
+<p>InitFrame/WorkerIdentity、RemovePeerFrame/PeerKey、FailureFrame 和 FrameHeader 封装相关字段。解码拒绝错误的 magic、版本或类型、非零保留位、异常长度、尾随字节、无效 UTF-8、过深嵌套、重复键和错误的 FD 声明。Linux 上类型 14、19 和 21 各携带一个 FD，其余控制消息（包括 AddPeer 和 PrepareUpgrade）必须携带 0 个 FD。Channel 核验实际收到的 FD 数，遇到解码、截断或数量错误就释放 OwnedFd。Linux worker 因描述符耗尽未收到新日志 FD 时保留原文件并请求重试。旧版控制帧及旧 JSON 帧都会被拒绝。</p>
+<p>worker 在 fork 后从 master 继承 peer 身份快照和各槽位最近一次确认退出的启动序号，运行中通过不带 FD 的 AddPeer/RemovePeer 更新目录。<code>WorkerContext::incarnation</code> 标识本次启动，<code>PeerDirectory::reaped()</code> 只记录 master 确认的退出。单凭 peer 目录中没有某个身份，无法判断它已退出。每个worker仅保留自己的master-worker控制端，不建立两两socketpair网格，也不借用其他worker的channel。退出/补拉通知带incarnation，避免slot复用后的旧通知误删新身份；peer目录仍覆盖活跃代与排空代。核心管理控制fd与跨worker共享监听fd；连接fd由worker侧Acceptor接受或Connector主动创建，再交给模块安全I/O包装。业务不直接调用raw socket接口，master不是所有网络FD的创建者。</p>
+<p>PeerDirectory 只提供身份元数据，直接业务消息由 <code>WorkerContext::peer_transport</code> 提供。每个 worker 独占一个非阻塞 Unix datagram 抽象地址邮箱，地址包含每个 master 的随机命名空间及 slot/incarnation。master 在 fork 前创建本次邮箱，fork 后关闭自己的副本。发送方直接投递目标 worker 的邮箱，master 不转发、不接收业务 payload。worker 将邮箱接入自己的 epoll，每个 worker 只额外持有一个数据邮箱 FD。控制帧出站遇到 WouldBlock 时排队重试。peer 身份更新使用控制协议 v11，不携带 FD。<strong>peer 业务数据帧的独立协议保持不变</strong>。底层 Channel 保留通过 sendmsg 辅助数据 SCM_RIGHTS 传递 FD 的能力。
+master 对每个 worker 的待发控制队列同时限制为 1024 帧及 1MiB 编码字节（含帧头）。正常背压保留队首和 FIFO；触限前先尝试发送并重检预算，避免把批量拓扑更新误判为拥塞。真实背压下仍超过任一上限则记录原因、清理该队列并 SIGKILL 不可达 worker，等待 waitpid 后按原补拉/退役策略处理，不静默跳过生命周期消息，也不停止其他 worker。该限制不改变 worker 间直连业务消息的独立数据通道。</p>
+<p>模块调用<code>ctx.peer_transport.try_send(&amp;target, module_name, payload)</code>，由目标模块的<code>Module::on_peer_message(PeerMessage, &amp;WorkerContext)</code>处理；<code>PeerMessage.sender</code>给出经检查的源身份。应从当前<code>ctx.peers.peers()</code>选择完整目标，不要只保存slot：补拉或跨代后，陈旧身份不能静默投递给新进程。数据帧独立于控制帧，携带完整源/目标身份和模块名；Linux接收端核对内核SCM_CREDENTIALS中的发送PID、当前peer目录及目标身份。未知/失效源、错误目标、畸形或截断帧及意外传入FD会被拒绝；意外FD被关闭。</p>
+<p>单条payload最多<code>peer::MAX_PEER_PAYLOAD</code>（16KiB），模块名最多256个UTF-8字节。发送是原子、非阻塞的，不建立隐式用户态队列：WouldBlock时由模块保存有界待发送状态并在后续tick重试，不要让它作为tick错误退出整个worker。成功仅表示本地内核接收该数据报，不保证对方已执行回调或业务成功；接收方退出、peer拓扑与数据到达顺序等可能导致消息无法处理。业务需要ACK、超时、幂等或重试时自行定义，不提供持久化、恰好一次或自动RPC。每轮最多处理16条数据消息，先处理控制消息，避免业务邮箱持续繁忙饿死生命周期。</p>
+<p>peer回调在排空期间仍可执行，模块应停止发起不必要的新请求，但保留在途回复所需资源；通过<code>is_drained</code>计入未完成peer任务，并在stop中终止自己的线程/重试队列。默认回调拒绝消息；回调返回错误仅记录该消息失败，不直接终止worker。事件总线仍只在单个worker内同步发布，不是此跨worker数据通道的替代品。</p>
+<p>每次建代在fork前保守预检RLIMIT_NOFILE，低限额时拒绝候选代并保留活跃代。上限256 worker是配置校验边界，不承诺任意nofile下均可并存多代；master的峰值还包括各worker的控制端和fork前临时复制的listener fd，但不再有peer fd复制。部署时应随worker数量、监听数及draining上限提高nofile。</p>
+<p>这些是同一应用内的可信worker，不是互不信任插件间的安全边界。数据邮箱检查内核PID和worker身份以排除陈旧/无关来源，但不声称隔离同进程内的恶意Rust模块；也没有加密或业务授权。控制通道本身不提供模块级消息鉴权。</p>
+<h3 id="私有内存池">私有内存池</h3>
+<p>BufferPool 在 worker 启动后创建，不在 master 建带锁缓存。2次幂分桶，RAII 归还时清零整个桶，限制<strong>空闲缓存字节</strong>并周期清理过期项。默认8MiB缓存、30秒 idle；缓存不是内存预算，不限制业务分配及正在使用的缓冲。回收将内存归还分配器，但分配器可能保留页，<strong>不保证 RSS 立即下降</strong>。</p>
+<h3 id="跨代共享区">跨代共享区</h3>
+<p>Linux master 在首次 fork 前创建禁止调整大小的 memfd，以 <code>MAP_SHARED</code> 映射并在升级时传递文件描述符。Windows master 创建命名文件映射，交接时传递映射和互斥量的原命名空间。<strong>补拉、reload 和兼容二进制升级的所有 worker 共用同一块映射</strong>，包括正在排空的旧代。完整重启会创建新映射。</p>
+<p>模块通过 <code>Module::shared_zones</code> 声明 <code>ZoneSpec</code>，Registry 为名称添加 <code>module::</code> 前缀。原 <code>Module::shared_regions</code> 和 <code>RegionSpec { name, bytes }</code> 仍可声明单分片原始区。Worker 通过 <code>ctx.shared.region(&quot;module::name&quot;)</code> 挂接。名称、顺序、容量、版本、分片参数和键语义在 Master 生命周期内固定。详见<a href="../../../docs/core/shared-memory/">布局、恢复、模块示例与迁移说明</a>。</p>
+<pre data-lang="toml"><code><span class="hljs-section">[memory]</span>
+<span class="hljs-attr">shared_bytes</span> = <span class="hljs-number">1048576</span>
+<span class="hljs-attr">region_bytes</span> = <span class="hljs-number">1048576</span></code></pre>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>参数</th>
+<th>默认值</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>shared_bytes</code></td>
+<td>1 MiB</td>
+<td>映射的基础空间，至少 4096 字节，包括 Accept Mutex 和原子计数槽。</td>
+</tr>
+<tr>
+<td><code>region_bytes</code></td>
+<td>1 MiB</td>
+<td>所有模块的具名区域共用的额外预算，包括区域头、分片锁、状态和对齐开销。只在没有具名区域时才可设为 0。</td>
+</tr>
+</tbody>
+</table></div>
+<p>映射大小包含 <code>shared_bytes</code>、具名区域所需的额外空间和 Core 单独预留的<a href="../../../docs/core/shared-memory/#布局与偏移">进程退出目录及统计槽</a>（约 2 MiB）。Linux 和 Windows 的 <code>check</code>、启动和 reload 都会检查布局。任一参数变更都需要完整重启。旧配置中的 <code>generation_shared_bytes</code> 仍可作为 <code>region_bytes</code> 的别名，两者请只写一个。升级时请按下述容量要求核对旧值。</p>
+<h4 id="http-容量规划">HTTP 容量规划</h4>
+<p>HTTP 在首次启动时预留准入表 <code>http::admission</code>、上游池 <code>http::upstream_pool</code>、缓存失效计数器 <code>http::cache_epochs</code> 和共享缓存区 <code>http::cache_hot</code>。即使最初没有监听或未启用缓存，这四个区域也会占用 <code>region_bytes</code>。新共享缓存区为并发回源和兼容 reload 保留响应，默认上游池容量从 384 KiB 调整为 256 KiB。布局变更需要完整重启，升级前请按<a href="../../../docs/http/limits/#http-容量规划">容量公式和跨代占用</a>重新核对预算。</p>
+<h3 id="共享区访问与恢复">共享区访问与恢复</h3>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/memory.rs">Core</a> 支持原始字节、固定原子区和按分片分配的 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/memory/slab.rs">Slab</a>。<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/containers.rs">可选容器</a> 包括 Counter、Bitmap、Dict、Queue、RingBuffer 和 RBTree。Core 不决定过期、淘汰或覆盖策略。原子槽仍支持顺序一致的 <code>load</code>、<code>store</code> 和 <code>fetch_add</code>。Echo 使用原子计数器，HTTP 准入表和上游池保留自定义布局。</p>
+<p>Linux 使用进程共享 robust mutex，Windows 使用内核互斥量。获取锁不会阻塞等待，原始守卫只通过有界复制或 <code>with_bytes</code> 闭包提供字节访问。自定义布局在持有者死亡后须验证或修复，再调用 <code>make_consistent</code>。未恢复就释放会永久隔离对应分片。Master 不根据退出通知、PID 或超时强制清锁。业务可用 <code>begin_update</code> 和 <code>commit_update</code> 标记中断写入。提示值 <code>region_hint</code> 只供估算，增额必须在锁内复核。持有守卫的进程不得 fork，其他进程持锁不妨碍 Master 创建新代。</p>
+<p><strong>从不支持热升级的版本迁移时，需完整重启并重新检查容量。</strong> 每个 Zone 需要额外的 96 字节头和每片 8 字节状态，另计锁和填充。保留旧程序和配置供回滚。详见<a href="../../../docs/core/shared-memory/#迁移与回滚">升级步骤</a>。</p>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/README.md">README.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/core/timer-runtime/"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>定时器调度</a>
+    <a href="../../../docs/core/shared-memory/">跨代共享内存<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#通信-fd">通信 fd</a><a href="#私有内存池">私有内存池</a><a href="#跨代共享区">跨代共享区</a><a href="#共享区访问与恢复">共享区访问与恢复</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

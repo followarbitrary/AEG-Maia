@@ -1,0 +1,171 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 886.2285166666668 1080.6999999999998" width="886.2285166666668" height="1080.6999999999998" style="--bg:#f7faff;--fg:#193455;--accent:#255fe8;background:var(--bg)">
+<style>
+
+  text { font-family: 'system-ui', system-ui, sans-serif; }
+  svg {
+    /* Derived from --bg and --fg (overridable via --line, --accent, etc.) */
+    --_text:          var(--fg);
+    --_text-sec:      var(--muted, color-mix(in srgb, var(--fg) 60%, var(--bg)));
+    --_text-muted:    var(--muted, color-mix(in srgb, var(--fg) 40%, var(--bg)));
+    --_text-faint:    color-mix(in srgb, var(--fg) 25%, var(--bg));
+    --_line:          var(--line, color-mix(in srgb, var(--fg) 50%, var(--bg)));
+    --_arrow:         var(--accent, color-mix(in srgb, var(--fg) 85%, var(--bg)));
+    --_node-fill:     var(--surface, color-mix(in srgb, var(--fg) 3%, var(--bg)));
+    --_node-stroke:   var(--border, color-mix(in srgb, var(--fg) 20%, var(--bg)));
+    --_group-fill:    var(--bg);
+    --_group-hdr:     color-mix(in srgb, var(--fg) 5%, var(--bg));
+    --_inner-stroke:  color-mix(in srgb, var(--fg) 12%, var(--bg));
+    --_key-badge:     color-mix(in srgb, var(--fg) 10%, var(--bg));
+  }
+</style>
+<defs>
+  <marker id="arrowhead" markerWidth="8" markerHeight="5" refX="7" refY="2.5" orient="auto">
+    <polygon points="0 0, 8 2.5, 0 5" fill="var(--_arrow)" stroke="var(--_arrow)" stroke-width="0.75" stroke-linejoin="round" />
+  </marker>
+  <marker id="arrowhead-start" markerWidth="8" markerHeight="5" refX="1" refY="2.5" orient="auto-start-reverse">
+    <polygon points="8 0, 0 2.5, 8 5" fill="var(--_arrow)" stroke="var(--_arrow)" stroke-width="0.75" stroke-linejoin="round" />
+  </marker>
+</defs>
+<polyline class="edge" data-from="_start" data-to="Live" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="196.79525000000007,979.8 196.79525000000007,1009.8 198.47263333333342,1009.8 198.47263333333342,1021.8" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Live" data-to="Stage" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="215.3443000000001,1021.8 215.3443000000001,1009.8 225.45375000000007,1009.8 225.45375000000007,1009.8 219.21500000000006,1009.8 219.21500000000006,750.6" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Stage" data-to="Freeze" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="189.9933333333334,713.7 189.9933333333334,695.7 180.58666666666673,695.7 180.58666666666673,167.8 279.46966666666674,167.8 279.46966666666674,58.900000000000006" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Freeze" data-to="Barrier" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="311.5716666666668,58.900000000000006 311.5716666666668,94.9 404.57233333333346,94.9 404.57233333333346,106.9" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Stage" data-to="Abort" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="启动或同步失败" points="175.38250000000005,750.6 175.38250000000005,780.6 166,780.6 166,848.9 158.19775000000004,848.9 158.19775000000004,866.9" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Freeze" data-to="Abort" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="清尾超时" points="247.36766666666676,58.900000000000006 247.36766666666676,155.8 51,155.8 51,848.9 70.53275000000002,848.9 70.53275000000002,866.9" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Barrier" data-to="Abort" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="提交前检查失败" points="360.7398333333334,143.8 360.7398333333334,179.8 108.5,179.8 108.5,848.9 114.36525000000002,848.9 114.36525000000002,866.9" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Abort" data-to="Live" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="原端确认恢复" points="114.36525000000002,903.8 114.36525,1009.8 181.60096666666675,1009.8 181.60096666666675,1021.8" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Barrier" data-to="Commit" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="全部队列通过" points="404.57233333333346,143.8 404.57233333333346,260.1" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Commit" data-to="Serving" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="全员就绪" points="404.57233333333346,297 404.57233333333346,450.20000000000005 367.52066666666684,450.20000000000005 367.52066666666684,474.20000000000005 404.57233333333346,474.20000000000005 404.57233333333346,707.7 417.64483333333345,707.7 417.64483333333345,713.7" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Commit" data-to="Partial" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="缺员已隔离" points="368.14983333333345,297 368.14983333333345,438.20000000000005 234.70791666666673,438.20000000000005 234.70791666666673,542.5000000000001 250.33625000000006,542.5000000000001 250.33625000000006,554.5000000000001" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Partial" data-to="Serving" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="重装或补拉成功" points="284.07958333333335,591.4000000000001 284.07958333333335,627.4000000000001 462.07233333333346,627.4000000000001 462.07233333333346,707.7 461.47733333333343,707.7 461.47733333333343,713.7" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Partial" data-to="Stage" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="缺片已对账" points="250.33625000000006,591.4000000000001 250.33625000000006,695.7 248.43666666666672,695.7 248.43666666666672,713.7" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Live" data-to="Recover" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="执行者退出或撤权" points="232.21596666666676,1021.8 232.21596666666676,997.8 669.6935166666667,997.8 669.6935166666667,607.1000000000001 553.3001333333334,607.1000000000001 553.3001333333334,450.20000000000005" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Freeze" data-to="Recover" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="未封尾即退出" points="343.67366666666675,58.900000000000006 343.67366666666675,82.9 564.9394,82.9 564.9394000000001,413.30000000000007" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Commit" data-to="Recover" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="新执行者故障" points="440.9948333333334,297 440.9948333333334,333 506.7430666666668,333 506.7430666666668,413.30000000000007" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Recover" data-to="Partial" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="仅 UDP 进入 Parked" points="483.46453333333346,450.20000000000005 483.46453333333346,462.20000000000005 309.9123333333334,462.20000000000005 309.9123333333334,542.5000000000001 284.07958333333335,542.5000000000001 284.07958333333335,554.5000000000001" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Recover" data-to="Serving" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="重装或补拉获权" points="518.3823333333335,450.20000000000005 518.3823333333335,707.7 505.3098333333335,707.7 505.3098333333335,713.7" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Recover" data-to="Live" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="回滚后的旧代补拉" points="588.2179333333333,450.20000000000005 588.2179333333333,583.1000000000001 786.3835166666668,583.1000000000001 786.3835166666668,1009.8 249.08763333333343,1009.8 249.08763333333343,1021.8" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Stage" data-to="Stop" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="stop" points="263.04750000000007,750.6 263.04750000000007,816.6 274.4891333333333,816.6 274.4891333333333,860.9 421.15436666666676,860.9 421.15436666666676,866.9" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Barrier" data-to="Stop" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="stop" points="448.40483333333344,143.8 448.40483333333344,179.8 633.1357333333333,179.8 633.1357333333333,595.1000000000001 606.1935166666667,595.1000000000001 606.1935166666667,860.9 487.33036666666675,860.9 487.33036666666675,866.9" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Serving" data-to="Stop" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="stop" points="461.47733333333343,750.6 461.47733333333343,860.9 454.2423666666667,860.9 454.2423666666667,866.9" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Stop" data-to="_end" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="454.2423666666667,903.8 454.2423666666667,951.8" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<g class="edge-label" data-from="Stage" data-to="Abort" data-label="启动或同步失败">
+  <rect x="115.5" y="787.6" width="100.81000000000002" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="165.905" y="802.75" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">启动或同步失败</text>
+</g>
+<g class="edge-label" data-from="Freeze" data-to="Abort" data-label="清尾超时">
+  <rect x="18" y="602.1000000000001" width="65.17" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="50.585" y="617.2500000000001" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">清尾超时</text>
+</g>
+<g class="edge-label" data-from="Barrier" data-to="Abort" data-label="提交前检查失败">
+  <rect x="57.99999999999999" y="634.4000000000001" width="100.81000000000002" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="108.405" y="649.5500000000001" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">提交前检查失败</text>
+</g>
+<g class="edge-label" data-from="Abort" data-to="Live" data-label="原端确认恢复">
+  <rect x="69.86525" y="948.5" width="88.93" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="114.33025" y="963.65" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">原端确认恢复</text>
+</g>
+<g class="edge-label" data-from="Barrier" data-to="Commit" data-label="全部队列通过">
+  <rect x="360.0723333333334" y="186.8" width="88.93" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="404.53733333333344" y="201.95000000000002" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">全部队列通过</text>
+</g>
+<g class="edge-label" data-from="Commit" data-to="Serving" data-label="全员就绪">
+  <rect x="371.57233333333346" y="590.1000000000001" width="65.17" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="404.15733333333344" y="605.2500000000001" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">全员就绪</text>
+</g>
+<g class="edge-label" data-from="Commit" data-to="Partial" data-label="缺员已隔离">
+  <rect x="195.70791666666673" y="448.9000000000001" width="77.05000000000001" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="234.23291666666674" y="464.05000000000007" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">缺员已隔离</text>
+</g>
+<g class="edge-label" data-from="Partial" data-to="Serving" data-label="重装或补拉成功">
+  <rect x="411.57233333333346" y="646.4000000000001" width="100.81000000000002" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="461.9773333333335" y="661.5500000000001" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">重装或补拉成功</text>
+</g>
+<g class="edge-label" data-from="Partial" data-to="Stage" data-label="缺片已对账">
+  <rect x="211.33625000000006" y="634.4000000000001" width="77.05000000000001" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="249.86125000000007" y="649.5500000000001" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">缺片已对账</text>
+</g>
+<g class="edge-label" data-from="Live" data-to="Recover" data-label="执行者退出或撤权">
+  <rect x="613.1935166666667" y="960.5" width="112.69000000000001" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="669.5385166666667" y="975.65" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">执行者退出或撤权</text>
+</g>
+<g class="edge-label" data-from="Freeze" data-to="Recover" data-label="未封尾即退出">
+  <rect x="520.4394000000001" y="307.70000000000005" width="88.93" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="564.9044000000001" y="322.85" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">未封尾即退出</text>
+</g>
+<g class="edge-label" data-from="Commit" data-to="Recover" data-label="新执行者故障">
+  <rect x="462.2430666666668" y="340" width="88.93" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="506.7080666666668" y="355.15" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">新执行者故障</text>
+</g>
+<g class="edge-label" data-from="Recover" data-to="Partial" data-label="仅 UDP 进入 Parked">
+  <rect x="251.9123333333334" y="481.20000000000005" width="115.66000000000001" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="309.7423333333334" y="496.35" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">仅 UDP 进入 Parked</text>
+</g>
+<g class="edge-label" data-from="Recover" data-to="Serving" data-label="重装或补拉获权">
+  <rect x="467.8823333333334" y="614.1000000000001" width="100.81000000000002" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="518.2873333333334" y="629.2500000000001" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">重装或补拉获权</text>
+</g>
+<g class="edge-label" data-from="Recover" data-to="Live" data-label="回滚后的旧代补拉">
+  <rect x="729.8835166666668" y="972.5" width="112.69000000000001" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="786.2285166666668" y="987.65" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">回滚后的旧代补拉</text>
+</g>
+<g class="edge-label" data-from="Stage" data-to="Stop" data-label="stop">
+  <rect x="255.4891333333333" y="823.6" width="37.846000000000004" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="274.4121333333333" y="838.75" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">stop</text>
+</g>
+<g class="edge-label" data-from="Barrier" data-to="Stop" data-label="stop">
+  <rect x="587.1935166666667" y="823.6" width="37.846000000000004" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="606.1165166666667" y="838.75" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">stop</text>
+</g>
+<g class="edge-label" data-from="Serving" data-to="Stop" data-label="stop">
+  <rect x="442.47733333333343" y="799.6" width="37.846000000000004" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="461.40033333333344" y="814.75" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">stop</text>
+</g>
+<g class="node" data-id="Live" data-label="旧代服务" data-shape="rounded">
+  <rect x="164.72930000000008" y="1021.8" width="101.22999999999999" height="36.900000000000006" rx="6" ry="6" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="215.3443000000001" y="1040.25" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">旧代服务</text>
+</g>
+<g class="node" data-id="Stage" data-label="候选预装与增量同步" data-shape="rounded">
+  <rect x="131.55000000000007" y="713.7" width="175.32999999999998" height="36.900000000000006" rx="6" ry="6" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="219.21500000000006" y="732.1500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">候选预装与增量同步</text>
+</g>
+<g class="node" data-id="Freeze" data-label="设防、停读并清尾" data-shape="rounded">
+  <rect x="215.26566666666676" y="22" width="160.51" height="36.900000000000006" rx="6" ry="6" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="295.5206666666668" y="40.45" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">设防、停读并清尾</text>
+</g>
+<g class="node" data-id="Barrier" data-label="旧代冻结，候选无权" data-shape="rounded">
+  <rect x="316.90733333333344" y="106.9" width="175.32999999999998" height="36.900000000000006" rx="6" ry="6" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="404.5723333333334" y="125.35000000000001" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">旧代冻结，候选无权</text>
+</g>
+<g class="node" data-id="Abort" data-label="取消候选并恢复旧代" data-shape="rounded">
+  <rect x="26.70025000000003" y="866.9" width="175.32999999999998" height="36.900000000000006" rx="6" ry="6" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="114.36525000000002" y="885.35" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">取消候选并恢复旧代</text>
+</g>
+<g class="node" data-id="Commit" data-label="归属决议已提交" data-shape="rounded">
+  <rect x="331.72733333333343" y="260.1" width="145.69" height="36.900000000000006" rx="6" ry="6" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="404.5723333333334" y="278.55" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">归属决议已提交</text>
+</g>
+<g class="node" data-id="Serving" data-label="新代服务，旧代清理" data-shape="rounded">
+  <rect x="373.81233333333347" y="713.7" width="175.32999999999998" height="36.900000000000006" rx="6" ry="6" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="461.4773333333335" y="732.1500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">新代服务，旧代清理</text>
+</g>
+<g class="node" data-id="Recover" data-label="证明停权并核清 UDP" data-shape="rounded">
+  <rect x="448.54673333333346" y="413.30000000000007" width="174.58899999999997" height="36.900000000000006" rx="6" ry="6" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="535.8412333333334" y="431.75000000000006" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">证明停权并核清 UDP</text>
+</g>
+<g class="node" data-id="Partial" data-label="部分服务" data-shape="rounded">
+  <rect x="216.59291666666672" y="554.5000000000001" width="101.22999999999999" height="36.900000000000006" rx="6" ry="6" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="267.20791666666673" y="572.9500000000002" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">部分服务</text>
+</g>
+<g class="node" data-id="Stop" data-label="停止 UDP 业务" data-shape="rounded">
+  <rect x="388.06636666666674" y="866.9" width="132.352" height="36.900000000000006" rx="6" ry="6" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="454.2423666666667" y="885.35" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">停止 UDP 业务</text>
+</g>
+<g class="node" data-id="_start" data-label="" data-shape="state-start">
+  <circle cx="196.79525000000007" cy="965.8" r="12" fill="var(--_text)" stroke="none" />
+</g>
+<g class="node" data-id="_end" data-label="" data-shape="state-end">
+  <circle cx="454.2423666666667" cy="965.8" r="12" fill="none" stroke="var(--_text)" stroke-width="1.5" />
+  <circle cx="454.2423666666667" cy="965.8" r="8" fill="var(--_text)" stroke="none" />
+</g>
+</svg>

@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>可信代理与访问日志 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=7cdaec05b99b">
+
+<script defer src="../../../docs/_static/site.js?v=2a27a64611d5" data-search-index="../../../docs/_static/search.js?v=be48605d94bb"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/">快速开始</a><a href="../../../docs/config/">配置参考</a><a href="../../../docs/reports/">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a><div class="m-sub"><a href="../../../docs/http/">快速开始与最小配置</a><a href="../../../docs/http/architecture/">架构、请求与换代</a><a href="../../../docs/http/sites/">监听与虚拟主机</a><a href="../../../docs/http/http2/">HTTP/1 与 HTTP/2</a><a href="../../../docs/http/http3/">HTTP/3 与连接迁移</a><a href="../../../docs/http/quic/">QUIC 多 Worker 分流</a><a href="../../../docs/http/routes/">路由与响应头</a><a href="../../../docs/http/limits/">限额、超时与容量</a><a href="../../../docs/http/access/" aria-current="page">可信代理与访问日志</a><a href="../../../docs/http/proxy-protocol/">PROXY protocol</a><a href="../../../docs/http/phases/">九阶段执行引擎</a><a href="../../../docs/http/pipeline/">阶段扩展与排空</a><a href="../../../docs/http/handler/">Handler 与流式传输</a><a href="../../../docs/http/compression/">压缩与预压缩</a><a href="../../../docs/http/cache/">路由响应缓存</a><a href="../../../docs/http/static/">静态文件服务</a><a href="../../../docs/http/fastcgi/">FastCGI 与 PHP-FPM</a><a href="../../../docs/http/proxy/">反向代理</a><a href="../../../docs/http/upstreams/">上游组与健康检查</a><a href="../../../docs/http/upstream-tls/">上游 TLS 与转发</a><a href="../../../docs/http/grpc/">gRPC 反向代理</a><a href="../../../docs/http/pool/">上游超时与连接池</a><a href="../../../docs/http/websocket/">WebSocket 服务与代理</a><a href="../../../docs/http/verify/">验证与排查</a></div>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/http/">HTTP 服务</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>可信代理与访问日志</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/http/">快速开始与最小配置</a><a href="../../../docs/http/architecture/">架构、请求与换代</a><a href="../../../docs/http/sites/">监听与虚拟主机</a><a href="../../../docs/http/http2/">HTTP/1 与 HTTP/2</a><a href="../../../docs/http/http3/">HTTP/3 与连接迁移</a><a href="../../../docs/http/quic/">QUIC 多 Worker 分流</a><a href="../../../docs/http/routes/">路由与响应头</a><a href="../../../docs/http/limits/">限额、超时与容量</a><a href="../../../docs/http/access/" aria-current="page">可信代理与访问日志</a><a href="../../../docs/http/proxy-protocol/">PROXY protocol</a><a href="../../../docs/http/phases/">九阶段执行引擎</a><a href="../../../docs/http/pipeline/">阶段扩展与排空</a><a href="../../../docs/http/handler/">Handler 与流式传输</a><a href="../../../docs/http/compression/">压缩与预压缩</a><a href="../../../docs/http/cache/">路由响应缓存</a><a href="../../../docs/http/static/">静态文件服务</a><a href="../../../docs/http/fastcgi/">FastCGI 与 PHP-FPM</a><a href="../../../docs/http/proxy/">反向代理</a><a href="../../../docs/http/upstreams/">上游组与健康检查</a><a href="../../../docs/http/upstream-tls/">上游 TLS 与转发</a><a href="../../../docs/http/grpc/">gRPC 反向代理</a><a href="../../../docs/http/pool/">上游超时与连接池</a><a href="../../../docs/http/websocket/">WebSocket 服务与代理</a><a href="../../../docs/http/verify/">验证与排查</a></details>
+    <article data-page="http" class="m-prose"><h1>可信代理与访问日志</h1><h2 id="proxy-protocol">PROXY protocol</h2>
+<p>在 TCP 监听或其中任一站点设置 <code>proxy_protocol = true</code>，该 IP 和端口上的所有 TCP 站点都会在 TLS 或 HTTP 前要求一个 v1 或 v2 头。版本自动识别。该入口接受所有能够连接的发送方声明的地址，部署时应限制网络来源。UDP 上的 HTTP/3 独立运行。</p>
+<pre data-lang="toml"><code><span class="hljs-section">[modules.http]</span>
+<span class="hljs-attr">listen</span> = [{ address = <span class="hljs-string">&quot;127.0.0.1:9080&quot;</span>, proxy_protocol = <span class="hljs-literal">true</span> }]
+
+<span class="hljs-section">[[modules.http.routes]]</span>
+<span class="hljs-attr">path</span> = <span class="hljs-string">&quot;/&quot;</span>
+<span class="hljs-attr">proxy_pass</span> = <span class="hljs-string">&quot;127.0.0.1:9000&quot;</span>
+<span class="hljs-attr">send_proxy_protocol</span> = <span class="hljs-string">&quot;v2&quot;</span></code></pre>
+<p>出站独立设置 <code>send_proxy_protocol</code>，支持 <code>&quot;off&quot;</code>（默认）、<code>&quot;auto&quot;</code>、<code>&quot;v1&quot;</code>、<code>&quot;v2&quot;</code>。<code>&quot;auto&quot;</code> 沿用入站版本，无入站头时发 v2。使用 <code>proxy_upstream</code> 时在命名组上设置，引用路由必须省略此字段，包括 <code>&quot;off&quot;</code>。上游每条 TCP 连接只在开头发送一次，连接复用限定在同一下游 TCP 连接内。见<a href="../../../docs/http/proxy-protocol/">地址语义、协议限制和双端示例</a>。</p>
+<h2 id="可信入口代理与共享-nat-出口">可信入口代理与共享 NAT 出口</h2>
+<p>当其他代理位于 Maia 前方时，可在 <code>[modules.http]</code> 中指定可信来源并调整客户端限额。这些设置影响入站请求的地址识别。路由的 <code>proxy_pass</code>、<code>proxy_backends</code> 或 <code>proxy_upstream</code> 决定出站连接的目标。示例地址需替换为实际地址。</p>
+<pre data-lang="toml"><code><span class="hljs-section">[modules.http]</span>
+<span class="hljs-attr">max_connections_per_ip</span> = <span class="hljs-number">64</span>
+<span class="hljs-attr">trusted_proxies</span> = [<span class="hljs-string">&quot;192.0.2.10&quot;</span>, <span class="hljs-string">&quot;2001:db8:100::/64&quot;</span>]
+<span class="hljs-attr">max_connections_per_ip_overrides</span> = { <span class="hljs-string">&quot;203.0.113.8&quot;</span> = <span class="hljs-number">256</span> }</code></pre>
+<p>PROXY 头处理完成后，HTTP 用替换后的来源 IP 判断是否信任 <code>X-Forwarded-For</code>。默认 <code>trusted_proxies = []</code>，忽略该 HTTP 头，按连接的有效来源 IP 限额。此列表不限制 PROXY 头的接收。使用<strong>反向代理</strong>时，仅将受控代理的 IPv4、IPv6 地址或专用 CIDR 加入列表，最多 256 项。CIDR 必须使用网络地址且前缀长度大于 0。入口代理应使用实际看到的来源 IP 覆盖客户端传来的同名头，或将该 IP 追加到最右侧。不要把普通客户端所在的网段列为可信代理。</p>
+<p>来自可信代理的 HTTP 和 HTTPS 请求会按出现顺序合并多行 <code>X-Forwarded-For</code>，从右向左跳过可信代理，使用遇到的第一个非可信 IP。如果所有地址均可信，取最左侧地址。缺少该头时按对端 IP 计数。只接受不带端口的纯 IP，IPv4 映射地址与对应 IPv4 共用名额。需要检查的部分有非法地址或超过 32 跳时返回 400，随后关闭 HTTP/1 连接或结束相应的 HTTP/2 或 HTTP/3 流。</p>
+<p>共用映射的所有 worker 合并计算同一 IP 的直连 TCP 或 QUIC 连接和可信代理转发的在途请求。即使此前对该 IP 未设限，reload 启用或收紧限额时也会计入旧代的现有占用。直连连接从接入到关闭占用一个名额，HTTP/2 和 HTTP/3 多路复用不重复占用。可信代理的每个请求（包括流水请求、并发流和未携带 <code>X-Forwarded-For</code> 的请求）都在请求头校验通过后、处理请求体前重新取址并申请名额。超限时返回 503，HTTP/1 关闭连接，HTTP/2 和 HTTP/3 只结束该流。HTTP/2 流结束时先归还请求和正文缓冲预算。客户端 IP 名额在 HTTP/1 和 HTTP/2 上保留到响应刷写完成（包括 TLS），在 HTTP/3 上保留到该流的响应得到确认。取消流或断开连接也会释放相应名额。空闲的代理连接不占用客户端名额，仍受 <code>max_connections</code>、缓冲预算和超时约束。</p>
+<p>在<strong>纯 NAT</strong> 环境中，服务端只能看到共享出口 IP。可用 <code>max_connections_per_ip_overrides</code> 为已知出口单独调整限额。上例允许 <code>203.0.113.8</code> 在所有代的 worker 上合计保持 256 条连接。此表按最终客户端 IP 精确匹配，最多 256 项，取值范围为 0 到 65536。设为 0 只关闭该 IP 的单独限额。配置例外不会赋予代理信任，也不会提高实例总连接上限。</p>
+<p>启用 PROXY 的监听在读取协议头前即达到总连接或缓冲上限，或解析后达到直连来源 IP 上限时，直接关闭连接。进入 HTTP 请求处理后仍按上述规则返回 503。</p>
+<p>在 Windows 上，为减少先于客户端首包关闭导致的 TCP 重置，未启用 PROXY 的明文 HTTP/1 对暂未收到数据的拒绝连接延迟发送固定 503。每个 worker 最多临时保留 16 个这样的套接字，收到首包或到达 25 毫秒期限后在事件循环中尝试发送并关闭。它们不进入业务处理，也不占用已准入名额。队列已满时立即尝试发送，无法保证对端一定收到。</p>
+<h2 id="访问日志与请求-id">访问日志与请求 ID</h2>
+<p>在顶层日志模板中加入耗时字段即可记录 HTTP/1、HTTP/2、HTTP/3 的请求和上游耗时。文件管理见<a href="../../../docs/ops/rotation/#日志轮转与-reopen">日志轮转与 reopen</a>。</p>
+<pre data-lang="toml"><code><span class="hljs-section">[logging]</span>
+<span class="hljs-attr">format</span> = <span class="hljs-string">&quot;{timestamp} {http_status} id={request_id} rt={request_time} urt={upstream_response_time} {path} {message}&quot;</span></code></pre>
+<p>两项耗时使用单调时钟，单位为秒，截取到毫秒并固定显示三位小数。例如 <code>rt=0.053 urt=0.050</code> 表示请求处理 53 毫秒，其中上游阶段用时 50 毫秒。</p>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>变量</th>
+<th>开始时点</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>{request_time}</code></td>
+<td>HTTP/1 开始接收本次请求，或 HTTP/2、HTTP/3 对应请求流开始计时。连接复用时逐请求重置。</td>
+</tr>
+<tr>
+<td><code>{upstream_response_time}</code></td>
+<td>内置反向代理或 FastCGI 接受上游交换，包含之后的连接、上传和重试等待。没有发起上游交换的本地响应、缓存命中等显示 <code>-</code>。</td>
+</tr>
+</tbody>
+</table></div>
+<p>两者都截至本次访问日志对应的最终响应头提交，包含提交前的失败等待。后续流式正文传输、客户端接收和 WebSocket 会话时长不计入。生命周期日志缺少请求上下文时两项都显示 <code>-</code>。独立构造的 <code>AccessLog::from_request</code> 没有运行时计时数据，两个 <code>Option&lt;Duration&gt;</code> 字段均为 <code>None</code>。</p>
+<ul>
+<li><code>access_log</code> 默认 <code>true</code>。日志变量 <code>{path}</code> 只保留当前目标的编码路径，不含查询串。若阶段回调改写了路径，日志使用改写后的值。<code>{uri}</code> 和 <code>{request_url}</code> 默认也省略查询串，后者包含协议和请求 Host。仅当 <code>[modules.http]</code> 显式设置 <code>access_log_include_query = true</code> 时，这两个字段才包含查询串，可能将令牌等敏感信息写入所有 info 输出。三个字段各自最多 1024 字节，按 UTF-8 边界截断，URL 的协议和 Host 也计入上限。<code>{http_host}</code> 和 <code>{http_method}</code> 分别限为 512 和 32 字节，过长时末尾保留 <code>...</code> 标志。建议把状态码、请求 ID 和客户端来源放在可变长度字段之前。</li>
+<li>worker 启动时根据日志模板选择要保留的字段。模板引用其他模块定义的变量时，HTTP 会保留全部访问字段供自定义 getter 读取，仍按相同规则移除查询串和限制长度。独立调用 <code>AccessLog::from_request</code> 始终使用默认策略。业务处理器可以读取含查询串的 <code>Request.uri</code>。</li>
+<li><code>Request.client_ip</code> 和 <code>AccessLog.client_ip</code> 为本次请求用于限额的 IP，对应日志变量 <code>client_ip</code> 和 <code>remote_addr</code>。<code>Request.peer_addr</code>、<code>AccessLog.peer_addr</code> 和日志变量 <code>peer_addr</code> 使用解析 PROXY 后的连接对端，<code>remote_port</code> 使用其端口。<code>Request::local_addr()</code> 和 <code>AccessLog.local_addr</code> 对应 TCP 目的地址，日志用 <code>server_addr</code> 和 <code>server_port</code> 分别输出 IP 和端口。HTTP 转发头不改变这些值。处理器可以用 <code>transport_peer_addr()</code> 和 <code>transport_local_addr()</code> 查询实际套接字地址。请求头无法解析或未收齐时，客户端 IP 回退为对端 IP。<code>http_host</code> 是请求 Host。无 HTTP 上下文的生命周期日志为 <code>-</code>。日志在 HTTP 状态锁外渲染入队，不记录请求体。handled 表示已处理请求或已排队响应，不承诺客户端已收到完整响应。</li>
+<li>请求头解析成功后，即使准入、上传校验或正文读取失败，访问日志仍按模板采集请求方法、Host 和 URI，查询串遵循同一脱敏规则。请求头尚未解析成功或缓冲预算不足以保留请求头时，仍可记录请求 ID、状态码、请求耗时和已知的连接信息。</li>
+<li><code>request_id</code> 由系统时间戳、32 字节系统安全随机数和有界样本做 SHA-256，截取 128 位编码为 32 位小写十六进制。每次从前 1 KiB 随机选取最多 256 字节，HTTP/1 采样请求行和头部，HTTP/2 采样不含查询串的路径，HTTP/3 采样解析出的 URI，解析失败时样本可为空。请求体不参与。响应头和访问日志使用同一个 ID。随机源失败时，HTTP/1 关闭连接，HTTP/2 重置当前流，HTTP/3 拒绝请求，均不分派业务。请求 ID 用于关联日志，不能用作鉴权凭据。</li>
+</ul>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/README.md">modules/http/README.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/http/limits/"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>限额、超时与容量</a>
+    <a href="../../../docs/http/proxy-protocol/">PROXY protocol<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#proxy-protocol">PROXY protocol</a><a href="#可信入口代理与共享-nat-出口">可信入口代理与共享 NAT 出口</a><a href="#访问日志与请求-id">访问日志与请求 ID</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

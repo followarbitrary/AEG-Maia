@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440.0421666666667 726.5" width="440.0421666666667" height="726.5" style="--bg:#f7faff;--fg:#193455;--accent:#255fe8;background:var(--bg)">
+<style>
+
+  text { font-family: 'system-ui', system-ui, sans-serif; }
+  svg {
+    /* Derived from --bg and --fg (overridable via --line, --accent, etc.) */
+    --_text:          var(--fg);
+    --_text-sec:      var(--muted, color-mix(in srgb, var(--fg) 60%, var(--bg)));
+    --_text-muted:    var(--muted, color-mix(in srgb, var(--fg) 40%, var(--bg)));
+    --_text-faint:    color-mix(in srgb, var(--fg) 25%, var(--bg));
+    --_line:          var(--line, color-mix(in srgb, var(--fg) 50%, var(--bg)));
+    --_arrow:         var(--accent, color-mix(in srgb, var(--fg) 85%, var(--bg)));
+    --_node-fill:     var(--surface, color-mix(in srgb, var(--fg) 3%, var(--bg)));
+    --_node-stroke:   var(--border, color-mix(in srgb, var(--fg) 20%, var(--bg)));
+    --_group-fill:    var(--bg);
+    --_group-hdr:     color-mix(in srgb, var(--fg) 5%, var(--bg));
+    --_inner-stroke:  color-mix(in srgb, var(--fg) 12%, var(--bg));
+    --_key-badge:     color-mix(in srgb, var(--fg) 10%, var(--bg));
+  }
+</style>
+<defs>
+  <marker id="arrowhead" markerWidth="8" markerHeight="5" refX="7" refY="2.5" orient="auto">
+    <polygon points="0 0, 8 2.5, 0 5" fill="var(--_arrow)" stroke="var(--_arrow)" stroke-width="0.75" stroke-linejoin="round" />
+  </marker>
+  <marker id="arrowhead-start" markerWidth="8" markerHeight="5" refX="1" refY="2.5" orient="auto-start-reverse">
+    <polygon points="8 0, 0 2.5, 8 5" fill="var(--_arrow)" stroke="var(--_arrow)" stroke-width="0.75" stroke-linejoin="round" />
+  </marker>
+</defs>
+<polyline class="edge" data-from="Clients" data-to="Listeners" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="374.83716666666663,262.80000000000007 374.83716666666663,298.80000000000007 344.76233333333334,298.80000000000007 344.76233333333334,310.80000000000007" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Config" data-to="Master" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="193.643,58.900000000000006 193.643,106.9" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Master" data-to="Listeners" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="绑定或复用" points="222.86466666666666,160.70000000000002 222.86466666666666,196.70000000000002 269.5821666666667,196.70000000000002 269.5821666666667,298.80000000000007 299.65700000000004,298.80000000000007 299.65700000000004,310.80000000000007" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Master" data-to="Loop" data-style="solid" data-arrow-start="true" data-arrow-end="true" data-label="控制通道" points="164.42133333333334,160.70000000000002 164.42133333333334,196.70000000000002 147.77866666666668,196.70000000000002 147.77866666666668,277" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" marker-start="url(#arrowhead-start)" />
+<polyline class="edge" data-from="Listeners" data-to="IO" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="322.20966666666664,347.70000000000005 322.20966666666664,387.25000000000006" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Loop" data-to="IO" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="147.77866666666668,330.8 147.77866666666668,359.02500000000003 312.20966666666664,359.02500000000003 312.20966666666664,387.25000000000006" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Loop" data-to="Local" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="147.77866666666668,330.8 147.77866666666668,359.02500000000003 121.52100000000002,359.02500000000003 121.52100000000002,387.25000000000006" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="IO" data-to="Mods" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="312.20966666666664,424.1500000000001 312.20966666666664,460.82500000000005 216.86533333333333,460.82500000000005 216.86533333333333,480.6" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Local" data-to="Mods" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="121.52100000000002,441.05000000000007 121.52100000000002,460.82500000000005 216.86533333333333,460.82500000000005 216.86533333333333,480.6" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Mods" data-to="Shared" data-style="solid" data-arrow-start="true" data-arrow-end="true" data-label="ctx.shared" points="173.56466666666668,534.4000000000001 173.56466666666668,570.4000000000001 125.38908333333333,570.4000000000001 125.38908333333335,650.7" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" marker-start="url(#arrowhead-start)" />
+<polyline class="edge" data-from="Mods" data-to="Other" data-style="solid" data-arrow-start="true" data-arrow-end="true" data-label="peer 直连" points="260.166,534.4000000000001 260.166,570.4000000000001 308.34158333333335,570.4000000000001 308.34158333333335,650.7" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" marker-start="url(#arrowhead-start)" />
+<g class="edge-label" data-from="Master" data-to="Listeners" data-label="绑定或复用">
+  <rect x="230.58216666666667" y="203.70000000000002" width="77.05000000000001" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="269.10716666666667" y="218.85000000000002" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">绑定或复用</text>
+</g>
+<g class="edge-label" data-from="Master" data-to="Loop" data-label="控制通道">
+  <rect x="114.77866666666668" y="203.70000000000002" width="65.17" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="147.3636666666667" y="218.85000000000002" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">控制通道</text>
+</g>
+<g class="edge-label" data-from="Mods" data-to="Shared" data-label="ctx.shared">
+  <rect x="90.88908333333333" y="577.4000000000001" width="68.73400000000001" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="125.25608333333334" y="592.5500000000001" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">ctx.shared</text>
+</g>
+<g class="edge-label" data-from="Mods" data-to="Other" data-label="peer 直连">
+  <rect x="275.34158333333335" y="577.4000000000001" width="65.764" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="308.22358333333335" y="592.5500000000001" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">peer 直连</text>
+</g>
+<g class="node" data-id="Clients" data-label="客户端" data-shape="rectangle">
+  <rect x="331.63216666666665" y="225.90000000000003" width="86.41" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="374.83716666666663" y="244.35000000000002" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">客户端</text>
+</g>
+<g class="node" data-id="Listeners" data-label="TCP / UDP 监听" data-shape="rectangle">
+  <rect x="254.55166666666668" y="310.80000000000007" width="135.31599999999997" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="322.20966666666664" y="329.25000000000006" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">TCP / UDP 监听</text>
+</g>
+<g class="node" data-id="Config" data-label="运行配置和控制命令" data-shape="rectangle">
+  <rect x="105.97800000000001" y="22" width="175.32999999999998" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="193.643" y="40.45" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">运行配置和控制命令</text>
+</g>
+<g class="node" data-id="Master" data-label="master · 单线程
+管理监听和进程换代" data-shape="rectangle">
+  <rect x="105.97800000000001" y="106.9" width="175.32999999999998" height="53.800000000000004" rx="0" ry="0" fill="#e0f2fe" stroke="#0369a1" stroke-width="0.75" />
+  <text x="193.643" y="133.8" text-anchor="middle" font-size="13" font-weight="500" fill="#0c4a6e"><tspan x="193.643" dy="-3.9000000000000012">master · 单线程</tspan><tspan x="193.643" dy="16.900000000000002">管理监听和进程换代</tspan></text>
+</g>
+<g class="node" data-id="Loop" data-label="worker 事件循环
+控制消息 · 定时器" data-shape="rectangle">
+  <rect x="69.00566666666668" y="277" width="157.546" height="53.800000000000004" rx="0" ry="0" fill="#e0f2fe" stroke="#0369a1" stroke-width="0.75" />
+  <text x="147.77866666666668" y="303.9" text-anchor="middle" font-size="13" font-weight="500" fill="#0c4a6e"><tspan x="147.77866666666668" dy="-3.9000000000000012">worker 事件循环</tspan><tspan x="147.77866666666668" dy="16.900000000000002">控制消息 · 定时器</tspan></text>
+</g>
+<g class="node" data-id="IO" data-label="IO" data-shape="rectangle">
+  <rect x="282.20966666666664" y="387.25000000000006" width="60" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="312.20966666666664" y="405.70000000000005" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">IO</text>
+</g>
+<g class="node" data-id="Local" data-label="worker 私有服务
+事件总线 · 内存池 · 日志" data-shape="rectangle">
+  <rect x="22.000000000000014" y="387.25000000000006" width="199.042" height="53.800000000000004" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="121.52100000000002" y="414.15000000000003" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)"><tspan x="121.52100000000002" dy="-3.9000000000000012">worker 私有服务</tspan><tspan x="121.52100000000002" dy="16.900000000000002">事件总线 · 内存池 · 日志</tspan></text>
+</g>
+<g class="node" data-id="Mods" data-label="业务模块
+HTTP · Stream · Echo · 自定义模块" data-shape="rectangle">
+  <rect x="86.96333333333334" y="480.6" width="259.804" height="53.800000000000004" rx="0" ry="0" fill="#dcfce7" stroke="#15803d" stroke-width="0.75" />
+  <text x="216.86533333333333" y="507.5" text-anchor="middle" font-size="13" font-weight="500" fill="#14532d"><tspan x="216.86533333333333" dy="-3.9000000000000012">业务模块</tspan><tspan x="216.86533333333333" dy="16.900000000000002">HTTP · Stream · Echo · 自定义模块</tspan></text>
+</g>
+<g class="node" data-id="Shared" data-label="master 创建的共享映射
+Accept Mutex · 模块区域" data-shape="rectangle">
+  <rect x="28.832083333333344" y="650.7" width="193.114" height="53.800000000000004" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="125.38908333333335" y="677.6" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)"><tspan x="125.38908333333335" dy="-3.9000000000000012">master 创建的共享映射</tspan><tspan x="125.38908333333335" dy="16.900000000000002">Accept Mutex · 模块区域</tspan></text>
+</g>
+<g class="node" data-id="Other" data-label="其他 worker" data-shape="rectangle">
+  <rect x="249.94608333333335" y="650.7" width="116.791" height="36.900000000000006" rx="0" ry="0" fill="#e0f2fe" stroke="#0369a1" stroke-width="0.75" />
+  <text x="308.34158333333335" y="669.1500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="#0c4a6e" dy="4.55">其他 worker</text>
+</g>
+</svg>

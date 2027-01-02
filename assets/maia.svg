@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -2 40 40" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">AEG Maia</title>
+  <defs>
+    <linearGradient id="mm-blue" x2=".96" y2=".42">
+      <stop stop-color="#468dff"/>
+      <stop offset=".68" stop-color="#235eed"/>
+      <stop offset="1" stop-color="#1947da"/>
+    </linearGradient>
+  </defs>
+  <path d="M0 32 10 5Q11 3 13 3H18L22 14 15 32H9L15 15 14 12 7 32Z" fill="url(#mm-blue)"/>
+  <path d="M18 3 22 14 18 25 14 13Z" fill="#173ac0" opacity=".76"/>
+  <path d="M15 32 25 5Q26 3 28 3H30L40 32H32L26.7 16 21 32Z" fill="url(#mm-blue)"/>
+  <path d="M26.7 16 30 3 40 32H32Z" fill="#477ffa"/>
+</svg>

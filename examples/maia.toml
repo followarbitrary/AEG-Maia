@@ -2,6 +2,7 @@
 # Run commands from the repository root; replace `aeg-maia` with the assembled binary.
 #   aeg-maia check -c examples/maia.toml
 #   aeg-maia run -c examples/maia.toml
+# Open http://127.0.0.1:8080/ for the AEG Maia manual.
 #   curl -i http://localhost:8080/health
 #   aeg-maia -s reload -p aeg-maia.pid
 #   aeg-maia -s stop -p aeg-maia.pid
@@ -539,11 +540,14 @@ include = "listeners/http.toml"  # Import this listener's default routes.
 # A path miss returns 404. A selected handler's 404 never triggers another lookup.
 # Inline bodies are sent verbatim, without path/capture substitution or scripts.
 
-# The six active routes, including GET / and GET /health, are in listeners/http.toml.
+# The seven active routes are in listeners/http.toml. GET / serves the manual
+# and /docs/ serves its chapters and assets. GET /health still returns plain text.
+# Workers open html relative to the startup working directory. Deploy
+# that directory with the example or remove both static routes before starting.
 # Compression is optional on inline, proxy, file and custom routes. Omit on WebSocket routes.
 # gzip and brotli are independent, both off by default. min_length defaults to
 # 1024 bytes and applies to dynamic encoding when the response size is known.
-# To try the small home page, enable OPTIONAL COMPRESSION in listeners/http.toml.
+# To compress the home page, enable OPTIONAL COMPRESSION in listeners/http.toml.
 # Keep compression off when a response mixes secrets with user-supplied text.
 
 # PHP-FPM example on Unix. Set the socket and script paths to match your application.

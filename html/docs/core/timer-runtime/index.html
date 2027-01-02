@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>定时器调度 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=7cdaec05b99b">
+
+<script defer src="../../../docs/_static/site.js?v=2a27a64611d5" data-search-index="../../../docs/_static/search.js?v=be48605d94bb"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/">快速开始</a><a href="../../../docs/config/">配置参考</a><a href="../../../docs/reports/">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a><div class="m-sub"><a href="../../../docs/core/">架构与启动</a><a href="../../../docs/core/workers/">模块与事件循环</a><a href="../../../docs/core/listeners/">监听、连接与解析</a><a href="../../../docs/core/timer/">定时器接口</a><a href="../../../docs/core/timer-runtime/" aria-current="page">定时器调度</a><a href="../../../docs/core/ipc/">IPC 与内存</a><a href="../../../docs/core/shared-memory/">跨代共享内存</a><a href="../../../docs/core/protocols/">Core 与业务协议</a></div>
+<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/core/">Core 运行时</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>定时器调度</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/core/">架构与启动</a><a href="../../../docs/core/workers/">模块与事件循环</a><a href="../../../docs/core/listeners/">监听、连接与解析</a><a href="../../../docs/core/timer/">定时器接口</a><a href="../../../docs/core/timer-runtime/" aria-current="page">定时器调度</a><a href="../../../docs/core/ipc/">IPC 与内存</a><a href="../../../docs/core/shared-memory/">跨代共享内存</a><a href="../../../docs/core/protocols/">Core 与业务协议</a></details>
+    <article data-page="core" class="m-prose"><h1>定时器调度</h1><p>Master 与各 worker 分别拥有私有定时器。生产可选时间轮和侵入式红黑树。</p>
+<p>公共 API 速查见 <a href="../../../docs/core/timer/#定时器进程私有双后端与公共接口">README</a>；实现入口是 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/timer.rs">timer</a>、<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/timer/rbtree.rs">生产 RB</a>、<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/master.rs">Master</a> 和 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/worker.rs">Worker</a>。</p>
+<h2 id="1-配置与公共接口">1. 配置与公共接口</h2>
+<pre data-lang="toml"><code><span class="hljs-section">[timer]</span>
+<span class="hljs-attr">backend</span> = <span class="hljs-string">&quot;wheel&quot;</span> <span class="hljs-comment"># 缺省值；也可为 &quot;rbtree&quot;</span></code></pre>
+<p>顶层 <code>Config.timer.backend</code> 使用 <code>TimerBackend::{Wheel, RbTree}</code>；serde 名称分别是小写 <code>wheel</code> / <code>rbtree</code>。省略 <code>[timer]</code> 或 <code>backend</code> 都选 Wheel；未知名称、错误类型和未知字段应由严格配置解析拒绝。这不是 <code>[modules.timer]</code>，也不是 Cargo feature；不需要编入某个业务模块才能使用 RB。默认和校验见<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/config.rs">配置实现</a>。</p>
+<pre data-lang="rust"><code><span class="hljs-keyword">use</span> aeg_maia::timer::{DispatchBudget, TimerBackend, TimerService};
+<span class="hljs-keyword">use</span> std::time::Duration;
+
+<span class="hljs-keyword">fn</span> <span class="hljs-title function_">main</span>() <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), aeg_maia::timer::TimerError&gt; {
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">timers</span> = TimerService::<span class="hljs-title function_ invoke__">with_backend</span>(TimerBackend::RbTree);
+    <span class="hljs-built_in">assert_eq!</span>(timers.<span class="hljs-title function_ invoke__">backend</span>(), TimerBackend::RbTree);
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">id</span> = timers.<span class="hljs-title function_ invoke__">schedule_once</span>(Duration::<span class="hljs-title function_ invoke__">from_millis</span>(<span class="hljs-number">20</span>), |_| {})?;
+    timers.<span class="hljs-title function_ invoke__">reset</span>(id, Duration::<span class="hljs-title function_ invoke__">from_millis</span>(<span class="hljs-number">40</span>))?;
+    <span class="hljs-comment">// 仅独立事件循环自行派发；模块的 ctx.timers 已由 Worker core 驱动。</span>
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">_stats</span> = timers.<span class="hljs-title function_ invoke__">dispatch_with_budget</span>(DispatchBudget::<span class="hljs-title function_ invoke__">default</span>());
+    timers.<span class="hljs-title function_ invoke__">cancel</span>(id);
+    timers.<span class="hljs-title function_ invoke__">shutdown</span>();
+    <span class="hljs-title function_ invoke__">Ok</span>(())
+}</code></pre>
+<p><code>TimerService::new()</code> / <code>default()</code> 等价于选择 Wheel。后端在构造时固定，没有在线切换接口；<code>backend()</code> 只读查询。<code>schedule_once</code> / <code>schedule_at</code>、<code>schedule_interval</code>、<code>cancel</code>、<code>reset</code> / <code>reset_at</code>、<code>contains</code> / <code>len</code> / <code>is_empty</code>、派发、超时查询及关闭接口在两种后端共享同一语义。业务不直接接触队列链接。</p>
+<h2 id="2-master-与-worker-的职责边界">2. Master 与 Worker 的职责边界</h2>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>角色</th>
+<th>队列建立与所有权</th>
+<th>定时工作</th>
+<th>驱动位置</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Master</td>
+<td>按启动配置建立唯一的本进程私有服务</td>
+<td>建代 startup、补生 startup、drain、kill、restart backoff</td>
+<td>Master 主循环</td>
+</tr>
+<tr>
+<td>每个 Worker</td>
+<td>启动后按收到的配置快照建立全新私有服务</td>
+<td>本进程模块的单次 / 周期业务任务</td>
+<td>本 Worker 主循环</td>
+</tr>
+</tbody>
+</table></div>
+<p>没有跨进程的 timer 服务，也没有 Master 替 Worker 派发业务回调。Linux 上 fork 的地址空间复制不等于共享队列：子进程不使用或驱动继承的监督器状态，而是创建自己的 <code>TimerService</code>。WorkerContext、TimerId、TimerEvent、链接、回调及监督 action inbox 都是私有 Rust 对象，<strong>不进入共享内存或 IPC</strong>。不同 Worker、新旧代及 Master 的计时原点、任务与取消操作互不影响。</p>
+<p>配置快照经过既有 Master–Worker 控制通道传后端选择；Ready / Activate / QUIT / peer 身份更新等仍是既有进程管理 IPC，Linux 使用 TERM / KILL 信号，Windows 在有限排空期限耗尽时通过进程句柄终止 worker，然后等待系统确认退出。没有新增 timer IPC、timer FD 传递或共享内存队列，也没有定时线程、异步运行时或墙钟依赖。Master 必须保持单线程，并在 timer 派发结束、所有相关锁释放后才允许 fork。业务构造器 / 声明阶段不创建活动资源，见<a href="../../../docs/dev/module/#必须遵守的-fork--生命周期契约">生命周期契约</a>。</p>
+<h3 id="master-监督事件">Master 监督事件</h3>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>事件</th>
+<th>注册 / 终止条件</th>
+<th>到期动作</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Pending 代 startup</td>
+<td>每个候选代一个总握手截止时间；成功 promotion 或 abort 时取消</td>
+<td>握手未完成则清理候选代，保留原活跃代</td>
+</tr>
+<tr>
+<td>活跃代补生 startup</td>
+<td>补生 worker 启动后计时，退役时保留，收到 Activated、Quiesced 或确认退出时取消</td>
+<td>核对身份后终止超时进程，确认退出后仅活跃代按策略补拉</td>
+</tr>
+<tr>
+<td>drain</td>
+<td>退役且 <code>drain_timeout_ms &gt; 0</code> 时注册；提前退出 / 升级终止时取消</td>
+<td>仍在排空则请求终止，开始 kill 倒计时</td>
+</tr>
+<tr>
+<td>kill</td>
+<td>从请求终止起计算 <code>kill_timeout_ms</code>；退出时取消</td>
+<td>身份仍匹配且尚未退出则强制终止</td>
+</tr>
+<tr>
+<td>restart backoff</td>
+<td>确认意外退出后，沿用每 slot 失败窗口与退避预算</td>
+<td>仍属活跃代、未停止且 slot 空闲时重新启动 worker</td>
+</tr>
+</tbody>
+</table></div>
+<p><code>drain_timeout_ms = 0</code> 保留<strong>无限排空</strong>契约：正常优雅退役不建立 drain timer，不自动 TERM，也不因此开始 kill timer。显式快速停止、通道失败等已有强制策略仍独立生效；timer 重构不把它们变成无限等待。退役代不补生，停止阶段取消待补生，不因遗留事件重新创建 Worker。</p>
+<p>监督回调只向本地 <code>SupervisorInbox</code> 投递 action，<strong>不在回调内发信号、fork 或修改进程表</strong>。<code>dispatch_with_budget</code> 返回后，主循环取出 inbox 的一批事件并释放 inbox 锁，再执行动作；此时也不持 timer 队列锁。子进程相关事件携带完整 <code>slot + generation + incarnation + pid</code> 身份和触发的 <code>TimerId</code>；Pending 事件携带 generation 与 <code>TimerId</code>。消费时同时核对现存状态、身份和当前 timer，不能只看 slot 或 deadline。</p>
+<p>取消 timer 不能撤回已经进入 inbox 的事件，因此消费侧核验不可省略：旧代退出 / 回滚、slot 补生、重装同类 timer、停止等都可能使已投递 action 陈旧。Linux 通过 waitpid、Windows 通过进程句柄确认退出，控制通道 EOF 不能代替退出确认。</p>
+<p>Pending 还保留 <code>startup_deadline</code>，仅作提交前 O(1) 硬边界 guard，防止超时 timer 因派发预算暂未处理而错误 promotion。若到期 timer 仍有积压，先暂缓提交并续跑派发；实际超时处理仍由 TimerService 投递监督事件驱动。这不是恢复 child / restart 截止时间全表扫描，也不意味着完全没有 deadline 比较。</p>
+<h3 id="各自主循环等待">各自主循环等待</h3>
+<ul>
+<li>Worker 先处理控制 / 网络事件，再有界推进业务 timer，随后运行模块 tick；<code>next_timeout(10ms)</code> 保留正常 10ms 等待上限。业务只注册 / 取消 / 重置，不自行派发 <code>ctx.timers</code>。</li>
+<li>Master 处理信号、控制消息和回收，推进监督 timer 并在派发后处理 action；使用 <code>next_timeout(20ms)</code>，即既有 20ms 上限与下一个 timer 边界的较小值，并向上取整到毫秒，不逐轮全表扫描 child / restart 超时。</li>
+<li>两者有到期维护或 READY 积压时下一轮零等待。Wheel 可能为粗层级联边界提前唤醒，这不等于提前执行回调。跨线程注册不会主动唤醒 poller，额外延迟仍受宿主循环正常最大等待和负载影响。</li>
+</ul>
+<h2 id="3-intrusive-在这里的准确含义">3. Intrusive 在这里的准确含义</h2>
+<p><code>TimerEvent</code> 是事件 / 任务的同一份存储，直接包含截止时间、回调 / 周期及队列链接：</p>
+<ul>
+<li>Wheel 与 READY 使用事件内的 previous / next 链接、桶位置，桶只持 head / tail 等索引。</li>
+<li>RB 使用事件内的 parent / left / right、颜色及链接状态，服务持 root 和缓存的 minimum。</li>
+<li><code>entries: HashMap&lt;u64, TimerEvent&gt;</code> 是事件存储及 ID 索引，不是“外部 timer 对象 + 另一个为每次入树分配的 Box 节点”。</li>
+<li>所有链接以稳定 u64 事件 ID 寻址；HashMap 扩容移动条目也不会使链接失效。不依赖固定地址、Pin、悬空裸指针或 <code>unsafe</code> 链表操作。</li>
+<li>reset 摘下链接、修改同一事件的截止时间后重新挂入，复用原 ID、回调和嵌入节点；取消直接摘链 / 摘树，没有取消墓碑。RB 旋转 / 移植修改链接，不交换不同事件的身份或业务载荷。</li>
+</ul>
+<p>这是<strong>安全 Rust 索引式 intrusive 队列</strong>，不是要求业务自行维护红黑树链接。模块连接 / 请求对象仍保存 <code>TimerId</code>，在 quiesce / stop / 对象生命周期结束时取消。丢弃 ID 本身不取消任务。回调可用本地 action 或 ID 关联业务状态，但 timer 服务并不自动拥有 / 管理整个业务对象。</p>
+<p>“无单独 Box 树节点”不等于零分配：HashMap、Arc 回调、服务本身和存储增长仍可能分配；没有在本文测量分配字节、峰值内存或 RSS。生产 RB 是有旋转、颜色和黑高约束的红黑树。</p>
+<h2 id="4-后端复杂度与合作式预算">4. 后端复杂度与合作式预算</h2>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>项目</th>
+<th>Wheel（默认）</th>
+<th>RbTree</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>截止索引</td>
+<td>8 层 × 256 槽 + 占用位图</td>
+<td><code>(deadline_tick, stable_id)</code> 有序红黑树</td>
+</tr>
+<tr>
+<td>注册 / 取消 / 重置</td>
+<td>HashMap + intrusive 桶链，期望 O(1)</td>
+<td>ID 定位期望 O(1)，树更新 O(log N)</td>
+</tr>
+<tr>
+<td>最早维护边界 / 截止查询</td>
+<td>固定层数的位图探测；可能是早于截止的级联边界</td>
+<td>缓存最小节点，O(1) 查询</td>
+</tr>
+<tr>
+<td>每个维护单位</td>
+<td>一次降层或进入 READY，同一节点可多次计数</td>
+<td>一个 due 节点从树摘下并入 READY，删除 / 修复含在此单位内</td>
+</tr>
+<tr>
+<td>集中粗层边界尚未到期</td>
+<td>有级联工作，可跨轮续跑</td>
+<td>无对应级联工作</td>
+</tr>
+<tr>
+<td>集中真正到期</td>
+<td>逐节点维护及 READY 回调，受双预算限制</td>
+<td>同样受双预算限制，不一次性摘完全部 due 节点</td>
+</tr>
+</tbody>
+</table></div>
+<p>Worker 默认每轮 <code>DispatchBudget { max_maintenance: 256, max_callbacks: 64, max_duration: 1ms }</code>；Master 使用同一默认有界派发策略。维护和回调计数独立，任一计数为零不禁止另一种工作；软耗时为零不执行维护 / 回调。兼容 <code>dispatch(n)</code> 沿用默认维护 / 耗时预算并将回调上限设为 n；n = 0 完全不工作。</p>
+<p>Wheel 部分桶保留可取消 / 重置的链接，处理游标不越过未完成维护，位图跳过空桶，不按停顿时长逐毫秒空转。RB 每次仅处理预算允许的 due 节点，剩余节点继续在树内；READY 积压也继续保持可定位。<code>DispatchStats</code> 给出 maintenance / callbacks / has_pending / busy / elapsed，其中积压是快照，不保证返回后没有新工作。</p>
+<p>软 1ms 在每个维护单位 / 回调前检查，不能抢占一次树修复、回调、捕获对象析构、锁等待或 OS 调度；不承诺单次派发硬小于 1ms。预算减少连续占用，但可能增加总处理轮数和到期延迟。Wheel 迁移数与 RB 摘树数不是同等 CPU 工作，不能把 maintenance 比值当加速比；复杂度也不能替代注册 / 更新分布、长停顿与真实 TCP/HTTP 尾延迟测量。</p>
+<h2 id="5-两种后端共享的语义">5. 两种后端共享的语义</h2>
+<ul>
+<li><strong>时间</strong>：使用单调 <code>Instant</code>，绝对截止时间 ceil 到 1ms，不提前执行。零延迟也只在后续派发触发，不在注册中内联；已过去且达到量化 tick 的任务可立即执行。亚毫秒周期 ceil 到 1ms；零周期报错。超范围 / 非法 reset 不破坏原任务。</li>
+<li><strong>ID 与 reset</strong>：ID 只对创建它的服务有效，不复用；reset 保留回调 / ID。周期任务 reset 以新截止时间重启相位，周期不变。已触发单次任务的 ID 失效。</li>
+<li><strong>周期合并</strong>：固定频率；自动错过多个周期合并成一次，下一次安装在已观察时间截点 <code>observed</code> 之后，而非滞后的 Wheel 处理游标之后。下一次在回调之前安装，回调可用自身 ID cancel / reset；显式 reset 到过去或新建立即任务可在同轮再次执行，仍受预算限制。</li>
+<li><strong>排序</strong>：RB 的待到期索引有序不等于对全部维护 / READY / 重入回调提供全局截止顺序承诺。同截止时间顺序不保证。</li>
+<li><strong>锁与重入</strong>：回调在各自派发线程同步、队列锁外执行；回调和捕获对象析构可重入注册 / 取消。cancel / shutdown 不能保证阻止已选中的回调；递归或并发派发不并发执行回调，返回零工作 / busy。panic 向调用者传播，派发门被释放，不毒化队列锁；周期的下一次仍已安排。</li>
+<li><strong>关闭</strong>：shutdown 永久关闭全部 clone，丢弃待执行任务，不等待已选中回调；幂等。丢弃一个 clone 不关闭其他 clone；捕获 service 强 clone 的引用环需 cancel / shutdown 解除。</li>
+<li><strong>Worker 生命周期</strong>：QUIT 期间继续派发，模块在 quiesce 停止周期性新工作，在 stop 取消任务。timer 本身不延长 <code>is_drained</code>；需要等待的业务状态应纳入模块排空判定。正常退出、启动失败、运行失败均由 core 在模块 stop 之后 shutdown，并有析构兜底。</li>
+</ul>
+<h2 id="6-reload-与控制协议">6. Reload 与控制协议</h2>
+<p>同 backend 的配置更新沿用正常建代、Ready / Activate、promotion / 回滚流程。新旧 Worker 各自保留配置快照和定时器队列，同时访问同一块<a href="../../../docs/core/ipc/#跨代共享区">跨代共享区</a>。<strong>不同 <code>timer.backend</code> 的 reload 在生效前明确拒绝，保留当前服务与活跃代，需要启动新 Master</strong>。符合条件的服务可用 <a href="../../../docs/ops/upgrade/#二进制热升级">二进制热升级</a> 接管 TCP、UDP 和 QUIC 监听。不迁移 live timers，不在旧 Worker 中改树，也不允许 Master 监督队列悄悄使用另一后端。省略 backend 等于 Wheel，故当前运行 RbTree 时删除该配置也属于后端变更。</p>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/ipc.rs">控制帧</a>和<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/protocol.rs">进程协议</a>使用 <strong>v11</strong>，拒绝旧版控制帧及旧 JSON 帧。配置快照在 <code>workers</code> 后编码 <code>network_event_batch</code>、绑核策略、可选的 worker 身份和资源限额。内存参数依次为 <code>shared_bytes</code>、<code>region_bytes</code>，定时器后端仍使用 v3 引入的标记。后端标记按枚举校验，定时器对象和回调保留在各进程中。原有帧头、长度、FD、保留位及配置边界检查继续生效。<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/peer.rs">peer 业务数据帧</a>使用独立协议，格式保持不变。</p>
+<h2 id="7-验证方法与结果边界">7. 验证方法与结果边界</h2>
+<p>下列命令按层验证。</p>
+<ol>
+<li><strong>配置 / IPC</strong>：缺省与 Wheel / RbTree 解析、序列化 / 配置快照往返；非法 backend / tag 和未知字段拒绝；拒绝旧版本控制头；peer 数据协议不变。</li>
+<li><strong>公共服务语义</strong>：两后端运行相同的 no-early、ceil 1ms、cancel、reset、周期合并、READY 积压、独立 / 零预算、重入 / panic、shutdown / 捕获析构回归，核对每个 ID 而非仅总数。</li>
+<li><strong>结构不变量</strong>：<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/timer/backend_tests.rs">后端回归</a>对 RB 核对根黑、无相邻红、左右黑高相等、BST 顺序、parent / child / minimum 与 entries / READY 一致；混合插入 / 删除 / 重置 / 派发与独立模型比较。Wheel 核对占用位图、分层 / 桶链接、部分维护续跑与时间跳跃。</li>
+<li><strong>真实进程</strong>：<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/tests/timer_runtime.rs">timer_runtime</a>在 Linux 和 Windows 上对两个 backend 分别验证 Worker 主线程派发、启动失败清理、新旧代隔离、stop 后 shutdown、维护 / 回调积压期间 tick 进度，以及 Master startup、排空超时与终止、restart backoff、后端切换 reload 拒绝和同 backend 换代。陈旧监督事件需另由确定性回归核对身份 / TimerId 拦截；不把进程测试的超时容差说成硬实时保证。</li>
+</ol>
+<pre data-lang="sh"><code><span class="hljs-comment"># core / 配置 / 控制协议 / 结构回归</span>
+cargo <span class="hljs-built_in">test</span> --locked --lib
+cargo <span class="hljs-built_in">test</span> --locked --doc
+<span class="hljs-comment"># Linux 和 Windows 真实 Master / Worker：自带 Probe，无需业务装配产物</span>
+cargo <span class="hljs-built_in">test</span> --locked --<span class="hljs-built_in">test</span> timer_runtime
+<span class="hljs-comment"># 其余进程、业务装配与跨平台边界见项目验证说明</span></code></pre>
+<p>真实进程测试需在各自的目标系统运行。交叉检查或构建仅验证编译。完整装配 / HTTP / Echo 的准备和 <code>runtime-tests</code> 方法见 <a href="../../../docs/dev/tests/#验证">README 验证</a>，各独立 crate 仍要单独测试。</p>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/docs/timer-runtime.md">docs/timer-runtime.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/core/timer/"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>定时器接口</a>
+    <a href="../../../docs/core/ipc/">IPC 与内存<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#1-配置与公共接口">1. 配置与公共接口</a><a href="#2-master-与-worker-的职责边界">2. Master 与 Worker 的职责边界</a><a href="#3-intrusive-在这里的准确含义">3. Intrusive 在这里的准确含义</a><a href="#4-后端复杂度与合作式预算">4. 后端复杂度与合作式预算</a><a href="#5-两种后端共享的语义">5. 两种后端共享的语义</a><a href="#6-reload-与控制协议">6. Reload 与控制协议</a><a href="#7-验证方法与结果边界">7. 验证方法与结果边界</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

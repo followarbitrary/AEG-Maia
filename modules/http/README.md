@@ -28,6 +28,7 @@ maia=./target/assembled/http-only/target/release/aeg-maia
 `check` 成功打印 `ok`，`run` 在前台运行。另开终端验证精确、前缀和正则路由。
 
 ```sh
+curl -I http://127.0.0.1:8080/              # 200，手册首页，Content-Type 为 text/html
 curl -i http://127.0.0.1:8080/health        # 200，正文 ok，带 X-Request-Id
 curl -i http://127.0.0.1:8080/users/42      # 200，正文 matched users
 curl -i http://127.0.0.1:8080/items/42      # 200，正文 matched a numeric item
@@ -41,8 +42,10 @@ curl -i -X POST http://127.0.0.1:8080/health # 405，带 Allow
 | 文件 | 配置内容 |
 | --- | --- |
 | [maia.toml](../../examples/maia.toml) | 进程、定时器、日志和 HTTP 模块选项。每个 `[[modules.http.listeners]]` 指定地址、协议、TLS 和要导入的文件。 |
-| [listeners/http.toml](../../examples/listeners/http.toml) | 8080 监听的六条 `[[routes]]`，其中 `/health` 返回 `ok`。 |
+| [listeners/http.toml](../../examples/listeners/http.toml) | 8080 监听的七条 `[[routes]]`。精确路径 `/` 为手册首页，`/docs/` 前缀提供章节和静态资源，`/health` 返回 `ok`。 |
 | [listeners/https.toml](../../examples/listeners/https.toml) | 启用 `OPTIONAL TLS` 后，8443 监听使用 `[[sites]]` 和 `[[sites.routes]]` 为 `localhost` 提供 `/health` 和 `/admin`。 |
+
+手册使用[静态文件服务](#静态文件服务)，`static_root = "html"` 相对于启动工作目录解析。浏览器打开 [手册首页](http://127.0.0.1:8080/) 或 [HTTP 章节](http://127.0.0.1:8080/docs/http/)。目录链接保留末尾的斜杠，裸路径 `/docs` 不匹配。部署自己的站点时，替换首页路由并移除 `/docs/` 路由即可。模块不会向自定义监听或空路由表自动注入手册。
 
 下文的独立示例常用 `[[modules.http.routes]]` 声明模块顶层路由。将这些路由添加到 8080 时，在 `listeners/http.toml` 中写 `[[routes]]`。添加到 8443 的 `localhost` 站点时，在该站点下写 `[[sites.routes]]`。更多用法见[配置示例](../../docs/config-examples.md)。
 

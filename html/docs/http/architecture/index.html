@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>架构、请求与换代 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=7cdaec05b99b">
+
+<script defer src="../../../docs/_static/site.js?v=2a27a64611d5" data-search-index="../../../docs/_static/search.js?v=be48605d94bb"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/">快速开始</a><a href="../../../docs/config/">配置参考</a><a href="../../../docs/reports/">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a><div class="m-sub"><a href="../../../docs/http/">快速开始与最小配置</a><a href="../../../docs/http/architecture/" aria-current="page">架构、请求与换代</a><a href="../../../docs/http/sites/">监听与虚拟主机</a><a href="../../../docs/http/http2/">HTTP/1 与 HTTP/2</a><a href="../../../docs/http/http3/">HTTP/3 与连接迁移</a><a href="../../../docs/http/quic/">QUIC 多 Worker 分流</a><a href="../../../docs/http/routes/">路由与响应头</a><a href="../../../docs/http/limits/">限额、超时与容量</a><a href="../../../docs/http/access/">可信代理与访问日志</a><a href="../../../docs/http/proxy-protocol/">PROXY protocol</a><a href="../../../docs/http/phases/">九阶段执行引擎</a><a href="../../../docs/http/pipeline/">阶段扩展与排空</a><a href="../../../docs/http/handler/">Handler 与流式传输</a><a href="../../../docs/http/compression/">压缩与预压缩</a><a href="../../../docs/http/cache/">路由响应缓存</a><a href="../../../docs/http/static/">静态文件服务</a><a href="../../../docs/http/fastcgi/">FastCGI 与 PHP-FPM</a><a href="../../../docs/http/proxy/">反向代理</a><a href="../../../docs/http/upstreams/">上游组与健康检查</a><a href="../../../docs/http/upstream-tls/">上游 TLS 与转发</a><a href="../../../docs/http/grpc/">gRPC 反向代理</a><a href="../../../docs/http/pool/">上游超时与连接池</a><a href="../../../docs/http/websocket/">WebSocket 服务与代理</a><a href="../../../docs/http/verify/">验证与排查</a></div>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/http/">HTTP 服务</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>架构、请求与换代</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/http/">快速开始与最小配置</a><a href="../../../docs/http/architecture/" aria-current="page">架构、请求与换代</a><a href="../../../docs/http/sites/">监听与虚拟主机</a><a href="../../../docs/http/http2/">HTTP/1 与 HTTP/2</a><a href="../../../docs/http/http3/">HTTP/3 与连接迁移</a><a href="../../../docs/http/quic/">QUIC 多 Worker 分流</a><a href="../../../docs/http/routes/">路由与响应头</a><a href="../../../docs/http/limits/">限额、超时与容量</a><a href="../../../docs/http/access/">可信代理与访问日志</a><a href="../../../docs/http/proxy-protocol/">PROXY protocol</a><a href="../../../docs/http/phases/">九阶段执行引擎</a><a href="../../../docs/http/pipeline/">阶段扩展与排空</a><a href="../../../docs/http/handler/">Handler 与流式传输</a><a href="../../../docs/http/compression/">压缩与预压缩</a><a href="../../../docs/http/cache/">路由响应缓存</a><a href="../../../docs/http/static/">静态文件服务</a><a href="../../../docs/http/fastcgi/">FastCGI 与 PHP-FPM</a><a href="../../../docs/http/proxy/">反向代理</a><a href="../../../docs/http/upstreams/">上游组与健康检查</a><a href="../../../docs/http/upstream-tls/">上游 TLS 与转发</a><a href="../../../docs/http/grpc/">gRPC 反向代理</a><a href="../../../docs/http/pool/">上游超时与连接池</a><a href="../../../docs/http/websocket/">WebSocket 服务与代理</a><a href="../../../docs/http/verify/">验证与排查</a></details>
+    <article data-page="http" class="m-prose"><h1>架构、请求与换代</h1><h2 id="模块架构">模块架构</h2>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/lib.rs"><code>HttpModule</code></a> 通过 <code>listeners</code> 和 <code>udp_listeners</code> 向 master 申报地址。每个 worker 的 <code>start</code> 从 <code>Init</code> 快照编译路由和阶段表，创建调度器与 <code>ExchangeContext</code>。图中两条入口共用请求处理逻辑，HTTP/3 的传输层由 Core 的 QUIC 服务端驱动。</p>
+<figure class="m-diagram"><a href="../../../docs/_static/diagram-ad728da7f65a.svg" target="_blank" rel="noopener" aria-label="放大模块架构 · 流程图"><img loading="lazy" src="../../../docs/_static/diagram-ad728da7f65a.svg" alt="模块架构 · 流程图"></a>
+<figcaption><details><summary>查看 Mermaid 源码</summary><pre><code>flowchart TB
+    subgraph Core[&quot;Core · worker 网络层&quot;]
+        TCP[&quot;TCP Connection&lt;br/&gt;明文或 TLS&quot;]
+        UDP[&quot;UDP 多 worker 分流&lt;br/&gt;QUIC v1 · TLS 1.3&quot;]
+    end
+    TCP --&gt; Select[&quot;on_connection&lt;br/&gt;Scheduler · 协议选择&quot;]
+    UDP --&gt; Quic[&quot;tick&lt;br/&gt;驱动 QUIC 服务端&quot;]
+    Select --&gt; V1[&quot;HTTP/1&lt;br/&gt;请求行与消息体&quot;]
+    Select --&gt; V2[&quot;HTTP/2&lt;br/&gt;帧 · HPACK · 流&quot;]
+    Quic --&gt; V3[&quot;HTTP/3&lt;br/&gt;帧 · QPACK · 流&quot;]
+    V1 --&gt; Ctx[&quot;HttpContext · 请求准入&quot;]
+    V2 --&gt; Ctx
+    V3 --&gt; Ctx
+    Ctx --&gt; Match[&quot;Listener · VirtualHostMatcher&lt;br/&gt;按主机名选择虚拟主机&quot;]
+    Match --&gt; Policy[&quot;VirtualHost · Router&lt;br/&gt;按路径和方法选路&quot;]
+    Policy --&gt; Local[&quot;内联 · 静态文件&lt;br/&gt;自定义 Handler&quot;]
+    Policy --&gt; Proxy[&quot;反向代理&lt;br/&gt;上游连接池&quot;]
+    Policy --&gt; WS[&quot;WebSocket&lt;br/&gt;回显或代理&quot;]
+    Proxy --&gt; Origin[&quot;上游服务&quot;]
+    WS --&gt;|&quot;代理模式&quot;| Origin
+    classDef runtime fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e
+    classDef service fill:#dcfce7,stroke:#15803d,color:#14532d
+    class TCP,UDP runtime
+    class Ctx,Match,Policy service</code></pre></details><a href="../../../docs/_static/diagram-ad728da7f65a.svg" target="_blank" rel="noopener">放大查看 ↗</a></figcaption></figure>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>要跟踪的代码</th>
+<th>入口与边界</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>TCP 连接如何选版本</td>
+<td><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/negotiation.rs">协商</a>和<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/scheduler.rs">调度器</a>处理混合监听。明文识别 HTTP/2 前言，TLS 使用 ALPN。随后进入 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/v1/connection.rs">HTTP/1 连接</a>或 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/v2/session.rs">HTTP/2 会话</a>。</td>
+</tr>
+<tr>
+<td>QUIC 数据报如何变成请求</td>
+<td><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/quic/mod.rs">Core QUIC</a> 负责传输和重传。<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/v3/mod.rs">HTTP/3</a> 实现应用层回调，每个请求使用一条<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/v3/stream.rs">双向流</a>。</td>
+</tr>
+<tr>
+<td>三个协议在哪里共用逻辑</td>
+<td><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/admission.rs">请求准入</a>关联对端与客户端 IP。<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/phase.rs">阶段引擎</a>和<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/router.rs">路由表</a>选择处理逻辑。<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/types.rs">Handler、Reply 和 Exchange</a> 定义接口，<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/exchange.rs">ExchangePoll::advance</a> 处理异步任务的轮询结果。</td>
+</tr>
+<tr>
+<td>响应如何返回</td>
+<td><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/response.rs">共享响应规则</a>约束状态、头部和正文。连接或流负责各自的编码、流控与写出。<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/access.rs">访问记录</a>交给 Core 日志系统。</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="请求处理流程">请求处理流程</h2>
+<p>下图以启用 <code>phase_modules</code> 的普通 HTTP 请求为例。默认列表为空，直接走已有的无正文选路或上传准备路径。协议校验、请求 ID、客户端准入与站点策略始终生效，协议层可能在进入阶段引擎前就拒绝请求。</p>
+<figure class="m-diagram"><a href="../../../docs/_static/diagram-ad03ed988c7c.svg" target="_blank" rel="noopener" aria-label="放大请求处理流程 · 流程图"><img loading="lazy" src="../../../docs/_static/diagram-ad03ed988c7c.svg" alt="请求处理流程 · 流程图"></a>
+<figcaption><details><summary>查看 Mermaid 源码</summary><pre><code>flowchart TB
+    Head[&quot;解析请求头 · 请求准入&lt;br/&gt;校验 Host、站点和路径&quot;] --&gt; Read[&quot;PostRead → ServerRewrite&quot;]
+    Read --&gt; Route[&quot;选路径组与方法 → Routing&quot;]
+    Route --&gt; Rewrite[&quot;Rewrite&quot;]
+    Rewrite --&gt;|&quot;改写后重选&quot;| Route
+    Rewrite --&gt;|&quot;路径确定&quot;| Gate[&quot;PreAccess&quot;]
+    Gate --&gt; Access[&quot;Access&quot;]
+    Access --&gt; Pause[&quot;挂起 · 保存执行位置&quot;]
+    Pause --&gt;|&quot;唤醒后轮询&quot;| Access
+    Access --&gt;|&quot;放行&quot;| Content[&quot;PreContent → Content&quot;]
+    Access --&gt;|&quot;拒绝&quot;| Status[&quot;决定响应状态&quot;]
+    Content --&gt;|&quot;已认领&quot;| Early[&quot;有上传时仍须校验正文&quot;]
+    Early --&gt; Status
+    Content --&gt;|&quot;未认领&quot;| Handler[&quot;执行选定的处理器&lt;br/&gt;或路由回退响应&quot;]
+    Handler --&gt; Status
+    Status -.-&gt; Log[&quot;Log · 观察最终决定&quot;]
+    Status --&gt; Send[&quot;原连接或流编码并发送&quot;]
+    classDef service fill:#dcfce7,stroke:#15803d,color:#14532d
+    class Route,Access,Status service</code></pre></details><a href="../../../docs/_static/diagram-ad03ed988c7c.svg" target="_blank" rel="noopener">放大查看 ↗</a></figcaption></figure>
+<ul>
+<li><strong>站点与路由</strong>先检查 <code>allowed_hosts</code> 和站点，再按规范化路径找精确匹配、最长前缀或首个匹配的正则组，最后在组内选方法。HEAD 可复用 GET，<code>OPTIONS *</code> 单独返回 204。默认路由未命中路径时返回 404，方法不符时返回 405 和 <code>Allow</code>。处理器返回 404 时不会再尝试其他路由。</li>
+<li><strong>改写与挂起</strong>只允许 <code>ServerRewrite</code> 和 <code>Rewrite</code> 改写站内路径，两者合计最多 8 次。<code>Rewrite</code> 改写后回到选路，保留原查询串。只有 <code>Access</code> 可以挂起。唤醒后重新轮询任务，可能继续等待、拒绝或从下一项恢复。放行前不会查缓存、启动内容处理或发送 <code>100 Continue</code>。</li>
+<li><strong>内容和日志</strong>由 <code>PreContent</code> 或 <code>Content</code> 提前认领的响应会跳过路由处理器。<code>Log</code> 对已创建的观察记录至多通知一次，提交前取消时状态为 <code>None</code>。它独立于 <code>access_log</code> 开关，也不表示客户端已收完正文。</li>
+</ul>
+<h3 id="跟踪一次路径改写">跟踪一次路径改写</h3>
+<p>把这两项加入上面最小配置的 <code>[modules.http]</code> 内，放在第一条 <code>[[modules.http.routes]]</code> 之前。保存后先 <code>check</code>，再启动或<a href="../../../docs/config/include/#配置与换代">重载</a>。</p>
+<pre data-lang="toml"><code><span class="hljs-attr">phase_modules</span> = [
+  { name = <span class="hljs-string">&quot;rewrite&quot;</span>, options = { from = <span class="hljs-string">&quot;/ready&quot;</span>, to = <span class="hljs-string">&quot;/health&quot;</span> } },
+  { name = <span class="hljs-string">&quot;deny&quot;</span>, options = { path = <span class="hljs-string">&quot;/private&quot;</span> } },
+]</code></pre>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>请求</th>
+<th>处理过程</th>
+<th>预期</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>GET /ready?from=probe</code></td>
+<td><code>Rewrite</code> 将目标改为 <code>/health?from=probe</code>，重新匹配 <code>GET /health</code></td>
+<td>200，正文 <code>ok</code></td>
+</tr>
+<tr>
+<td><code>POST /ready</code></td>
+<td>改写保留方法，<code>/health</code> 路径组不支持 POST</td>
+<td>405，带 <code>Allow</code></td>
+</tr>
+<tr>
+<td><code>GET /private</code></td>
+<td><code>Access</code> 拒绝，路由的 404 回退没有执行</td>
+<td>403</td>
+</tr>
+<tr>
+<td><code>GET /missing</code></td>
+<td>未改写，路径组未命中且没有扩展认领响应</td>
+<td>404</td>
+</tr>
+</tbody>
+</table></div>
+<p>处理器从 <code>ctx.uri</code> 读取当前目标，用 <code>ctx.original_uri()</code> 取得最初的 URI。最小配置的默认日志模板没有路径。在 <code>[logging]</code> 的 <code>format</code> 模板中加入 <code>{path}</code>，即可看到改写后的 <code>/health</code>，不含查询串。</p>
+<p>内置扩展还包括 <code>server_rewrite</code> 和 <code>delay</code>。新实现通过 <code>HttpModule::with_submodule</code> 注册。<code>phase_modules</code> 可以随重载调整已编入的实例和顺序，新 Rust 实现需要重新构建。详见<a href="../../../docs/http/pipeline/#阶段与结果">九阶段执行引擎</a>。</p>
+<h2 id="换代与排空">换代与排空</h2>
+<p>一次 <a href="../../../docs/ops/reload/#重载时序">Core 换代</a>会建立新 worker。每个请求继续使用所属连接或流的阶段表，已挂起的请求也在原位置恢复。<code>quiesce</code> 停止接纳新业务，旧 worker 在 <code>tick</code> 中继续处理在途工作。</p>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>作用域</th>
+<th>保存的状态</th>
+<th>换代时的行为</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>共用映射的所有代</td>
+<td><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/admission.rs">准入表</a>、<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/reverse_proxy/balance/shared.rs">上游共享状态</a>和<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/cache/shared.rs">缓存失效计数器</a></td>
+<td>连接、IP、流记录和缓冲额度合并计费。配置匹配的上游组可延续调度和健康状态。</td>
+</tr>
+<tr>
+<td>同一映射和兼容的路由配置</td>
+<td><a href="../../../docs/http/cache/#路由响应缓存">共享响应、请求合并和可选的磁盘缓存</a></td>
+<td>换代后可读尚未过期和淘汰的响应。启用合并时，跨 worker 的同键 GET 可以等待同一次回源。</td>
+</tr>
+<tr>
+<td>每个 worker</td>
+<td>路由、阶段表、<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/cache.rs">本地 LRU</a>、后台刷新、DNS、TLS 会话、上游 socket 和代理并发额度</td>
+<td>新 worker 独立初始化。缓存命中率、空闲连接数和局部并发上限按 worker 计算。</td>
+</tr>
+<tr>
+<td>单条连接或请求流</td>
+<td>协议状态、<code>HttpContext</code>、上传、异步任务与响应</td>
+<td>留在旧 worker 继续处理。排空期限、客户端取消或故障仍可中断请求。</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>同址 HTTP/3 换代</strong>需要区分 UDP 接收权和 QUIC 连接归属。接收权交给新 worker 后，旧连接仍要接收客户端的后续数据和确认。</p>
+<figure class="m-diagram"><a href="../../../docs/_static/diagram-7a68eb7329da.svg" target="_blank" rel="noopener" aria-label="放大换代与排空 · 时序图"><img loading="lazy" src="../../../docs/_static/diagram-7a68eb7329da.svg" alt="换代与排空 · 时序图"></a>
+<figcaption><details><summary>查看 Mermaid 源码</summary><pre><code>sequenceDiagram
+    participant C as 客户端
+    participant N as 新 worker
+    participant O as 旧 worker
+    Note over N,O: 同一 UDP 地址已交给新 worker
+    C-&gt;&gt;N: 旧连接的短头 1-RTT 包
+    N-&gt;&gt;O: 根据服务端 CID 直接转交
+    O-&gt;&gt;O: 原连接处理已接纳的流
+    O--&gt;&gt;C: 通过保留的 UDP 句柄直接发送响应
+    C-&gt;&gt;N: 旧连接的 ACK
+    N-&gt;&gt;O: 转交确认，旧连接继续排空
+    C-&gt;&gt;N: 新连接上的新请求
+    N--&gt;&gt;C: 用新代配置响应</code></pre></details><a href="../../../docs/_static/diagram-7a68eb7329da.svg" target="_blank" rel="noopener">放大查看 ↗</a></figcaption></figure>
+<p>同一 master 下的重载经 peer 通道转交。<a href="../../../docs/ops/upgrade/#二进制热升级">二进制热升级</a>通过专用通道把数据报交回原 worker，Linux 使用 Unix 套接字，Windows 使用本机消息管道。新旧 master 的 worker 共用准入表和上游池。</p>
+<p><code>GOAWAY</code> 后的新请求须使用新连接。以上过程不转移连接、密钥或阶段任务。转交实现见 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/quic/relay.rs">QUIC relay</a>，适用范围与退出条件见 <a href="../../../docs/http/pipeline/#http3-旧流如何完成">HTTP/3 旧流如何完成</a>。</p>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/README.md">modules/http/README.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>快速开始与最小配置</a>
+    <a href="../../../docs/http/sites/">监听与虚拟主机<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#模块架构">模块架构</a><a href="#请求处理流程">请求处理流程</a><a href="#换代与排空">换代与排空</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

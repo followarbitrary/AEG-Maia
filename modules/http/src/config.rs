@@ -1706,7 +1706,17 @@ mod tests {
         assert!(!http.access_log_include_query);
         assert!(http.routes.is_empty());
         let routes = groups[0].routing.routes;
-        assert_eq!(routes.len(), 6);
+        assert_eq!(routes.len(), 7);
+        for (path, mode) in [("/", MatchType::Exact), ("/docs/", MatchType::Prefix)] {
+            let route = routes.iter().find(|r| r.path == path).unwrap();
+            assert_eq!(route.method, "GET");
+            assert_eq!(route.match_type, mode);
+            assert_eq!(
+                route.static_root.as_deref(),
+                Some(std::path::Path::new("html"))
+            );
+            assert!(route.compression.is_none());
+        }
         let health = routes.iter().find(|route| route.path == "/health").unwrap();
         assert_eq!(health.body, "ok\n");
         assert!(http.tls.is_none());

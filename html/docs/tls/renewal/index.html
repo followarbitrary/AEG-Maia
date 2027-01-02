@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>证书生效、续期与恢复 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=7cdaec05b99b">
+
+<script defer src="../../../docs/_static/site.js?v=2a27a64611d5" data-search-index="../../../docs/_static/search.js?v=be48605d94bb"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/">快速开始</a><a href="../../../docs/config/">配置参考</a><a href="../../../docs/reports/">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a><div class="m-sub"><a href="../../../docs/tls/">启用 HTTPS</a><a href="../../../docs/tls/context/">TLS 上下文与动态证书</a><a href="../../../docs/tls/outbound/">出站 TLS</a><a href="../../../docs/tls/inbound/">入站 TCP 与 HTTP/3</a><a href="../../../docs/tls/sni/">会话策略与证书选择</a><a href="../../../docs/tls/mtls/">mTLS 与 SNI 通配符</a><a href="../../../docs/tls/acme/">ACME 自动签发</a><a href="../../../docs/tls/renewal/" aria-current="page">证书生效、续期与恢复</a></div>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/tls/">TLS 与 ACME</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>证书生效、续期与恢复</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/tls/">启用 HTTPS</a><a href="../../../docs/tls/context/">TLS 上下文与动态证书</a><a href="../../../docs/tls/outbound/">出站 TLS</a><a href="../../../docs/tls/inbound/">入站 TCP 与 HTTP/3</a><a href="../../../docs/tls/sni/">会话策略与证书选择</a><a href="../../../docs/tls/mtls/">mTLS 与 SNI 通配符</a><a href="../../../docs/tls/acme/">ACME 自动签发</a><a href="../../../docs/tls/renewal/" aria-current="page">证书生效、续期与恢复</a></details>
+    <article data-page="tls" class="m-prose"><h1>证书生效、续期与恢复</h1><h2 id="代码装配与生效流程">代码装配与生效流程</h2>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/acme/module.toml">ACME 模块清单</a> 使用同一个 Cargo 包中的 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/acme/src/http01.rs"><code>register_http</code></a> 入口。它先通过 <code>HttpModule::with_early_handler</code> 注入验证处理器并注册 HTTP，再注册 ACME。<a href="../../../docs/config/plans/#buildsacmetoml">构建计划</a> 只需引用这份清单，无需另列 HTTP 模块，也无需在运行配置中添加 <code>phase_modules</code>、验证路由或新监听。</p>
+<p>自定义 Rust 装配可直接调用 <code>maia_module_acme::register_http</code>。若已有自己的 HTTP 接入层，可设置 <code>default-features = false</code> 去掉对 Maia HTTP 的依赖，调用 <code>maia_module_acme::register</code> 单独注册证书提供方，并在自己的处理器中调用 <code>maia_module_acme::http_01</code>。</p>
+<p>下面以签发和验证落在不同 Worker 的情况为例。首次签发和续期走同一条发布路径。</p>
+<figure class="m-diagram"><a href="../../../docs/_static/diagram-a04dfc9b85fa.svg" target="_blank" rel="noopener" aria-label="放大代码装配与生效流程 · 时序图"><img loading="lazy" src="../../../docs/_static/diagram-a04dfc9b85fa.svg" alt="代码装配与生效流程 · 时序图"></a>
+<figcaption><details><summary>查看 Mermaid 源码</summary><pre><code>sequenceDiagram
+    participant M as Master
+    participant W as 持锁 Worker
+    participant S as 共享内存
+    participant A as ACME CA
+    participant H as 接收请求的 Worker
+    participant C as 客户端
+    M-&gt;&gt;S: 创建验证区和证书槽
+    M-&gt;&gt;S: 确认当前代已提交
+    W-&gt;&gt;A: 创建订单并获取授权
+    C-&gt;&gt;H: 在签发期间发起 TLS 握手
+    alt 首次签发且本地无有效证书
+        H--&gt;&gt;C: 本次握手失败
+    else 正在续期且旧证书有效
+        H--&gt;&gt;C: 使用旧证书完成握手
+    end
+    A--&gt;&gt;W: HTTP-01 挑战和 token
+    W-&gt;&gt;S: 发布域名、token 的摘要和公钥指纹
+    W-&gt;&gt;A: 通知验证已就绪
+    A-&gt;&gt;H: GET /.well-known/acme-challenge/{token}
+    H-&gt;&gt;S: 按 Host 和原始 token 查询
+    S--&gt;&gt;H: 有效的挑战记录
+    H--&gt;&gt;A: EarlyRespond 返回 200 和 key authorization
+    W-&gt;&gt;A: 轮询授权
+    A--&gt;&gt;W: 授权通过
+    W-&gt;&gt;S: 清理挑战记录
+    W-&gt;&gt;A: 提交 CSR 并下载证书
+    A--&gt;&gt;W: 返回证书链
+    W-&gt;&gt;W: 校验并持久化证书和私钥
+    W-&gt;&gt;S: 写入备用槽并切换版本
+    W--&gt;&gt;H: 通知版本变化
+    H-&gt;&gt;S: 读取同一版本的证书链和私钥
+    H-&gt;&gt;H: 发布到本地 TLS 上下文
+    C-&gt;&gt;H: 新建 TCP TLS 或 QUIC 连接
+    H--&gt;&gt;C: 使用新证书完成握手</code></pre></details><a href="../../../docs/_static/diagram-a04dfc9b85fa.svg" target="_blank" rel="noopener">放大查看 ↗</a></figcaption></figure>
+<ol>
+<li>master 校验声明，为证书和验证记录分配共享空间。Worker 启动时从磁盘恢复仍有效的证书。没有可用证书的身份暂时拒绝握手，明文 HTTP 继续服务。</li>
+<li>整代提交后，一个 Worker 同时持有 master 共享区的健壮互斥锁和状态目录的 <code>issuer.lock</code> 文件锁，负责签发。前者确保即使锁文件被替换也只有一个共享内存写入者。两把锁均由后台线程管理，普通请求和 TLS 握手不获取它们。任一正常 Worker 都能接手，避免依赖进程编号。外连使用 Core 的解析器、Connector 和预建的客户端 TLS 策略。单线程 Tokio 执行器在每个启用模块的 Worker 的后台线程中运行。</li>
+<li>签发者先将域名与 token 的联合摘要及账户公钥指纹写入共享区，再通知 CA 开始验证。任一 Worker 可在 <a href="../../../docs/http/phases/">PostRead</a> 阶段按原始请求中的 Host 和 token 查找记录。命中即通过 <code>EarlyRespond</code> 返回 200 和 key authorization，响应带 <code>Cache-Control: no-store</code>。常规准入、请求校验和日志仍然生效。完成、出错或取消时清除本次记录。换代时立即拒绝旧代的挑战，异常退出遗留的记录在新签发者接管时清除，最长保留 300 秒。</li>
+<li>每次申请均生成新的 ECDSA 密钥。发布前检查整条链的有效期交集、DNS 名称、服务端用途、相邻证书签名和私钥匹配关系。若声明了 Key Usage，叶证书必须允许数字签名，签发证书必须允许证书签名。CA 通过受信的 ACME HTTPS 端点提供链，客户端仍须使用自己的信任库验证证书。</li>
+<li>签发者先保存版本化 PEM 文件并原子替换 <code>.current</code> 指针，再写入共享内存的备用槽并切换版本号。进程间消息只提示版本更新。各 Worker 收到提示后更新本地证书，另有每秒一次的版本检查补偿丢失的通知。若本地激活失败，保留有效的旧快照，60 秒后重试。更新的版本无需等待这次重试。握手只读取本地快照，不访问磁盘、CA 或共享内存。已建立的连接可继续使用，轮换会清除关联 TLS 上下文的恢复缓存。</li>
+<li>成功签发不会切换 Worker 代，也不会意外载入正在编辑的配置。显式重载沿用正常的配置校验和换代流程。签发者崩溃后，新持锁者会重新读取持久化版本并补发通知。重复发布同一版本时，只复用内容逐字节一致的不可变文件。</li>
+</ol>
+<h2 id="续期与恢复">续期与恢复</h2>
+<ul>
+<li>CA 支持 <a href="https://www.rfc-editor.org/rfc/rfc9773.html">ACME Renewal Information</a> 时，模块按建议窗口分散续期，带上被替换证书的标识。建议窗口和下次查询时间保存在内存中，换代后会重新查询。有有效建议时，查询间隔限定为 1 分钟至 24 小时。查询失败或建议窗口无效时保留已有计划，没有可用计划时使用本地期限，默认 6 小时后重查。有效期剩余三分之一时最迟开始续期，有效期短于 10 天时按中点计算。策略参考 <a href="https://letsencrypt.org/docs/integration-guide/#when-to-renew">Let's Encrypt 集成指南</a>。</li>
+<li>单次请求超时 30 秒，单笔订单总时限 240 秒。失败时保留仍有效的证书，按 1 分钟、10 分钟、100 分钟、24 小时的间隔退避。失败响应中的 <code>Retry-After</code> 可延长等待时间，支持秒数和 HTTP 日期，最长 30 天。重试记录与当前证书版本绑定，跨重载和重启保留。过期证书停止用于握手。</li>
+<li>账户凭据保存在私有目录。证书私钥还会进入兼容升级前后所有 Worker 可访问的共享内存，不通过配置快照或 IPC 消息发送。仅装配可信模块。备份时保护整个目录，历史版本文件不会自动删除，清理前请确认没有进程或指针引用。</li>
+<li>申请失败时先查 <code>acme</code> 日志、目录权限、DNS 与公网 80 端口转发。损坏的当前版本或不匹配的密钥会导致校验失败，应从备份恢复完整版本。请勿在运行期间手工改写状态文件。</li>
+</ul>
+<h2 id="本地验证">本地验证</h2>
+<pre data-lang="sh"><code>cargo <span class="hljs-built_in">test</span> --locked --manifest-path modules/acme/Cargo.toml
+cargo <span class="hljs-built_in">test</span> --locked --manifest-path modules/acme/Cargo.toml --no-default-features
+AEG_MAIA_ACME_TEST_BIN=<span class="hljs-string">&quot;<span class="hljs-variable">$PWD</span>/<span class="hljs-variable">${maia#./}</span>&quot;</span> go -C tools/http-load <span class="hljs-built_in">test</span> -mod=<span class="hljs-built_in">readonly</span> -v -count=1 -<span class="hljs-built_in">timeout</span>=180s ../../modules/acme/tests/acme_test.go</code></pre>
+<p>最后一条命令需要 Linux、Go 1.22+ 和上述装配产物。<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/acme/tests/acme_test.go">测试 CA</a> 只监听回环地址，校验请求签名、nonce、两个域名的并发 HTTP-01 验证和 CSR。测试覆盖三 Worker 下首次签发、ARI 提前续期、本地期限与失败退避、挑战清理、HTTP/1–3 续期期间并发新握手与证书切换、旧连接保持、显式重载、重启复用、强制终止签发者后的接管及状态文件权限。</p>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/acme/README.md">modules/acme/README.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/tls/acme/"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>ACME 自动签发</a>
+    <a href="../../../docs/dev/">编译与装配<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#代码装配与生效流程">代码装配与生效流程</a><a href="#续期与恢复">续期与恢复</a><a href="#本地验证">本地验证</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

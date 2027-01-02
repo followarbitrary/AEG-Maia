@@ -1,0 +1,86 @@
+flows=10000 window=64 persistent_clients=true diagnostics=true timeline=false nofile=131072 queues=8 workers=4->2->3->... reloads=12 source_ips=1 slots=10001 candidate_endpoints=8 region_bytes=33554432
+kernel=before UDP: inuse 0 mem 52 udp_mem_pages=[] InErrors=0 RcvbufErrors=0 SndbufErrors=0 MemErrors=0
+generation=1 workers=4 ready_and_retired_us=4691 master_rss_kib=4444 workers_rss_sum_kib=12736
+socket=client_before rx_bytes=0 fwd_alloc_bytes=0 drops=0
+phase=open round=1 replies=10000 elapsed_us=200262 windows=157 window_p50_us=600 window_p99_us=11778 window_p999_us=14992 window_max_us=14992
+source_pool=127.2.0.1 active=10000 unused=10000 candidate=8
+phase=steady round=2 replies=10000 elapsed_us=52483 windows=157 window_p50_us=331 window_p99_us=439 window_p999_us=475 window_max_us=475
+socket=client_loaded rx_bytes=0 fwd_alloc_bytes=4096 drops=0
+verified_generation=1 registered=10000 partitions=8/8 losses=0 partition_repairs=0 registry_reconnects=0
+kernel=loaded UDP: inuse 20010 mem 19987 udp_mem_pages=[] InErrors=0 RcvbufErrors=0 SndbufErrors=0 MemErrors=0
+socket=loaded rx_bytes=0 fwd_alloc_bytes=4096 drops=0
+registry=loaded state=Serving registered=10000 pending_releases=0 partitions=8/8 losses=0 duplicates=0 stop_timeouts=0 partition_repairs=0 registry_reconnects=0
+process=loaded role=master pid=3 rss_kib=6852 pss_kib=4061 private_dirty_kib=3164 fds=10025 highest_fd=10024
+process=loaded role=worker pid=4 rss_kib=4228 pss_kib=1479 private_dirty_kib=872 fds=2554 highest_fd=2553
+process=loaded role=worker pid=6 rss_kib=4244 pss_kib=1482 private_dirty_kib=872 fds=2517 highest_fd=2516
+process=loaded role=worker pid=8 rss_kib=4244 pss_kib=1482 private_dirty_kib=872 fds=2471 highest_fd=2470
+process=loaded role=worker pid=9 rss_kib=4252 pss_kib=1490 private_dirty_kib=880 fds=2498 highest_fd=2497
+process=loaded role=client pid=2 rss_kib=2768 pss_kib=1138 private_dirty_kib=788 fds=10006 highest_fd=10005
+queues=loaded kind=listener sockets=8 drops=0
+queues=loaded kind=backend sockets=1 drops=0
+queues=loaded kind=clients sockets=10000 drops=0
+queues=loaded kind=upstream sockets=10000 drops=0
+phase=loaded master_rss_kib=6852 workers_rss_sum_kib=16968
+generation=2 workers=2 ready_and_retired_us=18823 master_rss_kib=6868 workers_rss_sum_kib=9828
+phase=reload round=3 replies=10000 elapsed_us=57059 windows=157 window_p50_us=296 window_p99_us=1426 window_p999_us=1569 window_max_us=1569
+phase=after round=4 replies=10000 elapsed_us=47385 windows=157 window_p50_us=296 window_p99_us=369 window_p999_us=434 window_max_us=434
+verified_generation=2 registered=10000 partitions=8/8 losses=0 partition_repairs=0 registry_reconnects=0
+generation=3 workers=3 ready_and_retired_us=15342 master_rss_kib=6868 workers_rss_sum_kib=14268
+phase=reload round=5 replies=10000 elapsed_us=52003 windows=157 window_p50_us=296 window_p99_us=969 window_p999_us=1705 window_max_us=1705
+phase=after round=6 replies=10000 elapsed_us=48527 windows=157 window_p50_us=306 window_p99_us=384 window_p999_us=384 window_max_us=384
+verified_generation=3 registered=10000 partitions=8/8 losses=0 partition_repairs=0 registry_reconnects=0
+generation=4 workers=2 ready_and_retired_us=13062 master_rss_kib=6868 workers_rss_sum_kib=9904
+phase=reload round=7 replies=10000 elapsed_us=53963 windows=157 window_p50_us=301 window_p99_us=767 window_p999_us=2217 window_max_us=2217
+phase=after round=8 replies=10000 elapsed_us=45376 windows=157 window_p50_us=287 window_p99_us=349 window_p999_us=372 window_max_us=372
+verified_generation=4 registered=10000 partitions=8/8 losses=0 partition_repairs=0 registry_reconnects=0
+generation=5 workers=3 ready_and_retired_us=17971 master_rss_kib=6868 workers_rss_sum_kib=14212
+phase=reload round=9 replies=10000 elapsed_us=56424 windows=157 window_p50_us=312 window_p99_us=1299 window_p999_us=1470 window_max_us=1470
+phase=after round=10 replies=10000 elapsed_us=47494 windows=157 window_p50_us=299 window_p99_us=383 window_p999_us=398 window_max_us=398
+verified_generation=5 registered=10000 partitions=8/8 losses=0 partition_repairs=0 registry_reconnects=0
+generation=6 workers=2 ready_and_retired_us=13122 master_rss_kib=6868 workers_rss_sum_kib=9872
+phase=reload round=11 replies=10000 elapsed_us=54352 windows=157 window_p50_us=300 window_p99_us=1074 window_p999_us=1944 window_max_us=1944
+phase=after round=12 replies=10000 elapsed_us=45854 windows=157 window_p50_us=289 window_p99_us=358 window_p999_us=443 window_max_us=443
+verified_generation=6 registered=10000 partitions=8/8 losses=0 partition_repairs=0 registry_reconnects=0
+generation=7 workers=3 ready_and_retired_us=13944 master_rss_kib=6868 workers_rss_sum_kib=14204
+phase=reload round=13 replies=10000 elapsed_us=55137 windows=157 window_p50_us=306 window_p99_us=906 window_p999_us=1683 window_max_us=1683
+phase=after round=14 replies=10000 elapsed_us=48103 windows=157 window_p50_us=302 window_p99_us=401 window_p999_us=414 window_max_us=414
+verified_generation=7 registered=10000 partitions=8/8 losses=0 partition_repairs=0 registry_reconnects=0
+generation=8 workers=2 ready_and_retired_us=19479 master_rss_kib=6868 workers_rss_sum_kib=9904
+phase=reload round=15 replies=10000 elapsed_us=54595 windows=157 window_p50_us=297 window_p99_us=1520 window_p999_us=1934 window_max_us=1934
+phase=after round=16 replies=10000 elapsed_us=47075 windows=157 window_p50_us=301 window_p99_us=352 window_p999_us=356 window_max_us=356
+verified_generation=8 registered=10000 partitions=8/8 losses=0 partition_repairs=0 registry_reconnects=0
+generation=9 workers=3 ready_and_retired_us=17324 master_rss_kib=6868 workers_rss_sum_kib=14256
+phase=reload round=17 replies=10000 elapsed_us=54327 windows=157 window_p50_us=298 window_p99_us=789 window_p999_us=1579 window_max_us=1579
+phase=after round=18 replies=10000 elapsed_us=49189 windows=157 window_p50_us=312 window_p99_us=383 window_p999_us=408 window_max_us=408
+verified_generation=9 registered=10000 partitions=8/8 losses=0 partition_repairs=0 registry_reconnects=0
+generation=10 workers=2 ready_and_retired_us=17126 master_rss_kib=6868 workers_rss_sum_kib=9904
+phase=reload round=19 replies=10000 elapsed_us=60834 windows=157 window_p50_us=330 window_p99_us=1157 window_p999_us=3781 window_max_us=3781
+phase=after round=20 replies=10000 elapsed_us=51546 windows=157 window_p50_us=316 window_p99_us=585 window_p999_us=604 window_max_us=604
+verified_generation=10 registered=10000 partitions=8/8 losses=0 partition_repairs=0 registry_reconnects=0
+generation=11 workers=3 ready_and_retired_us=18656 master_rss_kib=6868 workers_rss_sum_kib=14264
+phase=reload round=21 replies=10000 elapsed_us=53998 windows=157 window_p50_us=304 window_p99_us=664 window_p999_us=1188 window_max_us=1188
+phase=after round=22 replies=10000 elapsed_us=49103 windows=157 window_p50_us=306 window_p99_us=439 window_p999_us=593 window_max_us=593
+verified_generation=11 registered=10000 partitions=8/8 losses=0 partition_repairs=0 registry_reconnects=0
+generation=12 workers=2 ready_and_retired_us=14532 master_rss_kib=6868 workers_rss_sum_kib=9900
+phase=reload round=23 replies=10000 elapsed_us=55337 windows=157 window_p50_us=305 window_p99_us=819 window_p999_us=1896 window_max_us=1896
+phase=after round=24 replies=10000 elapsed_us=64712 windows=157 window_p50_us=325 window_p99_us=1055 window_p999_us=4036 window_max_us=4036
+verified_generation=12 registered=10000 partitions=8/8 losses=0 partition_repairs=0 registry_reconnects=0
+generation=13 workers=3 ready_and_retired_us=31846 master_rss_kib=6868 workers_rss_sum_kib=14256
+phase=reload round=25 replies=10000 elapsed_us=78808 windows=157 window_p50_us=329 window_p99_us=2302 window_p999_us=3768 window_max_us=3768
+phase=after round=26 replies=10000 elapsed_us=47820 windows=157 window_p50_us=300 window_p99_us=383 window_p999_us=415 window_max_us=415
+verified_generation=13 registered=10000 partitions=8/8 losses=0 partition_repairs=0 registry_reconnects=0
+phase=new_backend round=27 replies=1 elapsed_us=97 windows=1 window_p50_us=96 window_p99_us=96 window_p999_us=96 window_max_us=96
+verified_generation=13 registered=10001 partitions=8/8 losses=0 partition_repairs=0 registry_reconnects=0
+kernel=after UDP: inuse 20012 mem 20065 udp_mem_pages=[] InErrors=0 RcvbufErrors=0 SndbufErrors=0 MemErrors=0
+socket=after rx_bytes=0 fwd_alloc_bytes=4096 drops=0
+registry=after state=Serving registered=10001 pending_releases=0 partitions=8/8 losses=0 duplicates=0 stop_timeouts=0 partition_repairs=0 registry_reconnects=0
+process=after role=master pid=3 rss_kib=6868 pss_kib=4209 private_dirty_kib=3176 fds=10024 highest_fd=10027
+process=after role=worker pid=79 rss_kib=4896 pss_kib=2260 private_dirty_kib=1508 fds=3776 highest_fd=10027
+process=after role=worker pid=80 rss_kib=4900 pss_kib=2264 private_dirty_kib=1512 fds=3808 highest_fd=10030
+process=after role=worker pid=81 rss_kib=4464 pss_kib=1828 private_dirty_kib=1076 fds=2449 highest_fd=10031
+process=after role=client pid=2 rss_kib=2772 pss_kib=1205 private_dirty_kib=792 fds=10007 highest_fd=10006
+queues=after kind=listener sockets=8 drops=0
+queues=after kind=backend sockets=1 drops=0
+queues=after kind=clients sockets=10001 drops=0
+queues=after kind=upstream sockets=10000 drops=0
+stable_sources=10000 stable_backends=10000 new_backend=ok errors=0

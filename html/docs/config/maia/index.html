@@ -1,0 +1,1091 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>主配置 maia.toml · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=7cdaec05b99b">
+
+<script defer src="../../../docs/_static/site.js?v=2a27a64611d5" data-search-index="../../../docs/_static/search.js?v=be48605d94bb"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/">快速开始</a><a href="../../../docs/config/" aria-current="page">配置参考</a><a href="../../../docs/reports/">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a><div class="m-sub"><a href="../../../docs/config/">主配置与监听文件</a><a href="../../../docs/config/include/">配置层级与 include</a><a href="../../../docs/config/plans/">选择构建计划</a><a href="../../../docs/config/maia/" aria-current="page">主配置 maia.toml</a><a href="../../../docs/config/http/">HTTP 监听示例</a><a href="../../../docs/config/https/">HTTPS 站点示例</a><a href="../../../docs/config/stream/">Stream 示例</a><a href="../../../docs/config/acme/">ACME 示例</a></div>
+<h3>架构与模块</h3><a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/config/">配置参考</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>主配置 maia.toml</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/config/">主配置与监听文件</a><a href="../../../docs/config/include/">配置层级与 include</a><a href="../../../docs/config/plans/">选择构建计划</a><a href="../../../docs/config/maia/" aria-current="page">主配置 maia.toml</a><a href="../../../docs/config/http/">HTTP 监听示例</a><a href="../../../docs/config/https/">HTTPS 站点示例</a><a href="../../../docs/config/stream/">Stream 示例</a><a href="../../../docs/config/acme/">ACME 示例</a></details>
+    <article data-page="config" class="m-prose"><h1>主配置 maia.toml</h1><h2 id="examplesmaiatoml">examples/maia.toml</h2>
+<p>在仓库根目录运行。主文件引用 <a href="../../../docs/config/http/">HTTP 监听配置</a>，启用 TLS 时还要保留 <a href="../../../docs/config/https/">HTTPS 站点配置</a>。</p>
+<pre data-lang="toml"><code><span class="hljs-comment"># Maia: unified, annotated runtime configuration.</span>
+<span class="hljs-comment"># Run commands from the repository root; replace `aeg-maia` with the assembled binary.</span>
+<span class="hljs-comment">#   aeg-maia check -c examples/maia.toml</span>
+<span class="hljs-comment">#   aeg-maia run -c examples/maia.toml</span>
+<span class="hljs-comment"># Open http://127.0.0.1:8080/ for the AEG Maia manual.</span>
+<span class="hljs-comment">#   curl -i http://localhost:8080/health</span>
+<span class="hljs-comment">#   aeg-maia -s reload -p aeg-maia.pid</span>
+<span class="hljs-comment">#   aeg-maia -s stop -p aeg-maia.pid</span>
+<span class="hljs-comment"># To take over a running Linux or Windows service, launch the new binary in another terminal</span>
+<span class="hljs-comment"># while the old master is still serving. Both binaries must support upgrade.</span>
+<span class="hljs-comment">#   ./aeg-maia.next -s upgrade -p aeg-maia.pid -c examples/maia.toml</span>
+<span class="hljs-comment">#   .\aeg-maia.next.exe -s upgrade -p aeg-maia.pid -c examples/maia.toml</span>
+<span class="hljs-comment"># To restart a running master instead of stopping it, use</span>
+<span class="hljs-comment">#   aeg-maia -s restart -p aeg-maia.pid -c examples/maia.toml</span>
+<span class="hljs-comment">#</span>
+<span class="hljs-comment"># Active profile: plain HTTP on loopback:8080, no Echo listeners, no certificates needed.</span>
+<span class="hljs-comment"># Declare listeners in the module that serves each address. Core manages the sockets.</span>
+<span class="hljs-comment"># Start here and keep listeners/ next to this file. Section 6 loads HTTP routes</span>
+<span class="hljs-comment"># from listeners/http.toml. Section 8 adds HTTPS with listeners/https.toml.</span>
+<span class="hljs-comment"># Process, memory and HTTP limits are explicit so they can be tuned together.</span>
+<span class="hljs-comment"># Commented settings show optional examples. Omitted settings use their defaults.</span>
+<span class="hljs-comment"># Works with builds/default.toml and builds/http-only.toml (also builds/https.toml).</span>
+<span class="hljs-comment"># Build plans under builds/ select compiled modules; they are NOT runtime configs.</span>
+<span class="hljs-comment"># Select HTTP versions on each listener in sections 6 and 8.</span>
+<span class="hljs-comment"># Sections 6 and 7 include optional static files, reverse proxies and Echo.</span>
+<span class="hljs-comment"># To enable an OPTIONAL block, remove the leading &quot;# &quot; from its table headers</span>
+<span class="hljs-comment"># and settings. Keep the English descriptions commented.</span>
+<span class="hljs-comment"># Leave the BEGIN and END markers commented.</span>
+<span class="hljs-comment"># Do not add a [modules.NAME] table unless that module is compiled into the binary.</span>
+<span class="hljs-comment"># For core-only: remove ALL module tables and use the generic logging format below.</span>
+<span class="hljs-comment">#</span>
+<span class="hljs-comment"># A relative include path starts in the directory of the file containing it.</span>
+<span class="hljs-comment"># PID, logging, certificate and static file paths use the startup working directory.</span>
+<span class="hljs-comment"># Durations ending in _ms use milliseconds. Both _secs and _seconds denote seconds.</span>
+<span class="hljs-comment"># All documented numeric ranges include both endpoints.</span>
+<span class="hljs-comment"># Values below are example choices; comments distinguish them from code defaults.</span>
+<span class="hljs-comment"># Unknown keys, unassembled module tables, unregistered log variables and duplicate keys fail.</span>
+<span class="hljs-comment"># Linux and Windows support check, run and process control. On Windows use the same login session.</span>
+
+<span class="hljs-comment"># ============================================================================</span>
+<span class="hljs-comment"># 1. Process lifecycle and worker supervision</span>
+<span class="hljs-comment"># ============================================================================</span>
+<span class="hljs-section">[process]</span>
+<span class="hljs-comment"># Worker process count: 1..256; default 2.</span>
+<span class="hljs-attr">workers</span> = <span class="hljs-number">2</span>
+<span class="hljs-comment"># Linux/Windows: [] inherits the CPU mask. &quot;auto&quot; cycles through allowed CPUs.</span>
+<span class="hljs-comment"># Linux: &quot;auto_avoid_rx&quot; prefers allowed CPUs with lower cumulative NET_RX</span>
+<span class="hljs-comment"># counts at generation startup. Falls back to &quot;auto&quot; if /proc/softirqs is unavailable.</span>
+<span class="hljs-comment"># Use [0, 1] to pin two workers to specific CPUs in generation-local order.</span>
+<span class="hljs-comment"># worker_cpu_affinity = &quot;auto&quot;</span>
+<span class="hljs-comment"># Linux only. Supply a dedicated non-root UID and GID together. The privileged</span>
+<span class="hljs-comment"># master retains its identity. Adding, changing or removing this needs a new master.</span>
+<span class="hljs-comment"># worker_identity = { uid = 1001, gid = 1001 }</span>
+<span class="hljs-comment"># Maximum ready events per Linux worker epoll wait, from 1 to 65536 (default 512).</span>
+<span class="hljs-comment"># The worker returns as soon as events are ready. Larger batches use more memory.</span>
+<span class="hljs-comment"># Control and network events share this limit on every wait, including after a slow batch.</span>
+<span class="hljs-comment"># network_event_batch = 512</span>
+<span class="hljs-comment"># The PID file defaults to &quot;aeg-maia.pid&quot;. Its parent directory must exist.</span>
+<span class="hljs-comment"># Use a regular file. Linux rejects final symlinks and Windows rejects final reparse points.</span>
+<span class="hljs-comment"># The file remains after exit. Keep it in place while the master holds the lock.</span>
+<span class="hljs-attr">pid_file</span> = <span class="hljs-string">&quot;aeg-maia.pid&quot;</span>
+<span class="hljs-comment"># Deadline for preparing a worker generation: 1..86400000; default 5000.</span>
+<span class="hljs-attr">startup_timeout_ms</span> = <span class="hljs-number">5000</span>
+<span class="hljs-comment"># Graceful drain deadline: 0..86400000; code default 0 means NO deadline.</span>
+<span class="hljs-comment"># This example chooses 5000 so old long-lived clients cannot hold shutdown forever.</span>
+<span class="hljs-attr">drain_timeout_ms</span> = <span class="hljs-number">5000</span>
+<span class="hljs-comment"># Wait after termination before forced killing: 1..86400000; default 5000.</span>
+<span class="hljs-comment"># Windows terminates workers at the drain deadline and checks for exit during this wait.</span>
+<span class="hljs-attr">kill_timeout_ms</span> = <span class="hljs-number">5000</span>
+<span class="hljs-comment"># Maximum concurrently draining old generations: 1..256; default 2.</span>
+<span class="hljs-attr">max_draining_generations</span> = <span class="hljs-number">2</span>
+<span class="hljs-comment"># At capacity, &quot;reject&quot; (default) rejects the reload. &quot;terminate_oldest&quot; kills</span>
+<span class="hljs-comment"># and reaps as many of the oldest draining generations as needed to make room.</span>
+<span class="hljs-attr">draining_overflow</span> = <span class="hljs-string">&quot;reject&quot;</span>
+
+<span class="hljs-comment"># Linux only. Each configured value sets BOTH soft and hard limits on workers.</span>
+<span class="hljs-comment"># Omitted resources inherit the master&#x27;s limits. Size these for your workload.</span>
+<span class="hljs-comment"># [process.worker_limits]</span>
+<span class="hljs-comment"># nofile = 65536  # Upper bound on file descriptor numbers.</span>
+<span class="hljs-comment"># address_space_bytes = 4294967296  # Maximum virtual address space per worker.</span>
+<span class="hljs-comment"># core_bytes = 0  # Disable ordinary core dumps.</span>
+<span class="hljs-comment"># nproc = 4096                 # threads across the real UID</span>
+<span class="hljs-comment"># file_size_bytes = 1073741824 # includes worker log writes</span>
+<span class="hljs-comment"># cpu_seconds = 86400          # total CPU seconds over the worker lifetime</span>
+
+<span class="hljs-section">[process.restart]</span>
+<span class="hljs-comment"># Per-slot automatic crash retries: 0..4294967295; default 5; 0 disables retries.</span>
+<span class="hljs-comment"># Exhausting the rolling window&#x27;s retry budget disables the slot until reload.</span>
+<span class="hljs-attr">max_retries</span> = <span class="hljs-number">5</span>
+<span class="hljs-comment"># Retry accounting window: 1..86400000; default 60000.</span>
+<span class="hljs-attr">window_ms</span> = <span class="hljs-number">60000</span>
+<span class="hljs-comment"># Initial retry delay: 0..86400000; default 100; 0 permits an immediate retry.</span>
+<span class="hljs-attr">backoff_ms</span> = <span class="hljs-number">100</span>
+<span class="hljs-comment"># Retry delay cap: 0..86400000; default 5000; must be &gt;= backoff_ms.</span>
+<span class="hljs-attr">max_backoff_ms</span> = <span class="hljs-number">5000</span>
+
+<span class="hljs-comment"># reload (Linux SIGHUP) always requests a new worker generation.</span>
+<span class="hljs-comment"># reload-if-changed (Linux SIGUSR1) skips it when the main file, included</span>
+<span class="hljs-comment"># file contents and ordered glob matches are unchanged.</span>
+<span class="hljs-comment"># On Windows each command signals a named event. Check master logs for the result.</span>
+<span class="hljs-comment"># stop requests a graceful drain. restart waits for stop, then starts a NEW foreground master.</span>
+<span class="hljs-comment"># Neither reload command nor stop reads -c. Use -p for a custom PID file.</span>
+<span class="hljs-comment"># Binary upgrade keeps the PID file, TCP/UDP addresses, UDP module names,</span>
+<span class="hljs-comment"># protocol roles and receive queues. Both versions must support the queue layout.</span>
+<span class="hljs-comment"># Check worker_identity and upstream Unix socket permissions before upgrading.</span>
+<span class="hljs-comment"># New QUIC connections use the new binary. Accepted HTTP/3 streams drain in the old one.</span>
+<span class="hljs-comment"># Compatible upgrades retain shared memory and managed UDP sessions. Both</span>
+<span class="hljs-comment"># binaries must support mapping transfer. A legacy source starts a fresh mapping.</span>
+<span class="hljs-comment"># Keep group names, queue counts and managed UDP plans unchanged.</span>
+<span class="hljs-comment"># Changing pid_file, memory budgets or incompatible shared layouts requires</span>
+<span class="hljs-comment"># a full restart. Changing worker_identity or timer.backend needs a new master.</span>
+
+<span class="hljs-comment"># ============================================================================</span>
+<span class="hljs-comment"># 2. Worker-private memory pool and one shared mapping</span>
+<span class="hljs-comment"># ============================================================================</span>
+<span class="hljs-section">[memory]</span>
+<span class="hljs-comment"># Modules such as Echo can reuse blocks from the worker&#x27;s private pool.</span>
+<span class="hljs-comment"># The cache budget is 1..isize::MAX bytes, default 8 MiB. See max_buffer_bytes</span>
+<span class="hljs-comment"># in section 5 for the separate HTTP buffer budget.</span>
+<span class="hljs-comment"># pool_max_cached_bytes = 8388608</span>
+<span class="hljs-comment"># Idle pooled-block retention: 1..86400000; default 30000 ms.</span>
+<span class="hljs-comment"># pool_idle_ms = 30000</span>
+<span class="hljs-comment"># One mapping spans workers, reloads and compatible binary upgrades.</span>
+<span class="hljs-comment"># Core separately reserves about 2 MiB for worker identities and counters.</span>
+<span class="hljs-comment"># The base size covers the accept mutex and atomic slots (4096..isize::MAX bytes).</span>
+<span class="hljs-attr">shared_bytes</span> = <span class="hljs-number">1048576</span>
+<span class="hljs-comment"># All modules share this additional budget for named regions, locks and padding.</span>
+<span class="hljs-comment"># Both budgets default to 1 MiB. region_bytes accepts 0..isize::MAX, but the</span>
+<span class="hljs-comment"># registered modules must fit. The master allocates only the space they need.</span>
+<span class="hljs-comment"># Use either region_bytes or its legacy alias generation_shared_bytes.</span>
+<span class="hljs-comment"># Registering HTTP reserves space for admission, upstream state, cache</span>
+<span class="hljs-comment"># invalidation and shared responses even before enabling listeners.</span>
+<span class="hljs-comment"># The admission table holds C = min(floor(region_bytes / 128),</span>
+<span class="hljs-comment"># 131072) records. Budget 72 * C bytes plus 48 bytes, locks and alignment.</span>
+<span class="hljs-comment"># Each TCP or QUIC connection and each in-flight v2 or v3 request stream uses</span>
+<span class="hljs-comment"># one record. Reserving max_connections records leaves C - max_connections for</span>
+<span class="hljs-comment"># streams (8192 - 1024 = 7168 by default), including draining generations.</span>
+<span class="hljs-comment"># Each worker uses one such record for all HTTP/2 and HTTP/3 upstream</span>
+<span class="hljs-comment"># buffers. With no spare record, new transports stay private to one</span>
+<span class="hljs-comment"># request or session. Ordinary requests then reserve 256 KiB of headroom.</span>
+<span class="hljs-comment"># Active v2/v3 probes need a worker record. If all records are in use,</span>
+<span class="hljs-comment"># a probe skips that round without changing the node&#x27;s health state.</span>
+<span class="hljs-comment"># The shared response zone takes H = clamp(floor(region_bytes / 8) - 256,</span>
+<span class="hljs-comment"># 512, 33554432) bytes. The upstream state pool takes</span>
+<span class="hljs-comment"># 3 * floor(region_bytes / 8) - H - 256 bytes (256 KiB by default).</span>
+<span class="hljs-comment"># The cache uses clamp(floor(region_bytes / 256), 1, 65536) shared 8-byte</span>
+<span class="hljs-comment"># counters (32 KiB by default), plus a zone header, lock and alignment.</span>
+<span class="hljs-comment"># Each registered Echo instance also needs 8 bytes for counters plus lock</span>
+<span class="hljs-comment"># and alignment space, even when it has no listeners.</span>
+<span class="hljs-attr">region_bytes</span> = <span class="hljs-number">1048576</span>
+
+<span class="hljs-comment"># ============================================================================</span>
+<span class="hljs-comment"># 3. Process-local timer queues</span>
+<span class="hljs-comment"># ============================================================================</span>
+<span class="hljs-section">[timer]</span>
+<span class="hljs-comment"># &quot;wheel&quot; (default) or &quot;rbtree&quot;; applies to master/worker private timer services.</span>
+<span class="hljs-comment"># Changing the backend requires a new master via restart or binary upgrade.</span>
+<span class="hljs-attr">backend</span> = <span class="hljs-string">&quot;wheel&quot;</span>
+
+<span class="hljs-comment"># ============================================================================</span>
+<span class="hljs-comment"># 4. Logging with exact-level routing</span>
+<span class="hljs-comment"># ============================================================================</span>
+<span class="hljs-section">[logging]</span>
+<span class="hljs-comment"># File sink base directory. Code default: OS temporary directory / maia.</span>
+<span class="hljs-comment"># This example chooses &lt;startup CWD&gt;/logs/maia. Absolute file sinks ignore this base.</span>
+<span class="hljs-attr">directory</span> = <span class="hljs-string">&quot;logs/maia&quot;</span>
+<span class="hljs-comment"># Rendered records per worker, 1..65536 (default 1024). Estimate from peak</span>
+<span class="hljs-comment"># records/s per worker times the disk stall to absorb. Overflow drops new</span>
+<span class="hljs-comment"># records. At 32768, full queues can hold 128 MiB of text per worker plus overhead.</span>
+<span class="hljs-comment"># worker_queue_records = 32768</span>
+<span class="hljs-comment"># Optional capacity wait on overflow, 0..1000 ms. A nonzero setting can</span>
+<span class="hljs-comment"># delay requests and worker control messages. Default 0 drops immediately.</span>
+<span class="hljs-comment"># worker_queue_wait_ms = 0</span>
+<span class="hljs-comment"># Built-ins: timestamp (UTC/ms), unix_ms, level, pid, role, generation, slot, target, message.</span>
+<span class="hljs-comment"># HTTP registers: http_host, request_id, path, uri, request_url, http_method, http_status,</span>
+<span class="hljs-comment"># request_time and upstream_response_time (seconds to final response headers, 3 decimals),</span>
+<span class="hljs-comment"># client_ip / remote_addr (effective client IP after X-Forwarded-For processing),</span>
+<span class="hljs-comment"># peer_addr / remote_port (peer IP:port / source port after PROXY decoding),</span>
+<span class="hljs-comment"># server_addr / server_port (destination IP / port when available),</span>
+<span class="hljs-comment"># tls_server_name, tls_alpn, tls_version, tls_cipher_suite, tls_resumed, tls_client_cert_sha256.</span>
+<span class="hljs-comment"># Echo registers listener only when its registration group is compiled in.</span>
+<span class="hljs-comment"># Registered variables with no current context render &#x27;-&#x27;; unknown names are errors.</span>
+<span class="hljs-comment"># Alignment: {level:&lt;5}, {pid:&gt;8}, {role:^8}; literal braces: {{ and }}.</span>
+<span class="hljs-comment"># Formats allow up to 4096 bytes, no literal controls or newlines, and widths of 1..128.</span>
+<span class="hljs-comment"># Each rendered record fits in 4096 bytes including the final newline.</span>
+<span class="hljs-comment"># Generic/core-only alternative: &quot;{timestamp} [{level:&lt;5}] [{target}] {message}&quot;.</span>
+<span class="hljs-comment"># Keep status, ID and method before variable-length request fields. {path} never includes a query.</span>
+<span class="hljs-attr">format</span> = <span class="hljs-string">&quot;{timestamp} [{level:&lt;5}] [{target}] status={http_status} id={request_id} rt={request_time} urt={upstream_response_time} client={client_ip} peer={peer_addr} method={http_method} host={http_host} path={path} {message}&quot;</span>
+
+<span class="hljs-section">[logging.outputs]</span>
+<span class="hljs-comment"># Each level is routed separately; [] disables it. To capture all levels in one file,</span>
+<span class="hljs-comment"># list that file under EACH desired level. console writes stderr, not stdout.</span>
+<span class="hljs-comment"># null, /dev/null and dev/null discard without opening files.</span>
+<span class="hljs-comment"># Null cannot be mixed with other sinks; duplicate sinks within one level are errors.</span>
+<span class="hljs-comment"># Code defaults: trace/debug=[&quot;null&quot;], info/warn/error=[&quot;console&quot;].</span>
+<span class="hljs-comment"># trace = [&quot;null&quot;]</span>
+<span class="hljs-comment"># debug = [&quot;null&quot;]</span>
+<span class="hljs-comment"># Info includes lifecycle and HTTP access records when modules.http.access_log is true.</span>
+<span class="hljs-comment"># Resolved example: &lt;startup CWD&gt;/logs/maia/access.log.</span>
+<span class="hljs-attr">info</span> = [<span class="hljs-string">&quot;console&quot;</span>, <span class="hljs-string">&quot;file:access.log&quot;</span>]
+<span class="hljs-attr">warn</span> = [<span class="hljs-string">&quot;console&quot;</span>, <span class="hljs-string">&quot;file:error.log&quot;</span>]
+<span class="hljs-attr">error</span> = [<span class="hljs-string">&quot;console&quot;</span>, <span class="hljs-string">&quot;file:error.log&quot;</span>]
+<span class="hljs-comment"># File sinks append by default. Master writes synchronously. Each worker</span>
+<span class="hljs-comment"># queues up to 1024 records by default and batches writes on a private thread.</span>
+<span class="hljs-comment"># Full queues discard new records. On exit the worker waits up to 1s to drain.</span>
+<span class="hljs-comment"># run/reload create missing FILE parent directories; console/null do not create them.</span>
+<span class="hljs-comment"># check validates log settings without opening log files or creating directories.</span>
+<span class="hljs-comment"># It still reads configured certificates and keys. Use regular files for logs.</span>
+<span class="hljs-comment"># Keep logs separate from the PID file and configuration, including hard links.</span>
+<span class="hljs-comment"># Reload prepares new sinks before promotion. Old workers retain their old logger.</span>
+<span class="hljs-comment"># For external rotation rename the files, then use aeg-maia -s reopen -p &lt;pidfile&gt;.</span>
+<span class="hljs-comment"># Rotate nonempty files at local midnight, independent of startup or reload.</span>
+<span class="hljs-comment"># The master checks about once a second. The timestamp in the log stays UTC.</span>
+<span class="hljs-comment"># After writers switch, gzip runs one file at a time in paced 64 KiB chunks.</span>
+<span class="hljs-comment"># A full 32-job compression queue leaves new archives plain. Size storage for</span>
+<span class="hljs-comment"># uncompressed logs. No automatic deletion unless keep is set.</span>
+<span class="hljs-section">[logging.rotation]</span>
+<span class="hljs-attr">daily</span> = <span class="hljs-literal">true</span>
+<span class="hljs-comment"># Optional local HH:MM or HH:MM:SS. Enables daily rotation on its own</span>
+<span class="hljs-comment"># and overrides the midnight time implied by daily = true.</span>
+<span class="hljs-comment"># daily_at = &quot;02:30&quot;</span>
+<span class="hljs-comment"># Five local fields (minute hour day-of-month month weekday).</span>
+<span class="hljs-comment"># Remove daily and daily_at for cron alone. Coincident times cause one cut.</span>
+<span class="hljs-comment"># For weekdays at 02:30 use &quot;30 2 * * MON-FRI&quot;.</span>
+<span class="hljs-comment"># cron = &quot;0 */6 * * *&quot;  # Every six hours starting at midnight.</span>
+<span class="hljs-attr">compress</span> = <span class="hljs-literal">true</span>  <span class="hljs-comment"># Compress rotated logs with gzip.</span>
+<span class="hljs-comment"># keep = 7  # newest archives per file, unlimited if omitted</span>
+<span class="hljs-comment"># Optional extra triggers can cause more than one cut per day. First wins.</span>
+<span class="hljs-comment"># Size checks adapt to growth (4..20 ms). Actual sizes can exceed max_bytes.</span>
+<span class="hljs-comment"># max_bytes = 104857600</span>
+<span class="hljs-comment"># interval_secs = 86400  # elapsed seconds since activation, reopen or last cut</span>
+
+<span class="hljs-comment"># ============================================================================</span>
+<span class="hljs-comment"># 5. HTTP service (the only active business configuration in this example)</span>
+<span class="hljs-comment"># ============================================================================</span>
+<span class="hljs-section">[modules.http]</span>
+<span class="hljs-comment"># Each address uses a numeric IPv4:port or [IPv6]:port with a nonzero port.</span>
+<span class="hljs-comment"># Inline tables in listen default to versions = [&quot;v1&quot;] and tls = false.</span>
+<span class="hljs-comment"># String addresses and [[modules.http.listeners]] inherit omitted protocol</span>
+<span class="hljs-comment"># and TLS settings from [modules.http]. Section 6 explicitly selects cleartext.</span>
+<span class="hljs-comment"># Keep loopback for local testing. Wildcard addresses expose all interfaces.</span>
+<span class="hljs-comment"># Section 6 binds the HTTP listener. Section 8 adds a separate TLS listener.</span>
+<span class="hljs-comment"># For shared routing, replace those listener tables with the legacy form below.</span>
+<span class="hljs-comment"># listen = [{ address = &quot;127.0.0.1:8080&quot; }]  # Bind an address using module routes.</span>
+<span class="hljs-comment"># listen = [{ address = &quot;127.0.0.1:9080&quot;, proxy_protocol = true }]  # Require v1 or v2.</span>
+<span class="hljs-comment"># routes = [{ path = &quot;/health&quot;, body = &quot;ok&quot; }]  # Default routes for inherited listeners.</span>
+<span class="hljs-comment"># sites = [{ server_names = [&quot;api.example.test&quot;], routes = [{ path = &quot;/&quot;, body = &quot;api&quot; }] }]</span>
+<span class="hljs-comment"># A site maps HTTP host names to its own routes. Add its names to allowed_hosts.</span>
+<span class="hljs-comment"># Optional protocol defaults for listeners that omit their own selection. Choose one.</span>
+<span class="hljs-comment"># version = &quot;v1&quot;          # Legacy single HTTP protocol.</span>
+<span class="hljs-comment"># versions = [&quot;v1&quot;, &quot;v2&quot;] # Enable both HTTP/1 and HTTP/2 on TCP.</span>
+<span class="hljs-comment"># To enable cleartext HTTP/2 on port 8080, change versions in section 6.</span>
+<span class="hljs-comment"># Use [&quot;v2&quot;] for HTTP/2 only. Cleartext clients must use prior knowledge:</span>
+<span class="hljs-comment">#   curl -i --http2-prior-knowledge http://127.0.0.1:8080/health</span>
+<span class="hljs-comment"># Maia does not support h2c Upgrade, general CONNECT or push.</span>
+<span class="hljs-comment"># HTTP/2 and HTTP/3 advertise extended CONNECT on listeners with WebSocket routes.</span>
+<span class="hljs-comment">#</span>
+<span class="hljs-comment"># For HTTP/3 only on 8443, enable OPTIONAL TLS in section 8 and set its</span>
+<span class="hljs-comment"># versions to [&quot;v3&quot;]. Keep chunked_response = false. This binds UDP only.</span>
+<span class="hljs-comment"># Linux only. Reserve at least this many UDP queues per address at first</span>
+<span class="hljs-comment"># bind for later growth. Omit for automatic reservation or set 1 to opt out.</span>
+<span class="hljs-comment"># Reload and binary upgrade keep the original group, even when workers change.</span>
+<span class="hljs-comment"># A minimum above the current queue count requires a full restart.</span>
+<span class="hljs-comment"># http3_receive_queues = 4</span>
+<span class="hljs-comment"># Optional for multiplexed, small synchronous responses. Default is false.</span>
+<span class="hljs-comment"># Compare tail latency and stream creation per connection before rollout.</span>
+<span class="hljs-comment"># Leave max_streams_per_sec in force even when coalescing is enabled.</span>
+<span class="hljs-comment"># http3_coalesce_small_responses = true</span>
+<span class="hljs-comment"># Optional inbound early data requires a v3 listener. Every v3 listener must</span>
+<span class="hljs-comment"># enable TLS sessions and issue TLS 1.3 tickets. Only the issuing worker can</span>
+<span class="hljs-comment"># resume. Requests are dispatched after verification of the client&#x27;s Finished.</span>
+<span class="hljs-comment"># Early data is disabled by default.</span>
+<span class="hljs-comment"># http3_zero_rtt = true</span>
+<span class="hljs-comment"># Request streams that may wait for missing QPACK inserts (0..16).</span>
+<span class="hljs-comment"># The default allows dynamic references after confirmation.</span>
+<span class="hljs-comment"># http3_qpack_blocked_streams = 0</span>
+<span class="hljs-comment">#</span>
+<span class="hljs-comment"># All v3 listeners use QUIC v1 over UDP with TLS 1.3 and ALPN h3. Allow UDP</span>
+<span class="hljs-comment"># on the chosen port for remote clients. Each address distributes new flows across workers.</span>
+<span class="hljs-comment"># After GOAWAY, use a new connection for new requests. Accepted streams</span>
+<span class="hljs-comment"># drain on their original connection. Client migration and NAT rebinding</span>
+<span class="hljs-comment"># use path validation on the same listener after handshake confirmation.</span>
+<span class="hljs-comment"># The largest accepted UDP payload is 1472 bytes.</span>
+<span class="hljs-comment"># Each connection allows 8 unidirectional streams in addition to request</span>
+<span class="hljs-comment"># streams. If shared stream slots run out, new requests get H3_REQUEST_REJECTED</span>
+<span class="hljs-comment"># while existing streams continue. QPACK allows a 4096-byte request table</span>
+<span class="hljs-comment"># and up to 16 streams waiting on inserts. Response compression honors the</span>
+<span class="hljs-comment"># peer&#x27;s capacity and blocked-stream limits, capped locally at 4096 bytes.</span>
+<span class="hljs-comment"># v2 and v3 keep independent request and response tables per connection.</span>
+<span class="hljs-comment"># A peer can disable response indexing by advertising a table size of zero.</span>
+
+<span class="hljs-comment"># Concurrent request streams per v2 or v3 connection, 1..1024 (default 128).</span>
+<span class="hljs-comment"># Applies to incoming and upstream connections, including WebSockets,</span>
+<span class="hljs-comment"># even with a v1 listener. The upstream may impose a lower limit.</span>
+<span class="hljs-comment"># v2 rejects excess streams or requests without a shared slot with REFUSED_STREAM.</span>
+<span class="hljs-comment"># max_concurrent_streams = 128</span>
+<span class="hljs-comment"># Inbound rates per connection. The first two limits also apply to WebSockets.</span>
+<span class="hljs-comment"># Each v2 and v3 bucket refills continuously up to one second of credit.</span>
+<span class="hljs-comment"># Rates must be 1..4294967295, never zero. Exceeding</span>
+<span class="hljs-comment"># any limit closes v2 with ENHANCE_YOUR_CALM or v3 with H3_EXCESSIVE_LOAD.</span>
+<span class="hljs-comment"># max_frames_per_sec = 262144         # All frames, including DATA.</span>
+<span class="hljs-comment"># max_control_frames_per_sec = 16384  # SETTINGS counts each entry, at least one.</span>
+<span class="hljs-comment"># max_streams_per_sec = 16384         # v2 HEADERS or new v3 peer streams, including refusals.</span>
+<span class="hljs-comment"># max_resets_per_sec = 1024           # v2 RST_STREAM or v3 RESET_STREAM and STOP_SENDING.</span>
+<span class="hljs-comment"># max_hpack_bytes_per_sec = 16777216  # v2 compressed header fragments.</span>
+<span class="hljs-comment"># max_qpack_bytes_per_sec = 16777216  # v3 field sections and QPACK instructions.</span>
+<span class="hljs-comment"># v3 counts each HTTP frame once. Control includes empty DATA, unknown</span>
+<span class="hljs-comment"># frames, SETTINGS entries and QPACK instructions.</span>
+<span class="hljs-comment"># v2 control also counts PING, PRIORITY, GOAWAY, CONTINUATION, unknown frames,</span>
+<span class="hljs-comment"># empty or padding-only DATA, and WINDOW_UPDATE increments below 4096.</span>
+<span class="hljs-comment"># Before address validation, v3 handshakes share ceil(max_connections / 2) slots.</span>
+<span class="hljs-comment"># Disable Nagle for accepted TCP connections in v1 and v2 (default true).</span>
+<span class="hljs-comment"># Set false to allow TCP to combine small writes while awaiting ACKs. v3 ignores this.</span>
+<span class="hljs-attr">tcp_nodelay</span> = <span class="hljs-literal">true</span>
+<span class="hljs-comment"># The default [&quot;*&quot;] accepts any valid Host and omits X-Forwarded-Host.</span>
+<span class="hljs-comment"># Use explicit authorities without &quot;*&quot; when an upstream needs the public Host.</span>
+<span class="hljs-comment"># Case-insensitive; domains may end in a dot. Omitted port permits any request port;</span>
+<span class="hljs-comment"># an explicit port must match. IPv6 is a STRING with brackets. No DNS/IDNA/wildcard suffixes.</span>
+<span class="hljs-comment"># [] denies all hosts; &#x27;*&#x27; is the sole wildcard. Invalid Host returns 400; denied Host 403.</span>
+<span class="hljs-attr">allowed_hosts</span> = [<span class="hljs-string">&quot;localhost&quot;</span>, <span class="hljs-string">&quot;127.0.0.1&quot;</span>, <span class="hljs-string">&quot;[::1]&quot;</span>]
+<span class="hljs-comment"># Connection, IP and buffer limits span all listeners and workers sharing the</span>
+<span class="hljs-comment"># mapping, including draining workers from a previous binary.</span>
+<span class="hljs-comment"># On reload, new workers apply the new limits to the combined usage.</span>
+<span class="hljs-comment"># In-flight TCP requests and accepted QUIC streams keep their original</span>
+<span class="hljs-comment"># settings and continue to count against the shared limits while draining.</span>
+<span class="hljs-comment"># max_connections accepts 1..65536 (default 1024). With listeners enabled,</span>
+<span class="hljs-comment"># check requires max_connections &lt;= C for v1, or max_connections + 1 &lt;= C</span>
+<span class="hljs-comment"># for v1 with active v2/v3 upstream probes. With v2 or v3 listeners,</span>
+<span class="hljs-comment"># check requires max_connections + max_concurrent_streams &lt;= C.</span>
+<span class="hljs-comment"># Mixed listeners must satisfy every enabled check. Skip these checks if no listeners are configured.</span>
+<span class="hljs-attr">max_connections</span> = <span class="hljs-number">1024</span>
+<span class="hljs-comment"># Each direct TCP or QUIC connection counts once regardless of multiplexing. Trusted</span>
+<span class="hljs-comment"># proxies count each active request or stream until the response is flushed</span>
+<span class="hljs-comment"># (v1/v2), acknowledged (v3), or the stream or connection closes.</span>
+<span class="hljs-comment"># A finished v2 stream releases body buffers before its final socket flush.</span>
+<span class="hljs-comment"># Both share one per-IP quota across workers and generations.</span>
+<span class="hljs-comment"># The default is 64 (range 0..65536). Zero disables the default IP quota.</span>
+<span class="hljs-comment"># Existing clients still count if a later reload enables it. At the connection</span>
+<span class="hljs-comment"># or direct IP limit, v3 discards new Initial packets before the TLS handshake.</span>
+<span class="hljs-attr">max_connections_per_ip</span> = <span class="hljs-number">64</span>
+<span class="hljs-comment"># Only list controlled inbound proxies that overwrite X-Forwarded-For or append</span>
+<span class="hljs-comment"># the observed client IP address. The default empty list ignores this header.</span>
+<span class="hljs-comment"># PROXY decoding runs first, regardless of this list. HTTP then checks the</span>
+<span class="hljs-comment"># resulting peer IP against trusted_proxies before using X-Forwarded-For.</span>
+<span class="hljs-comment"># Supply up to 256 IP addresses or aligned CIDR networks with nonzero prefixes.</span>
+<span class="hljs-comment"># Maia walks the chain from right to left, skipping trusted hops. A missing</span>
+<span class="hljs-comment"># header falls back to the peer IP. A malformed hop or more than 32 inspected</span>
+<span class="hljs-comment"># hops yields 400. For outbound proxy targets, see section 6.</span>
+<span class="hljs-comment"># trusted_proxies = [&quot;192.0.2.10&quot;, &quot;2001:db8:100::/64&quot;]</span>
+<span class="hljs-comment"># Set up to 256 exact IP overrides for shared NAT exits (empty by default).</span>
+<span class="hljs-comment"># Each value is 0..65536. Zero exempts that IP from the per-IP limit.</span>
+<span class="hljs-comment"># Use IPv4 keys for IPv4-mapped addresses. Overrides never grant proxy trust.</span>
+<span class="hljs-comment"># max_connections_per_ip_overrides = { &quot;203.0.113.8&quot; = 256 }</span>
+<span class="hljs-comment"># All proxy routes in this worker share the idle pool capacity. Site-local</span>
+<span class="hljs-comment"># upstreams reuse sockets only within their site. Global groups can share</span>
+<span class="hljs-comment"># sockets across sites that explicitly reference the same group.</span>
+<span class="hljs-comment"># In-flight proxy requests per worker, including reused sockets (1..65536).</span>
+<span class="hljs-comment"># Groups and backend entries below can set tighter limits.</span>
+<span class="hljs-attr">proxy_max_in_flight</span> = <span class="hljs-number">1024</span>
+<span class="hljs-comment"># Idle limit across all upstreams is 0..1024 (default 128). Oldest idle sockets</span>
+<span class="hljs-comment"># are evicted first. Use 0 to disable idle retention. Active HTTP/2 and</span>
+<span class="hljs-comment"># HTTP/3 origins can still carry multiple concurrent streams.</span>
+<span class="hljs-comment"># With send_proxy_protocol, distinct downstream TCP connections cannot share</span>
+<span class="hljs-comment"># an upstream socket. Size the idle pool for the working set per worker and</span>
+<span class="hljs-comment"># check the upstream connection and file descriptor budgets before raising it.</span>
+<span class="hljs-attr">proxy_pool_max_idle</span> = <span class="hljs-number">128</span>
+<span class="hljs-comment"># Pooled, unused upstream sockets expire after 1..86400000 ms (default 30000).</span>
+<span class="hljs-comment"># Client keep-alive settings are independent of the upstream pool.</span>
+<span class="hljs-attr">proxy_pool_idle_timeout_ms</span> = <span class="hljs-number">30000</span>
+<span class="hljs-comment"># After the upload, bound the wait for the complete final upstream head.</span>
+<span class="hljs-comment"># The same limit applies to each wait for more upstream body data.</span>
+<span class="hljs-comment"># Range 1..86400000 ms. Omit to inherit idle_timeout_ms (default 15000).</span>
+<span class="hljs-comment"># A proxy route can override this value independently.</span>
+<span class="hljs-comment"># proxy_response_timeout_ms = 60000</span>
+<span class="hljs-comment"># Total retained HTTP input, parser and output buffers across all workers in bytes.</span>
+<span class="hljs-comment"># With at least 32 KiB per configured connection, HTTP/1 can reuse an existing</span>
+<span class="hljs-comment"># charge up to 512 bytes until the retained buffers are empty or released.</span>
+<span class="hljs-comment"># At the same threshold, if any route serves static files, a cleartext v1-only</span>
+<span class="hljs-comment"># listener can reserve 2 KiB per connection on accept when at least half</span>
+<span class="hljs-comment"># the budget stays free. Mixed TCP listeners skip</span>
+<span class="hljs-comment"># this reservation and enable HTTP/1 credit reuse only after negotiation.</span>
+<span class="hljs-comment"># At the same threshold, v2 can precharge 512 bytes for the first stream head.</span>
+<span class="hljs-comment"># Short exchanges can reuse this credit until full release, growth, or a</span>
+<span class="hljs-comment"># shrink with less than 8 KiB of confirmed shared space remaining.</span>
+<span class="hljs-comment"># QUIC can reserve 4 KiB for bursts and return excess above 8 KiB of slack</span>
+<span class="hljs-comment"># down to 4 KiB. Empty buffers release the entire charge. Both reservations</span>
+<span class="hljs-comment"># count against this limit and must leave at least 8 KiB free.</span>
+<span class="hljs-comment"># Excludes TLS library state, socket buffers and temporary allocations.</span>
+<span class="hljs-comment"># v2 reserves 16 KiB per connection (8 KiB each for HPACK and reusable output).</span>
+<span class="hljs-comment"># Input, header fragments, queued DATA and extra HPACK/output capacity are billed separately.</span>
+<span class="hljs-comment"># Buffered handler replies count the entire body. Built-in inline bodies are shared.</span>
+<span class="hljs-comment"># check requires at least 107016 + max(max_header_bytes, 16384) bytes for v2</span>
+<span class="hljs-comment"># (123400 by default), including room for a receive window and a small response.</span>
+<span class="hljs-comment"># v3 includes QUIC reassembly, unacknowledged frames, handshake data,</span>
+<span class="hljs-comment"># the retained ClientHello, QPACK tables, pending references, blocked</span>
+<span class="hljs-comment"># field sections and custom buffered replies.</span>
+<span class="hljs-comment"># A TCP listener with proxy_protocol enabled reserves 4096 bytes per</span>
+<span class="hljs-comment"># incomplete header until it is parsed or the 3-second deadline expires.</span>
+<span class="hljs-attr">max_buffer_bytes</span> = <span class="hljs-number">67108864</span>
+<span class="hljs-comment"># Up to 65536 bytes (default 16384) and 64 regular header fields. In v2 and</span>
+<span class="hljs-comment"># v3, a Host field synthesized from :authority uses one of those 64 slots.</span>
+<span class="hljs-comment"># Minimum 128 for v1, 166 for cleartext v2 or 167 for v2 over TLS and v3.</span>
+<span class="hljs-comment"># v1 counts the request line and headers. v2 and v3 count decoded names and values</span>
+<span class="hljs-comment"># plus 32 bytes per field, including pseudo-headers. v3 applies the limit to</span>
+<span class="hljs-comment"># headers and trailers separately. Leave room for all fields. The four</span>
+<span class="hljs-comment"># pseudo-headers alone for GET https://localhost:8443/health take 186 bytes.</span>
+<span class="hljs-attr">max_header_bytes</span> = <span class="hljs-number">16384</span>
+<span class="hljs-comment"># Total decoded request bytes, default 65536. Use e.g. 8388608 for an 8 MiB upload.</span>
+<span class="hljs-comment"># Streaming, proxy and discard modes use this limit. Buffered handlers also cap bodies at 1 MiB.</span>
+<span class="hljs-attr">max_body_bytes</span> = <span class="hljs-number">65536</span>
+<span class="hljs-comment"># No-I/O timeout during request receive/response send: 1..86400000; default 15000.</span>
+<span class="hljs-attr">idle_timeout_ms</span> = <span class="hljs-number">15000</span>
+<span class="hljs-comment"># header_timeout_ms limits header reception. body_timeout_ms includes time</span>
+<span class="hljs-comment"># spent reading headers. Both accept 1..86400000 ms. Progress does not reset</span>
+<span class="hljs-comment"># either deadline. In v2 and v3 a timed-out upload can receive a 408 while</span>
+<span class="hljs-comment"># other streams continue. In v2 an incomplete frame or header block can also</span>
+<span class="hljs-comment"># time out the connection.</span>
+<span class="hljs-attr">header_timeout_ms</span> = <span class="hljs-number">5000</span>
+<span class="hljs-attr">body_timeout_ms</span> = <span class="hljs-number">30000</span>
+<span class="hljs-comment"># After the grace period, v1 and v2 check average read rates separately for</span>
+<span class="hljs-comment"># headers and body. v3 checks the request body only. Setting the rate to 0</span>
+<span class="hljs-comment"># disables the rate check. Absolute deadlines still apply. Both read and</span>
+<span class="hljs-comment"># write grace periods accept 1..86400000 ms and default to 2000 ms.</span>
+<span class="hljs-attr">min_read_bytes_per_sec</span> = <span class="hljs-number">128</span>
+<span class="hljs-attr">min_read_grace_ms</span> = <span class="hljs-number">2000</span>
+<span class="hljs-comment"># write_timeout_ms accepts 1..86400000 ms and defaults to 30000 ms.</span>
+<span class="hljs-comment"># v1 and v2 include TLS flushes in the deadline and measure socket writes.</span>
+<span class="hljs-comment"># v2 also checks DATA progress on each stream. v3 limits response time per</span>
+<span class="hljs-comment"># stream and measures generated body bytes. A write timeout resets that stream.</span>
+<span class="hljs-comment"># Both minimum rates default to 128 bytes/s. Zero disables only the rate check.</span>
+<span class="hljs-comment"># Waiting for an asynchronous file or upstream read pauses the write rate</span>
+<span class="hljs-comment"># check. For SSE, size write_timeout_ms for the full response lifetime and</span>
+<span class="hljs-comment"># send heartbeats before proxy_response_timeout_ms expires. QUIC idle</span>
+<span class="hljs-comment"># timeouts at both ends can close a silent v3 connection earlier.</span>
+<span class="hljs-attr">write_timeout_ms</span> = <span class="hljs-number">30000</span>
+<span class="hljs-attr">min_write_bytes_per_sec</span> = <span class="hljs-number">128</span>
+<span class="hljs-attr">min_write_grace_ms</span> = <span class="hljs-number">2000</span>
+<span class="hljs-comment"># Allow persistent connections; default true. false closes after one response.</span>
+<span class="hljs-attr">keep_alive</span> = <span class="hljs-literal">true</span>
+<span class="hljs-comment"># Idle wait AFTER a response is fully sent: 1..86400000. Omit to use idle_timeout_ms.</span>
+<span class="hljs-comment"># The explicit value keeps this wait at 15 seconds if idle_timeout_ms changes.</span>
+<span class="hljs-attr">keep_alive_timeout_ms</span> = <span class="hljs-number">15000</span>
+<span class="hljs-comment"># Requests per connection, 0..1000000 (default 0, unlimited). At the cap v1</span>
+<span class="hljs-comment"># sends Connection: close. v2 and v3 send GOAWAY and drain accepted streams.</span>
+<span class="hljs-comment"># This lifetime request limit is independent of the concurrent stream limit.</span>
+<span class="hljs-comment"># keep_alive_max_requests = 0</span>
+<span class="hljs-comment"># The default false uses Content-Length. Set true for buffered HTTP/1.1 chunks up to 8 KiB.</span>
+<span class="hljs-comment"># HTTP/1.0 falls back to Content-Length. HTTP/2 ignores this option and uses DATA</span>
+<span class="hljs-comment"># and END_STREAM for both buffered and streamed responses. v3 without v1 requires false.</span>
+<span class="hljs-comment"># HEAD sends no chunks/terminator; 204/304 have no body framing; 205 uses Content-Length: 0.</span>
+<span class="hljs-comment"># chunked_response = false</span>
+<span class="hljs-comment"># Log handled requests including error responses. A v2 stream reset before</span>
+<span class="hljs-comment"># a final response does not generate an access record. Dropped QUIC</span>
+<span class="hljs-comment"># packets do not generate HTTP access records.</span>
+<span class="hljs-comment"># Default true. Records describe handled/queued outcomes, not proof of client delivery.</span>
+<span class="hljs-attr">access_log</span> = <span class="hljs-literal">true</span>
+<span class="hljs-comment"># {uri} and {request_url} omit the query by default. Enabling it may expose tokens</span>
+<span class="hljs-comment"># to every configured info sink. {path}, {uri} and {request_url} each allow up to 1024 bytes.</span>
+<span class="hljs-attr">access_log_include_query</span> = <span class="hljs-literal">false</span>
+
+<span class="hljs-comment"># v1 accepts Content-Length or one HTTP/1.1 Transfer-Encoding: chunked.</span>
+<span class="hljs-comment"># Duplicate Host/Content-Length, TE+CL, HTTP/1.0 TE, obs-fold and malformed framing fail.</span>
+<span class="hljs-comment"># Safe trailers are checked separately. Unknown transfer codings return 501.</span>
+<span class="hljs-comment"># v1 accepts origin-form, HTTP(S) absolute-form, OPTIONS * and leading CRLF lines.</span>
+<span class="hljs-comment"># v2 checks :scheme against the transport. The host field is required only</span>
+<span class="hljs-comment"># when :authority is absent. If both are sent, the host and port must match.</span>
+<span class="hljs-comment"># v3 requires :scheme = https and either :authority or host. If a client</span>
+<span class="hljs-comment"># sends both, their values must match exactly, including the port.</span>
+<span class="hljs-comment"># HTTP/1.1, HTTP/2 and HTTP/3 support Expect: 100-continue. Other expectations return 417.</span>
+
+<span class="hljs-comment"># Optional request handlers run in phase order. Only use registered kinds.</span>
+<span class="hljs-comment"># name identifies the instance, kind selects its implementation, priority orders</span>
+<span class="hljs-comment"># peers in a phase and options supplies the implementation-specific settings.</span>
+<span class="hljs-comment"># phase_modules = [{ name = &quot;ready&quot;, kind = &quot;rewrite&quot;, priority = 0, options = { from = &quot;/ready&quot;, to = &quot;/health&quot; } }]</span>
+
+<span class="hljs-comment"># ============================================================================</span>
+<span class="hljs-comment"># 6. HTTP routes (up to 1024)</span>
+<span class="hljs-comment"># ============================================================================</span>
+<span class="hljs-comment"># Use one file per listener. A relative include loads routes and sites into</span>
+<span class="hljs-comment"># the current listener. A listener that omits both inherits the module defaults.</span>
+<span class="hljs-comment"># Either key, even an empty list, selects an independent routing table.</span>
+<span class="hljs-comment"># A site&#x27;s server_names match HTTP Host or :authority. Each site has its own</span>
+<span class="hljs-comment"># routes. Limits, timeouts and logging remain shared by the HTTP module.</span>
+<span class="hljs-section">[[modules.http.listeners]]</span>
+<span class="hljs-attr">address</span> = <span class="hljs-string">&quot;127.0.0.1:8080&quot;</span>       <span class="hljs-comment"># Bind only the local IPv4 loopback address.</span>
+<span class="hljs-attr">versions</span> = [<span class="hljs-string">&quot;v1&quot;</span>]                <span class="hljs-comment"># Serve HTTP/1.0 and HTTP/1.1 over TCP.</span>
+<span class="hljs-attr">tls</span> = <span class="hljs-literal">false</span>                      <span class="hljs-comment"># Accept cleartext HTTP on this socket.</span>
+<span class="hljs-attr">proxy_protocol</span> = <span class="hljs-literal">false</span>           <span class="hljs-comment"># Require a PROXY header before TLS or HTTP if true.</span>
+<span class="hljs-attr">include</span> = <span class="hljs-string">&quot;listeners/http.toml&quot;</span>  <span class="hljs-comment"># Import this listener&#x27;s default routes.</span>
+
+<span class="hljs-comment"># The optional route tables below append to the 8080 listener. To move one</span>
+<span class="hljs-comment"># into listeners/http.toml, remove the modules.http.listeners. prefix from</span>
+<span class="hljs-comment"># the route and its subtables, for example [[routes]] and [routes.proxy_tls].</span>
+<span class="hljs-comment"># Keep module-wide upstream definitions in this file.</span>
+<span class="hljs-comment">#</span>
+<span class="hljs-comment"># Router::new shares scheduling and limits for a named group in this worker.</span>
+<span class="hljs-comment"># In a custom worker factory, use config.route_handlers_with_tls(&amp;worker.tls).</span>
+<span class="hljs-comment"># Use Router::with_handler_factory to override selected routes and call</span>
+<span class="hljs-comment"># handlers.build(route) for the rest. See modules/http/demos/streaming.rs.</span>
+<span class="hljs-comment"># Route fields and defaults:</span>
+<span class="hljs-comment">#   match_type = exact | prefix | regex (default exact).</span>
+<span class="hljs-comment">#   path       = canonical path / full-path regex, at most 4096 bytes (default &#x27;/&#x27;).</span>
+<span class="hljs-comment">#   method     = uppercase ASCII token, 1..32 bytes (default GET; lowercase rejected).</span>
+<span class="hljs-comment">#   status     = final status, 200..599 (default 200).</span>
+<span class="hljs-comment">#   body       = inline UTF-8 text, &lt;=65536 bytes (default empty).</span>
+<span class="hljs-comment">#   websocket = true enables WebSocket echo or proxy on a GET route.</span>
+<span class="hljs-comment">#   compression = optional table for dynamic encoding and precompressed files.</span>
+<span class="hljs-comment">#   static_root = optional file root for this GET or HEAD route only.</span>
+<span class="hljs-comment"># Unix socket paths below require Unix. On Windows, use a TCP address.</span>
+<span class="hljs-comment">#   fastcgi_pass = host:port or unix:/absolute/path for a FastCGI responder.</span>
+<span class="hljs-comment">#   fastcgi_script = fixed absolute filename in the PHP-FPM filesystem.</span>
+<span class="hljs-comment">#   proxy_pass = host:port, http://host[:port], https://host[:port] or unix:/absolute/path.</span>
+<span class="hljs-comment">#   proxy_backends = weighted nodes for this route only.</span>
+<span class="hljs-comment">#   proxy_upstream = name of a group defined under modules.http.upstreams.</span>
+<span class="hljs-comment"># Choose exactly one of those three targets for each proxy route.</span>
+<span class="hljs-comment"># For proxy_pass and proxy_backends, the following policies are optional.</span>
+<span class="hljs-comment">#   proxy_max_in_flight = 512 limits this route per worker (1..65536).</span>
+<span class="hljs-comment">#   proxy_health = health thresholds and optional periodic GET probes.</span>
+<span class="hljs-comment">#   proxy_tls  = default TLS policy for the route. See the HTTPS example below.</span>
+<span class="hljs-comment"># Only inline and static handlers accept the initial headers table.</span>
+<span class="hljs-comment">#   headers    = string-to-string table (default empty), &lt;=59 fields / 15872 bytes.</span>
+<span class="hljs-comment">#                Enabling compression reserves two fields and 64 more bytes,</span>
+<span class="hljs-comment">#                leaving up to 57 fields / 15808 bytes. File limits are below.</span>
+<span class="hljs-comment"># All route types support response_set_headers, response_add_headers and</span>
+<span class="hljs-comment"># response_remove_headers. These edit the final client response after cache</span>
+<span class="hljs-comment"># lookup and compression. Use one rule per case-insensitive name.</span>
+<span class="hljs-comment"># Framing/hop-by-hop headers and X-Request-Id are managed by the runtime.</span>
+<span class="hljs-comment"># v2 and v3 reject HTTP2-Settings and response values with leading or trailing SP/HTAB.</span>
+<span class="hljs-comment"># 204/205/304 require an empty body. HEAD is explicit or falls back to GET without a body.</span>
+<span class="hljs-comment"># At most 32 explicit methods per (match_type, path); duplicate triples are rejected.</span>
+<span class="hljs-comment"># All matchers ignore the query, merge repeated slashes, decode unreserved bytes</span>
+<span class="hljs-comment"># and uppercase other valid escapes. A rewrite can change the logged URI.</span>
+<span class="hljs-comment"># Dot segments, backslashes, malformed escapes, escaped controls and escaped</span>
+<span class="hljs-comment"># /, backslash, ?, # or % return 400. Write exact/prefix paths in canonical form.</span>
+<span class="hljs-comment"># exact/prefix are literal and case-sensitive: :name, {name}, * and ** are NOT patterns.</span>
+<span class="hljs-comment"># prefix &#x27;/api&#x27; also matches &#x27;/apix&#x27;; prefix &#x27;/api/&#x27; does not match &#x27;/api&#x27;.</span>
+<span class="hljs-comment"># Resolution: exact &gt; longest prefix &gt; first matching regex path group.</span>
+<span class="hljs-comment"># A group&#x27;s first appearance determines regex order, even if its methods are nonadjacent.</span>
+<span class="hljs-comment"># Method lookup follows path selection; mismatch is 405 + Allow with NO group fallback.</span>
+<span class="hljs-comment"># A path miss returns 404. A selected handler&#x27;s 404 never triggers another lookup.</span>
+<span class="hljs-comment"># Inline bodies are sent verbatim, without path/capture substitution or scripts.</span>
+
+<span class="hljs-comment"># The seven active routes are in listeners/http.toml. GET / serves the manual</span>
+<span class="hljs-comment"># and /docs/ serves its chapters and assets. GET /health still returns plain text.</span>
+<span class="hljs-comment"># Workers open html relative to the startup working directory. Deploy</span>
+<span class="hljs-comment"># that directory with the example or remove both static routes before starting.</span>
+<span class="hljs-comment"># Compression is optional on inline, proxy, file and custom routes. Omit on WebSocket routes.</span>
+<span class="hljs-comment"># gzip and brotli are independent, both off by default. min_length defaults to</span>
+<span class="hljs-comment"># 1024 bytes and applies to dynamic encoding when the response size is known.</span>
+<span class="hljs-comment"># To compress the home page, enable OPTIONAL COMPRESSION in listeners/http.toml.</span>
+<span class="hljs-comment"># Keep compression off when a response mixes secrets with user-supplied text.</span>
+
+<span class="hljs-comment"># PHP-FPM example on Unix. Set the socket and script paths to match your application.</span>
+<span class="hljs-comment"># For TCP use fastcgi_pass = &quot;127.0.0.1:9000&quot;. Add a second route with</span>
+<span class="hljs-comment"># method = &quot;POST&quot; for form submissions. The GET route also accepts HEAD.</span>
+<span class="hljs-comment"># [[modules.http.listeners.routes]]</span>
+<span class="hljs-comment"># match_type = &quot;prefix&quot;</span>
+<span class="hljs-comment"># path = &quot;/app/&quot;</span>
+<span class="hljs-comment"># method = &quot;GET&quot;</span>
+<span class="hljs-comment"># fastcgi_pass = &quot;unix:/run/php/php-fpm.sock&quot;</span>
+<span class="hljs-comment"># fastcgi_script = &quot;/srv/app/public/index.php&quot;</span>
+
+<span class="hljs-comment"># Optional echo endpoint at ws://127.0.0.1:8080/ws.</span>
+<span class="hljs-comment"># v1 uses GET Upgrade (101). v2 and v3 use extended CONNECT (200) per stream.</span>
+<span class="hljs-comment"># Keep the route method set to GET. Browser clients must use the same origin.</span>
+<span class="hljs-comment"># max_body_bytes limits each message. idle_timeout_ms applies after upgrade.</span>
+<span class="hljs-comment"># [[modules.http.listeners.routes]]</span>
+<span class="hljs-comment"># path = &quot;/ws&quot;</span>
+<span class="hljs-comment"># websocket = true</span>
+
+<span class="hljs-comment"># Optional WebSocket proxy. Normal HTTP requests use the same upstream.</span>
+<span class="hljs-comment"># websocket_upstream_version selects the upstream handshake protocol.</span>
+<span class="hljs-comment"># v1 (default) uses HTTP/1.1 Upgrade. v2 uses prior knowledge or TLS with h2.</span>
+<span class="hljs-comment"># v3 requires a TLS origin, QUIC over UDP and ALPN h3. No automatic fallback.</span>
+<span class="hljs-comment"># v2 and v3 require extended CONNECT support in the upstream SETTINGS.</span>
+<span class="hljs-comment"># Set proxy_http_version separately for ordinary HTTP and active GET probes.</span>
+<span class="hljs-comment"># Each session holds its own proxy permits until disconnect. v1 Upgrade</span>
+<span class="hljs-comment"># uses a private socket. v2 and v3 share compatible connections within the</span>
+<span class="hljs-comment"># same worker and site, up to max_concurrent_streams or the peer&#x27;s lower</span>
+<span class="hljs-comment"># limit. Sites referencing a global upstream group use the global pool.</span>
+<span class="hljs-comment"># The last stream returns the connection to the shared idle pool.</span>
+<span class="hljs-comment"># Socket and transport buffer budgets apply once per physical connection,</span>
+<span class="hljs-comment"># including idle time. With the default 128 streams, allow about 1.36 MiB</span>
+<span class="hljs-comment"># per v3 origin connection for transport windows and handshake buffers,</span>
+<span class="hljs-comment"># plus stream state and application buffers.</span>
+<span class="hljs-comment"># NTLM and Negotiate requests use private connections.</span>
+<span class="hljs-comment"># ws and wss are aliases for http and https on websocket-enabled routes.</span>
+<span class="hljs-comment"># Use proxy_backends or proxy_upstream for multiple backends.</span>
+<span class="hljs-comment"># [[modules.http.listeners.routes]]</span>
+<span class="hljs-comment"># path = &quot;/chat&quot;</span>
+<span class="hljs-comment"># websocket = true</span>
+<span class="hljs-comment"># proxy_pass = &quot;ws://127.0.0.1:9000&quot;</span>
+<span class="hljs-comment"># websocket_upstream_version = &quot;v2&quot;</span>
+
+<span class="hljs-comment"># Optional WebSocket proxy over QUIC with system trust roots.</span>
+<span class="hljs-comment"># [[modules.http.listeners.routes]]</span>
+<span class="hljs-comment"># path = &quot;/events&quot;</span>
+<span class="hljs-comment"># websocket = true</span>
+<span class="hljs-comment"># proxy_pass = &quot;wss://chat.example.com:443&quot;</span>
+<span class="hljs-comment"># websocket_upstream_version = &quot;v3&quot;</span>
+
+<span class="hljs-comment"># Rust regex syntax; full-path matching is automatic, not substring search.</span>
+<span class="hljs-comment"># Nonempty ASCII expression, no raw whitespace/controls; no look-around/backreferences.</span>
+<span class="hljs-comment"># Compiled size &lt;=256KiB; nesting depth &lt;=64. Literal TOML strings preserve backslashes.</span>
+<span class="hljs-comment"># See the /items/[0-9]+ route in listeners/http.toml.</span>
+
+<span class="hljs-comment"># Optional file route. Create public/images/ under the startup working</span>
+<span class="hljs-comment"># directory and enable OPTIONAL STATIC. Each worker opens the route&#x27;s</span>
+<span class="hljs-comment"># root at startup. Use a public directory that untrusted users cannot modify.</span>
+<span class="hljs-comment"># No listings, symlinks or files with multiple hard links. Two file threads</span>
+<span class="hljs-comment"># per worker handle lookups and reads. The pool allows 128 active transfers</span>
+<span class="hljs-comment"># or jobs and up to 384 waiting requests. A full wait queue results in 503.</span>
+<span class="hljs-comment"># The full path is preserved. GET /images/a.png reads public/images/a.png.</span>
+<span class="hljs-comment"># GET /images/ reads public/images/index.html. HEAD sends only the headers.</span>
+<span class="hljs-comment"># Requires GET or HEAD, status 200 and an empty body (all defaults).</span>
+<span class="hljs-comment"># Successful responses allow headers to override Content-Type and</span>
+<span class="hljs-comment"># X-Content-Type-Options (default nosniff), plus up to 54 other headers</span>
+<span class="hljs-comment"># or 52 when compression is enabled.</span>
+<span class="hljs-comment"># File routes manage Accept-Ranges, Content-Range, ETag and Last-Modified.</span>
+<span class="hljs-comment"># GET supports a single byte range (206 or 416). Use the saved strong ETag</span>
+<span class="hljs-comment"># with If-Range to resume. A mismatch restarts the download with 200.</span>
+<span class="hljs-comment"># GET/HEAD can return 304 for If-None-Match or If-Modified-Since.</span>
+<span class="hljs-comment"># Range and conditional requests bypass the response cache.</span>
+<span class="hljs-comment"># To cache a public GET route, add a cache table inside that route.</span>
+<span class="hljs-comment"># This also works with proxy and custom routes. Omit it to keep caching off.</span>
+<span class="hljs-comment"># cache = {} uses 60s, 1024 entries, 8 MiB per route per worker and 64 KiB per body.</span>
+<span class="hljs-comment"># Budget for headers, indexes and in-flight data as well as cached bodies.</span>
+<span class="hljs-comment"># Streamed fills need free bytes until complete. A failed fill preserves old hits.</span>
+<span class="hljs-comment"># Hits skip the handler. Successful writes to the same route invalidate all</span>
+<span class="hljs-comment"># variants for that Host, scheme and URI across workers sharing the mapping.</span>
+<span class="hljs-comment"># Cache settings apply per route. ttl_secs controls freshness, max_entries caps</span>
+<span class="hljs-comment"># the entry count, max_bytes limits total bytes and max_object_bytes limits one body.</span>
+<span class="hljs-comment"># To set individual cache options, use the cache table below instead of the inline value.</span>
+<span class="hljs-comment"># Keep a dedicated directory outside static roots. Reload can reuse shared</span>
+<span class="hljs-comment"># and disk entries for unchanged routes. PURGE changed files at the same path.</span>
+<span class="hljs-comment"># Only enable for content that all clients can share.</span>
+<span class="hljs-comment"># BEGIN OPTIONAL STATIC</span>
+<span class="hljs-comment"># [[modules.http.listeners.routes]]</span>
+<span class="hljs-comment"># match_type = &quot;prefix&quot;</span>
+<span class="hljs-comment"># path = &quot;/images/&quot;</span>
+<span class="hljs-comment"># static_root = &quot;public&quot;</span>
+<span class="hljs-comment"># END OPTIONAL STATIC</span>
+<span class="hljs-comment"># Only static_root routes support precompressed (default false). Publish</span>
+<span class="hljs-comment"># .br and .gz files next to the original, e.g. logo.svg.br with logo.svg.</span>
+<span class="hljs-comment"># This option works even when dynamic encoding is off. Enable both dynamic</span>
+<span class="hljs-comment"># encoders as shown to compress eligible files without a matching sibling.</span>
+<span class="hljs-comment"># compression = { precompressed = true, gzip = true, brotli = true }</span>
+<span class="hljs-comment"># Optional on the GET route above, up to 256 KiB per file.</span>
+<span class="hljs-comment"># cache = { ttl_secs = 60, max_entries = 1024, max_bytes = 8388608, max_object_bytes = 262144 }</span>
+<span class="hljs-comment"># [modules.http.listeners.routes.cache]</span>
+<span class="hljs-comment"># coalesce = true                 # Share one cache fill across workers.</span>
+<span class="hljs-comment"># coalesce_timeout_ms = 1000      # Limit how long other requests wait for a fill.</span>
+<span class="hljs-comment"># stale_if_error_secs = 60        # Serve stale data for this long on an upstream failure.</span>
+<span class="hljs-comment"># stale_while_revalidate_secs = 5 # Serve stale data during a background refresh.</span>
+<span class="hljs-comment"># purge = true                    # Allow loopback PURGE. Block it at any local proxy.</span>
+<span class="hljs-comment"># disk_path = &quot;/var/cache/maia/images&quot; # Store cached bodies outside the public root.</span>
+<span class="hljs-comment"># disk_max_bytes = 268435456      # Cap disk storage for this cache.</span>
+
+<span class="hljs-comment"># Optional reverse proxy. Start a plain HTTP service on localhost:9000 and</span>
+<span class="hljs-comment"># uncomment the routes below to forward GET, HEAD and POST requests under /api/.</span>
+<span class="hljs-comment"># Bare targets require a port. HTTP defaults to 80 and HTTPS to 443 when</span>
+<span class="hljs-comment"># a scheme is specified. Omit paths, user information and query strings.</span>
+<span class="hljs-comment"># To bypass DNS, use &quot;127.0.0.1:9000&quot; or &quot;[::1]:9000&quot; instead of &quot;localhost:9000&quot;.</span>
+<span class="hljs-comment"># GET /api/items?id=42 keeps its full path and query. The GET route below</span>
+<span class="hljs-comment"># sets Host to api.internal.test:9000. POST uses the target host localhost:9000.</span>
+<span class="hljs-comment"># Omit static_root, status, body and headers on proxy routes.</span>
+<span class="hljs-comment"># The worker resolves names on demand. It caches successes for 60s and failures</span>
+<span class="hljs-comment"># for 5s. Resolution and sequential connection attempts to up to 8 unique IPs</span>
+<span class="hljs-comment"># share a 5s deadline by default. Requests are never replayed after writing starts.</span>
+<span class="hljs-comment"># For proxy_pass, proxy_backends and proxy_upstream routes, an explicit</span>
+<span class="hljs-comment"># proxy_connect_timeout_ms covers DNS, retries, PROXY writes and TLS/QUIC handshakes.</span>
+<span class="hljs-comment"># send_proxy_protocol = &quot;off&quot;  # off (default), auto, v1 or v2. TCP origins only.</span>
+<span class="hljs-comment"># Set it on a proxy_pass or proxy_backends route, or on the named upstream</span>
+<span class="hljs-comment"># itself for proxy_upstream. Omit this field entirely on a proxy_upstream</span>
+<span class="hljs-comment"># route, including &quot;off&quot;. Auto follows the incoming version or uses v2.</span>
+<span class="hljs-comment"># Each new connection sends one header before TLS or HTTP. Such connections</span>
+<span class="hljs-comment"># can only be reused by requests on the same downstream TCP connection.</span>
+<span class="hljs-comment"># Both route timeouts accept 1..86400000 ms. The response timer starts when</span>
+<span class="hljs-comment"># the upload finishes and includes any remaining connection setup.</span>
+<span class="hljs-comment"># proxy_host changes only Host or :authority. Set TLS server_name separately.</span>
+<span class="hljs-comment"># Header names are case-insensitive. Set replaces all values or inserts a new</span>
+<span class="hljs-comment"># field, add appends one value, and remove drops all values. Use one rule per</span>
+<span class="hljs-comment"># name. Framing, forwarding and WebSocket handshake fields are managed by Maia.</span>
+<span class="hljs-comment"># proxy_http_version selects the ordinary upstream protocol per route.</span>
+<span class="hljs-comment"># v1 (default) uses HTTP/1.1 with Connection: keep-alive. Streamed v2 and v3</span>
+<span class="hljs-comment"># uploads keep their declared Content-Length. Maia holds the last byte (the</span>
+<span class="hljs-comment"># final header LF for zero length) until it validates the trailers and receives</span>
+<span class="hljs-comment"># END_STREAM for v2 or QUIC FIN for v3. For unknown lengths, it uses chunked</span>
+<span class="hljs-comment"># encoding and holds the terminating chunk until the same checks pass.</span>
+<span class="hljs-comment"># v2 uses cleartext prior knowledge or HTTPS with ALPN h2.</span>
+<span class="hljs-comment"># v3 requires TLS on every backend and uses QUIC over UDP with ALPN h3.</span>
+<span class="hljs-comment"># Both use DATA frames and end the upstream stream after validating the</span>
+<span class="hljs-comment"># inbound body and trailers. No automatic fallback or extended CONNECT needed.</span>
+<span class="hljs-comment"># Connections are reused only for the same protocol, authority, TLS policy</span>
+<span class="hljs-comment"># and a current address. Multiple requests may share a v2 or v3 connection.</span>
+<span class="hljs-comment"># An early final response ends the v1 connection or just the affected v2 or v3</span>
+<span class="hljs-comment"># stream. See proxy_response_timeout_ms above for the upstream wait limit.</span>
+<span class="hljs-comment"># Plain upstream sockets use one-shot readiness to avoid repeated wakes while blocked.</span>
+<span class="hljs-comment"># Maia handles Expect locally, strips client forwarding fields and rebuilds</span>
+<span class="hljs-comment"># X-Forwarded-For and X-Forwarded-Proto. It adds X-Forwarded-Host only when</span>
+<span class="hljs-comment"># the request Host matches an explicit allowed_hosts list without &quot;*&quot;.</span>
+<span class="hljs-comment"># Only explicit WebSocket routes accept upgrades or extended CONNECT.</span>
+<span class="hljs-comment"># BEGIN OPTIONAL PROXY</span>
+<span class="hljs-comment"># [[modules.http.listeners.routes]]</span>
+<span class="hljs-comment"># match_type = &quot;prefix&quot;</span>
+<span class="hljs-comment"># path = &quot;/api/&quot;</span>
+<span class="hljs-comment"># method = &quot;GET&quot;</span>
+<span class="hljs-comment"># proxy_pass = &quot;localhost:9000&quot;</span>
+<span class="hljs-comment"># proxy_connect_timeout_ms = 1500  # Limit the wait to connect to the origin.</span>
+<span class="hljs-comment"># proxy_response_timeout_ms = 10000  # Limit the wait for its response head and each body read.</span>
+<span class="hljs-comment"># proxy_host = &quot;api.internal.test:9000&quot;  # Override the outgoing Host header.</span>
+<span class="hljs-comment"># proxy_set_headers = { X-Service = &quot;catalog&quot; }  # Replace matching request headers.</span>
+<span class="hljs-comment"># proxy_add_headers = { X-Tag = &quot;edge&quot; }  # Append request headers without replacing existing values.</span>
+<span class="hljs-comment"># proxy_remove_headers = [&quot;X-Debug&quot;, &quot;X-Internal-Token&quot;]  # Strip these headers before forwarding.</span>
+<span class="hljs-comment"># response_set_headers = { X-Content-Type-Options = &quot;nosniff&quot; }  # Replace or insert.</span>
+<span class="hljs-comment"># response_add_headers = { X-Tag = &quot;edge&quot; }  # Keep existing values and append one field.</span>
+<span class="hljs-comment"># response_remove_headers = [&quot;Server&quot;, &quot;X-Powered-By&quot;]  # Remove all matching response fields.</span>
+<span class="hljs-comment"># proxy_max_in_flight = 512  # Bound concurrent upstream requests for this route per worker.</span>
+<span class="hljs-comment">#</span>
+<span class="hljs-comment"># [[modules.http.listeners.routes]]</span>
+<span class="hljs-comment"># match_type = &quot;prefix&quot;</span>
+<span class="hljs-comment"># path = &quot;/api/&quot;</span>
+<span class="hljs-comment"># method = &quot;POST&quot;</span>
+<span class="hljs-comment"># proxy_pass = &quot;localhost:9000&quot;</span>
+<span class="hljs-comment"># END OPTIONAL PROXY</span>
+
+<span class="hljs-comment"># Example HTTP/2 and HTTP/3 origins. Replace the destinations before use.</span>
+<span class="hljs-comment"># [[modules.http.listeners.routes]]</span>
+<span class="hljs-comment"># path = &quot;/h2&quot;</span>
+<span class="hljs-comment"># proxy_pass = &quot;http://127.0.0.1:9002&quot;</span>
+<span class="hljs-comment"># proxy_http_version = &quot;v2&quot;</span>
+<span class="hljs-comment">#</span>
+<span class="hljs-comment"># [[modules.http.listeners.routes]]</span>
+<span class="hljs-comment"># path = &quot;/h3&quot;</span>
+<span class="hljs-comment"># proxy_pass = &quot;https://api.example.com&quot;</span>
+<span class="hljs-comment"># proxy_http_version = &quot;v3&quot;</span>
+
+<span class="hljs-comment"># Optional named group. Start two HTTP services on ports 9001 and 9002</span>
+<span class="hljs-comment"># with GET /health returning 2xx. Uncomment the block to proxy GET, HEAD</span>
+<span class="hljs-comment"># and POST under /shared/. The group owns its health and TLS policies.</span>
+<span class="hljs-comment"># Never set proxy_health or proxy_tls on a route using proxy_upstream.</span>
+<span class="hljs-comment"># Up to 1024 groups are allowed. Names are case-sensitive, 1..64 ASCII</span>
+<span class="hljs-comment"># letters, digits, dots, underscores or hyphens. Quote names containing dots.</span>
+<span class="hljs-comment"># All workers share weighted rotation and health state. One worker probes</span>
+<span class="hljs-comment"># each node per interval, using the highest proxy_http_version of the routes</span>
+<span class="hljs-comment"># referencing this group. Replacement workers and new generations reuse state</span>
+<span class="hljs-comment"># when this version, group name, ordered backends, weights, in-flight limits,</span>
+<span class="hljs-comment"># balancing mode and parameters, send_proxy_protocol, TLS and health policies match.</span>
+<span class="hljs-comment"># Allow room for both versions of a changed group while old workers drain.</span>
+<span class="hljs-comment"># DNS, TLS sessions and idle sockets stay local to the worker.</span>
+<span class="hljs-comment"># A backend address selects the origin. weight sets its traffic share.</span>
+<span class="hljs-comment"># max_in_flight caps active exchanges per worker for a group or a single node.</span>
+<span class="hljs-comment"># health.path selects the probe URL. interval_ms sets the probe frequency,</span>
+<span class="hljs-comment"># timeout_ms bounds each probe, fall counts failures and rise counts recoveries.</span>
+<span class="hljs-comment"># BEGIN OPTIONAL UPSTREAM</span>
+<span class="hljs-comment"># [modules.http.upstreams.api]</span>
+<span class="hljs-comment"># send_proxy_protocol = &quot;off&quot;  # Set to &quot;v2&quot; only if all backends expect it.</span>
+<span class="hljs-comment"># max_in_flight = 512</span>
+<span class="hljs-comment"># backends = [</span>
+<span class="hljs-comment">#     { address = &quot;127.0.0.1:9001&quot;, weight = 2, max_in_flight = 256 },</span>
+<span class="hljs-comment">#     { address = &quot;localhost:9002&quot; },</span>
+<span class="hljs-comment"># ]</span>
+<span class="hljs-comment"># health = { path = &quot;/health&quot;, interval_ms = 300, timeout_ms = 150, fall = 1, rise = 1 }</span>
+<span class="hljs-comment"># balance = &quot;round_robin&quot;  # Distribute traffic by weight. Alternatives below.</span>
+<span class="hljs-comment">#</span>
+<span class="hljs-comment"># [[modules.http.listeners.routes]]</span>
+<span class="hljs-comment"># match_type = &quot;prefix&quot;</span>
+<span class="hljs-comment"># path = &quot;/shared/&quot;</span>
+<span class="hljs-comment"># proxy_upstream = &quot;api&quot;</span>
+<span class="hljs-comment">#</span>
+<span class="hljs-comment"># [[modules.http.listeners.routes]]</span>
+<span class="hljs-comment"># match_type = &quot;prefix&quot;</span>
+<span class="hljs-comment"># path = &quot;/shared/&quot;</span>
+<span class="hljs-comment"># method = &quot;POST&quot;</span>
+<span class="hljs-comment"># proxy_upstream = &quot;api&quot;</span>
+<span class="hljs-comment"># END OPTIONAL UPSTREAM</span>
+<span class="hljs-comment"># To change the selection policy, replace balance in [modules.http.upstreams.api]</span>
+<span class="hljs-comment"># with one pair below. Other modes include least_conn (fewest active requests</span>
+<span class="hljs-comment"># relative to weight) and ip_hash (stable selection by client IP).</span>
+<span class="hljs-comment"># balance = &quot;consistent_hash&quot;  # Map requests with the same key to one backend.</span>
+<span class="hljs-comment"># hash_key = &quot;path&quot;            # Select uri, path, header:NAME or cookie:NAME.</span>
+<span class="hljs-comment"># balance = &quot;sticky&quot;           # Prefer the backend chosen by a routing cookie.</span>
+<span class="hljs-comment"># sticky_cookie = &quot;MAIA_ROUTE&quot; # Set the cookie name for sticky balancing.</span>
+
+<span class="hljs-comment"># Inline groups keep separate schedules by listener, site, match type, method</span>
+<span class="hljs-comment"># and path. Keep the routing scope, backends and policies unchanged to reuse state.</span>
+<span class="hljs-comment"># Smooth weighted round-robin uses 1..64 distinct nodes</span>
+<span class="hljs-comment"># of one protocol. The default weight is 1 (range 1..65535). Each node may</span>
+<span class="hljs-comment"># supply tls = { ... } to replace proxy_tls or the named group&#x27;s tls in full.</span>
+<span class="hljs-comment"># Without a health path, failed nodes get a trial after interval_ms</span>
+<span class="hljs-comment"># (50..86400000, default 5000). Set a canonical path of up to 4096 bytes</span>
+<span class="hljs-comment"># to probe with GET. Probes expect 2xx within timeout_ms (1..300000, default 2000).</span>
+<span class="hljs-comment"># fall and rise count failures and successes (1..65535 each, default 1).</span>
+<span class="hljs-comment"># When all nodes are down, the proxy returns 503.</span>
+<span class="hljs-comment"># Failover is possible only before the first request byte is accepted.</span>
+<span class="hljs-comment"># BEGIN OPTIONAL BALANCED</span>
+<span class="hljs-comment"># [[modules.http.listeners.routes]]</span>
+<span class="hljs-comment"># match_type = &quot;prefix&quot;</span>
+<span class="hljs-comment"># path = &quot;/balanced/&quot;</span>
+<span class="hljs-comment"># proxy_backends = [</span>
+<span class="hljs-comment">#     { address = &quot;https://api-a.example.com&quot;, weight = 2 },</span>
+<span class="hljs-comment">#     { address = &quot;https://api-b.example.com&quot;, weight = 1 },</span>
+<span class="hljs-comment"># ]</span>
+<span class="hljs-comment"># proxy_health = { path = &quot;/ready&quot;, interval_ms = 5000, timeout_ms = 2000, fall = 2, rise = 2 }</span>
+<span class="hljs-comment"># END OPTIONAL BALANCED</span>
+<span class="hljs-comment"># For inline backends use the equivalent route options. Choose one pair.</span>
+<span class="hljs-comment"># proxy_balance = &quot;consistent_hash&quot;   # Select a backend from a request key.</span>
+<span class="hljs-comment"># proxy_hash_key = &quot;header:X-Tenant&quot;  # Use this header as the hash input.</span>
+<span class="hljs-comment"># proxy_balance = &quot;sticky&quot;            # Preserve a session using a cookie.</span>
+<span class="hljs-comment"># proxy_sticky_cookie = &quot;MAIA_ROUTE&quot;  # Name the backend selection cookie.</span>
+
+<span class="hljs-comment"># HTTPS verifies the server against system trust roots by default. DNS names</span>
+<span class="hljs-comment"># supply SNI. IP targets require an IP SAN unless server_name is set.</span>
+<span class="hljs-comment"># server_name overrides SNI and certificate identity, keeping the HTTP Host.</span>
+<span class="hljs-comment"># Upstream handshake_timeout_ms accepts 1..300000 ms and defaults to 5000 ms.</span>
+<span class="hljs-comment"># A named group&#x27;s tls table accepts the same fields as a route&#x27;s proxy_tls.</span>
+<span class="hljs-comment"># In this example the first node inherits the group policy. The second</span>
+<span class="hljs-comment"># replaces it with its own server name and timeout. Replace the example</span>
+<span class="hljs-comment"># addresses and names with your HTTPS origins before sending traffic.</span>
+<span class="hljs-comment"># BEGIN OPTIONAL SECURE UPSTREAM</span>
+<span class="hljs-comment"># [modules.http.upstreams.secure]</span>
+<span class="hljs-comment"># backends = [</span>
+<span class="hljs-comment">#     { address = &quot;https://192.0.2.11:8443&quot;, weight = 2 },</span>
+<span class="hljs-comment">#     { address = &quot;https://192.0.2.12:8443&quot;, tls = { server_name = &quot;api-b.example.com&quot;, handshake_timeout_ms = 3000 } },</span>
+<span class="hljs-comment"># ]</span>
+<span class="hljs-comment"># [modules.http.upstreams.secure.tls]</span>
+<span class="hljs-comment"># verify = true</span>
+<span class="hljs-comment"># server_name = &quot;api-a.example.com&quot;</span>
+<span class="hljs-comment"># handshake_timeout_ms = 5000  # Bound the TLS handshake for each backend.</span>
+<span class="hljs-comment">#</span>
+<span class="hljs-comment"># [[modules.http.listeners.routes]]</span>
+<span class="hljs-comment"># match_type = &quot;prefix&quot;</span>
+<span class="hljs-comment"># path = &quot;/secure/&quot;</span>
+<span class="hljs-comment"># proxy_upstream = &quot;secure&quot;</span>
+<span class="hljs-comment"># END OPTIONAL SECURE UPSTREAM</span>
+
+<span class="hljs-comment"># For an HTTPS route with a private CA and mutual TLS, prepare the three PEM</span>
+<span class="hljs-comment"># files below before enabling OPTIONAL PROXY TLS. See docs/tls.md.</span>
+<span class="hljs-comment"># An explicit ca_file replaces system roots with a certificate-only PEM bundle.</span>
+<span class="hljs-comment"># Only enable client_cert and client_key together for mutual TLS.</span>
+<span class="hljs-comment"># verify = false skips server authentication and permits impersonation.</span>
+<span class="hljs-comment"># TLS connections are isolated by authority, verification, roots and client identity.</span>
+<span class="hljs-comment"># BEGIN OPTIONAL PROXY TLS</span>
+<span class="hljs-comment"># [[modules.http.listeners.routes]]</span>
+<span class="hljs-comment"># match_type = &quot;prefix&quot;</span>
+<span class="hljs-comment"># path = &quot;/internal/&quot;</span>
+<span class="hljs-comment"># proxy_pass = &quot;https://10.0.0.8:8443&quot;</span>
+<span class="hljs-comment"># [modules.http.listeners.routes.proxy_tls]</span>
+<span class="hljs-comment"># verify = true</span>
+<span class="hljs-comment"># server_name = &quot;origin.example.com&quot;</span>
+<span class="hljs-comment"># handshake_timeout_ms = 5000</span>
+<span class="hljs-comment"># ca_file = &quot;certs/origin-ca.pem&quot;          # Trust these CAs for the origin.</span>
+<span class="hljs-comment"># client_cert = &quot;certs/client-chain.pem&quot;   # Present this client chain to the origin.</span>
+<span class="hljs-comment"># client_key = &quot;certs/client-key.pem&quot;      # Load the matching client private key.</span>
+<span class="hljs-comment"># END OPTIONAL PROXY TLS</span>
+
+<span class="hljs-comment"># Two-hop loopback demo. Enable the whole block and run:</span>
+<span class="hljs-comment">#   curl --noproxy &#x27;*&#x27; --haproxy-protocol http://127.0.0.1:9080/forward/</span>
+<span class="hljs-comment"># The front listener accepts v1 or v2 and forwards the same version to 9081.</span>
+<span class="hljs-comment"># Change &quot;auto&quot; to &quot;v2&quot; to convert curl&#x27;s v1 header to v2.</span>
+<span class="hljs-comment"># Enabling PROXY on any site requires it for the entire TCP listener, including</span>
+<span class="hljs-comment"># the default route. Only expose such listeners to controlled senders.</span>
+<span class="hljs-comment"># BEGIN OPTIONAL PROXY PROTOCOL</span>
+<span class="hljs-comment"># [[modules.http.listeners]]</span>
+<span class="hljs-comment"># address = &quot;127.0.0.1:9080&quot;</span>
+<span class="hljs-comment"># versions = [&quot;v1&quot;, &quot;v2&quot;]</span>
+<span class="hljs-comment"># tls = false</span>
+<span class="hljs-comment"># proxy_protocol = true</span>
+<span class="hljs-comment"># [[modules.http.listeners.routes]]</span>
+<span class="hljs-comment"># path = &quot;/forward/&quot;</span>
+<span class="hljs-comment"># proxy_pass = &quot;127.0.0.1:9081&quot;</span>
+<span class="hljs-comment"># send_proxy_protocol = &quot;auto&quot;</span>
+<span class="hljs-comment"># proxy_host = &quot;localhost&quot;</span>
+<span class="hljs-comment">#</span>
+<span class="hljs-comment"># [[modules.http.listeners]]</span>
+<span class="hljs-comment"># address = &quot;127.0.0.1:9081&quot;</span>
+<span class="hljs-comment"># versions = [&quot;v1&quot;]</span>
+<span class="hljs-comment"># tls = false</span>
+<span class="hljs-comment"># [[modules.http.listeners.sites]]</span>
+<span class="hljs-comment"># server_names = [&quot;localhost&quot;]</span>
+<span class="hljs-comment"># proxy_protocol = true</span>
+<span class="hljs-comment"># [[modules.http.listeners.sites.routes]]</span>
+<span class="hljs-comment"># path = &quot;/forward/&quot;</span>
+<span class="hljs-comment"># body = &quot;ok\n&quot;</span>
+<span class="hljs-comment"># END OPTIONAL PROXY PROTOCOL</span>
+
+<span class="hljs-comment"># ============================================================================</span>
+<span class="hljs-comment"># 7. Optional Echo demo: enable ONLY in a binary assembled with modules/echo</span>
+<span class="hljs-comment"># ============================================================================</span>
+<span class="hljs-comment"># This is a newline TCP protocol, NOT HTTP. Test: printf &#x27;ping\n&#x27; | nc 127.0.0.1 8081</span>
+<span class="hljs-comment"># The Echo registration group includes both echo and echo_secondary instances.</span>
+<span class="hljs-comment"># Neither instance listens by default. Use numeric IPs and nonzero ports.</span>
+<span class="hljs-comment"># Avoid overlapping TCP addresses, including wildcards. Echo can share an IP</span>
+<span class="hljs-comment"># and port with HTTP/3 over UDP.</span>
+<span class="hljs-comment"># max_connections applies per worker and Echo instance (1..65536, default 1024).</span>
+<span class="hljs-comment"># max_line_bytes excludes the final LF (1..65536, default 16384). Longer lines</span>
+<span class="hljs-comment"># close the connection. Each instance can delay worker startup for rollback</span>
+<span class="hljs-comment"># tests with startup_delay_ms (0..60000, default 0). The delays add up and</span>
+<span class="hljs-comment"># count toward process.startup_timeout_ms.</span>
+<span class="hljs-comment"># Do not uncomment these tables in an HTTP-only binary: unknown modules are rejected.</span>
+<span class="hljs-comment"># BEGIN OPTIONAL ECHO</span>
+<span class="hljs-comment"># [modules.echo]</span>
+<span class="hljs-comment"># listen = [&quot;127.0.0.1:8081&quot;]</span>
+<span class="hljs-comment"># max_connections = 1024</span>
+<span class="hljs-comment"># max_line_bytes = 16384</span>
+<span class="hljs-comment"># startup_delay_ms = 0</span>
+<span class="hljs-comment">#</span>
+<span class="hljs-comment"># [modules.echo_secondary]</span>
+<span class="hljs-comment"># listen = [&quot;127.0.0.1:8082&quot;]</span>
+<span class="hljs-comment"># max_connections = 1024</span>
+<span class="hljs-comment"># max_line_bytes = 16384</span>
+<span class="hljs-comment"># startup_delay_ms = 0</span>
+<span class="hljs-comment"># END OPTIONAL ECHO</span>
+
+<span class="hljs-comment"># ============================================================================</span>
+<span class="hljs-comment"># 8. TLS is optional for HTTP/1 and HTTP/2 and required for HTTP/3</span>
+<span class="hljs-comment"># ============================================================================</span>
+<span class="hljs-comment"># 1) Generate/deploy certs/localhost.pem and certs/localhost-key.pem (see docs/tls.md).</span>
+<span class="hljs-comment"># 2) Enable OPTIONAL TLS below to add HTTPS alongside the HTTP listener in section 6.</span>
+<span class="hljs-comment"># 3) Leave OPTIONAL SNI commented unless serving another name.</span>
+<span class="hljs-comment"># 4) Validate with aeg-maia check, then start the server with aeg-maia run</span>
+<span class="hljs-comment">#    as shown at the top. In a second terminal, run one command per enabled</span>
+<span class="hljs-comment">#    version. Expect status 200 and body &quot;admin&quot; on 8443. Port 8080 still returns &quot;ok&quot;.</span>
+<span class="hljs-comment"># v1    curl -i --http1.1 --cacert certs/localhost.pem https://localhost:8443/health</span>
+<span class="hljs-comment"># v2    curl -i --http2 --cacert certs/localhost.pem https://localhost:8443/health</span>
+<span class="hljs-comment"># v3    curl -i --http3-only --resolve localhost:8443:127.0.0.1 --cacert certs/localhost.pem https://localhost:8443/health</span>
+<span class="hljs-comment"># In [[modules.http.listeners]], tls = true requires [modules.http.tls].</span>
+<span class="hljs-comment"># Use tls = false to keep port 8080 cleartext when the module has a certificate.</span>
+<span class="hljs-comment"># TLS prefers h2 over http/1.1. Only v3 binds UDP.</span>
+<span class="hljs-comment"># To give a listener its own certificate and policy, replace its tls = true with</span>
+<span class="hljs-comment"># tls = { certificate = &quot;certs/localhost.pem&quot;, private_key = &quot;certs/localhost-key.pem&quot; }</span>
+<span class="hljs-comment"># An inline policy accepts the same fields as [modules.http.tls]. It must</span>
+<span class="hljs-comment"># provide its own SNI, client authentication and session settings if needed.</span>
+<span class="hljs-comment"># Failed TLS handshakes never fall back to plaintext.</span>
+<span class="hljs-comment"># v1 and v2 support TLS 1.2/1.3. v1 advertises http/1.1 and v2 requires h2 via ALPN.</span>
+<span class="hljs-comment"># v3 requires TLS 1.3 and ALPN h3 over UDP. Check that curl -V includes HTTP3.</span>
+<span class="hljs-comment"># Inbound client_auth defaults to &quot;off&quot;. For mTLS, insert both options under</span>
+<span class="hljs-comment"># [modules.http.tls], before its session table (see docs/inbound-tls.md):</span>
+<span class="hljs-comment"># client_auth = &quot;required&quot;       # &quot;optional&quot; also accepts anonymous clients</span>
+<span class="hljs-comment"># client_ca_file = &quot;certs/client-ca.pem&quot;  # Trust these CA certificates for client authentication.</span>
+<span class="hljs-comment"># Configure outbound TLS and optional client authentication per proxy route above.</span>
+<span class="hljs-comment"># certificate/private_key: required nonempty paths, &lt;=4096 bytes, no NUL.</span>
+<span class="hljs-comment"># Each PEM file is limited to 1 MiB; only X509 certificates or one supported key per file.</span>
+<span class="hljs-comment"># Supply PEM leaf-first certificate chain and matching UNENCRYPTED PEM private key.</span>
+<span class="hljs-comment"># Protect private-key permissions. Never commit production keys.</span>
+<span class="hljs-comment"># check loads the certificate pairs used by the configured TLS listeners.</span>
+<span class="hljs-comment"># handshake_timeout_ms: 1..300000, default 10000.</span>
+<span class="hljs-comment"># server_names: case-insensitive ASCII DNS names, default []. An exact name</span>
+<span class="hljs-comment"># wins over a single-label wildcard like *.example.test. No IPs, ports,</span>
+<span class="hljs-comment"># trailing dots or implicit suffix/IDNA conversion.</span>
+<span class="hljs-comment"># unknown_sni / missing_sni: fallback (CODE DEFAULT) or reject, independent policies.</span>
+<span class="hljs-comment"># This example chooses reject, so use localhost/SNI rather than connecting directly by IP.</span>
+<span class="hljs-comment"># SNI selection is separate from HTTP allowed_hosts; configure both deliberately.</span>
+<span class="hljs-comment"># BEGIN OPTIONAL TLS</span>
+<span class="hljs-comment"># [[modules.http.listeners]]</span>
+<span class="hljs-comment"># address = &quot;127.0.0.1:8443&quot;       # Bind TCP for v1/v2 and UDP for v3.</span>
+<span class="hljs-comment"># versions = [&quot;v1&quot;, &quot;v2&quot;, &quot;v3&quot;]    # Offer HTTP/1.1, HTTP/2 and HTTP/3.</span>
+<span class="hljs-comment"># tls = true                        # Use the module TLS policy below.</span>
+<span class="hljs-comment"># include = &quot;listeners/https.toml&quot;  # Load only the sites served on this listener.</span>
+<span class="hljs-comment">#</span>
+<span class="hljs-comment"># [modules.http.tls]</span>
+<span class="hljs-comment"># certificate = &quot;certs/localhost.pem&quot;</span>
+<span class="hljs-comment"># private_key = &quot;certs/localhost-key.pem&quot;</span>
+<span class="hljs-comment"># handshake_timeout_ms = 10000  # Limit the time to complete the TLS handshake.</span>
+<span class="hljs-comment"># server_names = [&quot;localhost&quot;]</span>
+<span class="hljs-comment"># unknown_sni = &quot;reject&quot;  # Reject unrecognized names sent by a client.</span>
+<span class="hljs-comment"># missing_sni = &quot;reject&quot;  # Reject clients that send no server name.</span>
+<span class="hljs-comment">#</span>
+<span class="hljs-comment"># [modules.http.tls.session]</span>
+<span class="hljs-comment"># enabled = true</span>
+<span class="hljs-comment"># capacity = 256</span>
+<span class="hljs-comment"># lifetime_secs = 86400</span>
+<span class="hljs-comment"># tls13_tickets = 2</span>
+<span class="hljs-comment"># END OPTIONAL TLS</span>
+<span class="hljs-comment"># session.enabled: default true; false disables cache and new ticket issuance.</span>
+<span class="hljs-comment"># session.capacity limits cached sessions to 1..65536, default 256, even when disabled.</span>
+<span class="hljs-comment"># session.lifetime_secs: 1..604800, default 86400; local cache TTL, not ticket lifetime.</span>
+<span class="hljs-comment"># session.tls13_tickets: 0..8, default 2; 0 alone does NOT disable TLS 1.2 sessions.</span>
+<span class="hljs-comment"># TCP and QUIC have separate FIFO/TTL caches per worker, config and generation.</span>
+<span class="hljs-comment"># Reload starts with empty session caches. Certificates are not auto-watched.</span>
+<span class="hljs-comment"># Replace files atomically, then use -s reload. reload-if-changed does not track certificate files.</span>
+
+<span class="hljs-comment"># Extra SNI entries and site certificates share a limit of 128 per TLS context.</span>
+<span class="hljs-comment"># Enable TLS above first.</span>
+<span class="hljs-comment"># Each entry needs nonempty server_names plus its own certificate/private_key paths.</span>
+<span class="hljs-comment"># Within each listener, normalized names must be unique across default, extra and site certificates.</span>
+<span class="hljs-comment"># Ensure each certificate&#x27;s SAN covers its configured names.</span>
+<span class="hljs-comment"># If serving this hostname, also add api.example.test to modules.http.allowed_hosts ABOVE.</span>
+<span class="hljs-comment"># Enable the matching site in listeners/https.toml to serve its routes.</span>
+<span class="hljs-comment"># BEGIN OPTIONAL SNI</span>
+<span class="hljs-comment"># [[modules.http.tls.sni]]</span>
+<span class="hljs-comment"># server_names = [&quot;api.example.test&quot;]</span>
+<span class="hljs-comment"># certificate = &quot;certs/api.pem&quot;</span>
+<span class="hljs-comment"># private_key = &quot;certs/api-key.pem&quot;</span>
+<span class="hljs-comment"># END OPTIONAL SNI</span></code></pre>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/examples/maia.toml">examples/maia.toml</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/config/plans/"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>选择构建计划</a>
+    <a href="../../../docs/config/http/">HTTP 监听示例<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#examplesmaiatoml">examples/maia.toml</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

@@ -1045,6 +1045,7 @@ fn content_type(name: &CStr) -> &'static str {
 #[cfg(all(test, any(unix, windows)))]
 pub(crate) mod tests {
     mod compression;
+    mod handbook;
     mod ranges;
 
     use super::StaticFileHandler;

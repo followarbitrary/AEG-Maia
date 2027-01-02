@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 610.125 537" width="610.125" height="537" style="--bg:#f7faff;--fg:#193455;--accent:#255fe8;background:var(--bg)">
+<style>
+
+  text { font-family: 'system-ui', system-ui, sans-serif; }
+  svg {
+    /* Derived from --bg and --fg (overridable via --line, --accent, etc.) */
+    --_text:          var(--fg);
+    --_text-sec:      var(--muted, color-mix(in srgb, var(--fg) 60%, var(--bg)));
+    --_text-muted:    var(--muted, color-mix(in srgb, var(--fg) 40%, var(--bg)));
+    --_text-faint:    color-mix(in srgb, var(--fg) 25%, var(--bg));
+    --_line:          var(--line, color-mix(in srgb, var(--fg) 50%, var(--bg)));
+    --_arrow:         var(--accent, color-mix(in srgb, var(--fg) 85%, var(--bg)));
+    --_node-fill:     var(--surface, color-mix(in srgb, var(--fg) 3%, var(--bg)));
+    --_node-stroke:   var(--border, color-mix(in srgb, var(--fg) 20%, var(--bg)));
+    --_group-fill:    var(--bg);
+    --_group-hdr:     color-mix(in srgb, var(--fg) 5%, var(--bg));
+    --_inner-stroke:  color-mix(in srgb, var(--fg) 12%, var(--bg));
+    --_key-badge:     color-mix(in srgb, var(--fg) 10%, var(--bg));
+  }
+</style>
+<defs>
+  <marker id="seq-arrow" markerWidth="8" markerHeight="5" refX="8" refY="2.5" orient="auto-start-reverse">
+    <polygon points="0 0, 8 2.5, 0 5" fill="var(--_arrow)" />
+  </marker>
+  <marker id="seq-arrow-open" markerWidth="8" markerHeight="5" refX="8" refY="2.5" orient="auto-start-reverse">
+    <polyline points="0 0, 8 2.5, 0 5" fill="none" stroke="var(--_arrow)" stroke-width="1" />
+  </marker>
+</defs>
+<g class="block" data-type="alt" data-label="命中">
+  <rect x="30" y="118" width="550.125" height="354" rx="0" ry="0" fill="none" stroke="var(--_node-stroke)" stroke-width="1" />
+  <rect x="30" y="118" width="64.50999999999999" height="18" fill="var(--_group-hdr)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="36" y="127" font-size="11" font-weight="600" fill="var(--_text-sec)" dy="3.8499999999999996">alt [命中]</text>
+  <line x1="30" y1="194" x2="580.125" y2="194" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+  <text x="38" y="208" font-size="11" text-anchor="start" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">[未命中或绕过]</text>
+</g>
+<line class="lifeline" data-actor="R" x1="101.435" y1="70" x2="101.435" y2="507" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<line class="lifeline" data-actor="K" x1="249.48499999999999" y1="70" x2="249.48499999999999" y2="507" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<line class="lifeline" data-actor="P" x1="390.125" y1="70" x2="390.125" y2="507" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<line class="lifeline" data-actor="U" x1="530.125" y1="70" x2="530.125" y2="507" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<g class="message" data-from="R" data-to="K" data-label="检查是否可用缓存" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="101.435" y1="90" x2="249.48499999999999" y2="90" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="175.45999999999998" y="80" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">检查是否可用缓存</text>
+</g>
+<g class="message" data-from="K" data-to="R" data-label="返回缓存响应和 Age" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="249.48499999999999" y1="158" x2="101.435" y2="158" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="175.45999999999998" y="148" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">返回缓存响应和 Age</text>
+</g>
+<g class="message" data-from="K" data-to="P" data-label="调用原处理器" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="249.48499999999999" y1="222" x2="390.125" y2="222" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="319.805" y="212" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">调用原处理器</text>
+</g>
+<g class="message" data-from="P" data-to="P" data-label="选节点并核对地址" data-line-style="solid" data-arrow-head="filled" data-self="true">
+  <polyline points="390.125,262 420.125,262 420.125,282 390.125,282" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="428.125" y="272" font-size="11" text-anchor="start" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">选节点并核对地址</text>
+</g>
+<g class="message" data-from="P" data-to="U" data-label="复用或新建连接
+按路由指定的 HTTP 版本发送请求" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="390.125" y1="332" x2="530.125" y2="332" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="460.125" y="322" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)"><tspan x="460.125" dy="-3.3000000000000007">复用或新建连接</tspan><tspan x="460.125" dy="14.3">按路由指定的 HTTP 版本发送请求</tspan></text>
+</g>
+<g class="message" data-from="U" data-to="P" data-label="响应头和正文" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="530.125" y1="372" x2="390.125" y2="372" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="460.125" y="362" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">响应头和正文</text>
+</g>
+<g class="message" data-from="P" data-to="K" data-label="交付响应" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="390.125" y1="412" x2="249.48499999999999" y2="412" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="319.805" y="402" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">交付响应</text>
+</g>
+<g class="message" data-from="K" data-to="R" data-label="向客户端传递数据" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="249.48499999999999" y1="452" x2="101.435" y2="452" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="175.45999999999998" y="442" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">向客户端传递数据</text>
+</g>
+<g class="note" data-position="over" data-actors="R,K">
+  <polygon points="79.47499999999997,460 265.445,460 271.445,466 271.445,483 79.47499999999997,483" fill="var(--bg)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <polygon points="265.445,460 271.445,466 265.445,466" fill="var(--_inner-stroke)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="175.45999999999998" y="471.5" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">未命中时可填充合格的完整响应</text>
+</g>
+<g class="actor" data-id="R" data-label="已选路的请求" data-type="participant">
+  <rect x="40.00000000000001" y="30" width="122.86999999999999" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="101.435" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">已选路的请求</text>
+</g>
+<g class="actor" data-id="K" data-label="路由缓存" data-type="participant">
+  <rect x="202.87" y="30" width="93.22999999999999" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="249.48499999999999" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">路由缓存</text>
+</g>
+<g class="actor" data-id="P" data-label="代理处理器" data-type="participant">
+  <rect x="336.1" y="30" width="108.05" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="390.125" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">代理处理器</text>
+</g>
+<g class="actor" data-id="U" data-label="上游" data-type="participant">
+  <rect x="490.125" y="30" width="80" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="530.125" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">上游</text>
+</g>
+</svg>

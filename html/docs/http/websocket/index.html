@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>WebSocket 服务与代理 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=7cdaec05b99b">
+
+<script defer src="../../../docs/_static/site.js?v=2a27a64611d5" data-search-index="../../../docs/_static/search.js?v=be48605d94bb"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/">快速开始</a><a href="../../../docs/config/">配置参考</a><a href="../../../docs/reports/">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a><div class="m-sub"><a href="../../../docs/http/">快速开始与最小配置</a><a href="../../../docs/http/architecture/">架构、请求与换代</a><a href="../../../docs/http/sites/">监听与虚拟主机</a><a href="../../../docs/http/http2/">HTTP/1 与 HTTP/2</a><a href="../../../docs/http/http3/">HTTP/3 与连接迁移</a><a href="../../../docs/http/quic/">QUIC 多 Worker 分流</a><a href="../../../docs/http/routes/">路由与响应头</a><a href="../../../docs/http/limits/">限额、超时与容量</a><a href="../../../docs/http/access/">可信代理与访问日志</a><a href="../../../docs/http/proxy-protocol/">PROXY protocol</a><a href="../../../docs/http/phases/">九阶段执行引擎</a><a href="../../../docs/http/pipeline/">阶段扩展与排空</a><a href="../../../docs/http/handler/">Handler 与流式传输</a><a href="../../../docs/http/compression/">压缩与预压缩</a><a href="../../../docs/http/cache/">路由响应缓存</a><a href="../../../docs/http/static/">静态文件服务</a><a href="../../../docs/http/fastcgi/">FastCGI 与 PHP-FPM</a><a href="../../../docs/http/proxy/">反向代理</a><a href="../../../docs/http/upstreams/">上游组与健康检查</a><a href="../../../docs/http/upstream-tls/">上游 TLS 与转发</a><a href="../../../docs/http/grpc/">gRPC 反向代理</a><a href="../../../docs/http/pool/">上游超时与连接池</a><a href="../../../docs/http/websocket/" aria-current="page">WebSocket 服务与代理</a><a href="../../../docs/http/verify/">验证与排查</a></div>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/http/">HTTP 服务</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>WebSocket 服务与代理</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/http/">快速开始与最小配置</a><a href="../../../docs/http/architecture/">架构、请求与换代</a><a href="../../../docs/http/sites/">监听与虚拟主机</a><a href="../../../docs/http/http2/">HTTP/1 与 HTTP/2</a><a href="../../../docs/http/http3/">HTTP/3 与连接迁移</a><a href="../../../docs/http/quic/">QUIC 多 Worker 分流</a><a href="../../../docs/http/routes/">路由与响应头</a><a href="../../../docs/http/limits/">限额、超时与容量</a><a href="../../../docs/http/access/">可信代理与访问日志</a><a href="../../../docs/http/proxy-protocol/">PROXY protocol</a><a href="../../../docs/http/phases/">九阶段执行引擎</a><a href="../../../docs/http/pipeline/">阶段扩展与排空</a><a href="../../../docs/http/handler/">Handler 与流式传输</a><a href="../../../docs/http/compression/">压缩与预压缩</a><a href="../../../docs/http/cache/">路由响应缓存</a><a href="../../../docs/http/static/">静态文件服务</a><a href="../../../docs/http/fastcgi/">FastCGI 与 PHP-FPM</a><a href="../../../docs/http/proxy/">反向代理</a><a href="../../../docs/http/upstreams/">上游组与健康检查</a><a href="../../../docs/http/upstream-tls/">上游 TLS 与转发</a><a href="../../../docs/http/grpc/">gRPC 反向代理</a><a href="../../../docs/http/pool/">上游超时与连接池</a><a href="../../../docs/http/websocket/" aria-current="page">WebSocket 服务与代理</a><a href="../../../docs/http/verify/">验证与排查</a></details>
+    <article data-page="http" class="m-prose"><h1>WebSocket 服务与代理</h1><h2 id="websocket-服务端">WebSocket 服务端</h2>
+<p>在任一 HTTP 实例中追加一条 GET 路由就能启用 <a href="https://www.rfc-editor.org/rfc/rfc6455.html">WebSocket</a>。内置处理器逐条回显文本和二进制消息。启用 TLS 后，同一条路由使用 <code>wss://</code>。</p>
+<pre data-lang="toml"><code><span class="hljs-section">[[modules.http.routes]]</span>
+<span class="hljs-attr">path</span> = <span class="hljs-string">&quot;/ws&quot;</span>
+<span class="hljs-attr">websocket</span> = <span class="hljs-literal">true</span></code></pre>
+<p>同一份路由配置适用于三个版本。客户端按协商出的 HTTP 版本选择握手方式。</p>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>HTTP 版本</th>
+<th>客户端握手</th>
+<th>成功响应</th>
+<th>会话范围</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>&quot;v1&quot;</code></td>
+<td>HTTP/1.1 GET 和 <code>Upgrade: websocket</code></td>
+<td>101</td>
+<td>整条连接</td>
+</tr>
+<tr>
+<td><code>&quot;v2&quot;</code></td>
+<td>HTTP/2 扩展 CONNECT（<a href="https://www.rfc-editor.org/rfc/rfc8441.html">RFC 8441</a>）</td>
+<td>200</td>
+<td>单条 HTTP/2 流</td>
+</tr>
+<tr>
+<td><code>&quot;v3&quot;</code></td>
+<td>HTTP/3 扩展 CONNECT（<a href="https://www.rfc-editor.org/rfc/rfc9220.html">RFC 9220</a>）</td>
+<td>200</td>
+<td>单条 QUIC 双向流</td>
+</tr>
+</tbody>
+</table></div>
+<p>当该监听发布的路由中包含 WebSocket 时，HTTP/2 和 HTTP/3 服务端会在 SETTINGS 中发送 <code>SETTINGS_ENABLE_CONNECT_PROTOCOL = 1</code>。这项能力按连接通告。每次握手仍会先根据请求的主机名和 TLS SNI 选择站点，再匹配该站点的 GET 路由。客户端收到后可用 <code>:method = CONNECT</code>、<code>:protocol = websocket</code>、<code>:scheme</code>、<code>:authority</code> 和 <code>:path</code> 发起握手，省略 <code>Connection</code>、<code>Upgrade</code>、<code>Sec-WebSocket-Key</code> 和 <code>Content-Length</code>。成功响应不含 <code>Sec-WebSocket-Accept</code>。握手后双方用 DATA 传送 WebSocket 帧，同一连接上的其他流仍可处理普通 HTTP 请求。</p>
+<p>启动后可在同源页面的浏览器控制台运行以下代码。连接建立后会收到一条“你好”，随后正常关闭。</p>
+<pre data-lang="js"><code><span class="hljs-keyword">const</span> ws = <span class="hljs-keyword">new</span> <span class="hljs-title class_">WebSocket</span>(<span class="hljs-string">&quot;/ws&quot;</span>)
+ws.<span class="hljs-property">onopen</span> = <span class="hljs-function">() =&gt;</span> ws.<span class="hljs-title function_">send</span>(<span class="hljs-string">&quot;你好&quot;</span>)
+ws.<span class="hljs-property">onmessage</span> = <span class="hljs-function"><span class="hljs-params">event</span> =&gt;</span> {
+  <span class="hljs-variable language_">console</span>.<span class="hljs-title function_">log</span>(event.<span class="hljs-property">data</span>)
+  ws.<span class="hljs-title function_">close</span>(<span class="hljs-number">1000</span>)
+}</code></pre>
+<ul>
+<li>握手要求 <code>Sec-WebSocket-Version: 13</code> 且无 HTTP 请求正文。访问日志按握手记录一次，日志与业务回调保留实际方法 <code>GET</code> 或 <code>CONNECT</code>。版本不支持时返回 426 和 <code>Sec-WebSocket-Version: 13</code>。普通 GET 访问内置回显路由返回 400。代理路由需要显式开启升级。</li>
+<li>握手沿用 <code>allowed_hosts</code>、路径规范化和 IP 限额。提供 <code>Origin</code> 时，协议、主机和有效端口必须与当前 HTTP 或 HTTPS 请求同源。无 <code>Origin</code> 的客户端也可以连接。需要用户身份的业务应在握手回调中单独鉴权。</li>
+<li>支持分片消息、UTF-8 校验、客户端掩码、Ping/Pong 和双向关闭握手。每条收发消息受 <code>max_body_bytes</code> 限制，默认 64 KiB，分片按合并后的大小计算。接收帧和控制帧分别受 <code>max_frames_per_sec</code> 和 <code>max_control_frames_per_sec</code> 限制。连接及可信代理转发的客户端 IP 一直占用名额，跨轮缓冲计入 <code>max_buffer_bytes</code>。</li>
+<li>升级后使用 <code>idle_timeout_ms</code>（默认 15 秒）。需要长期空闲连接时可调大该值，或让应用定期通信。分片和未收完的帧受 <code>body_timeout_ms</code> 和最低读速率约束，写帧沿用 HTTP 的写期限和速率限制。空闲超时或 worker 排空时尝试发送 1001。HTTP/1.1 本地会话等待关闭确认最多 5 秒，其他更短的期限仍生效。HTTP/2 和 HTTP/3 本地会话在此时发送关闭帧并结束该流。HTTP/3 重载交接 UDP 监听时，由原 worker 处理已建立会话的关闭握手，仍受排空期限约束。</li>
+<li><code>websocket = true</code> 不能与缓存、静态目录或自定义响应混用。可与<a href="#websocket-反向代理">反向代理</a>组合。目前不协商压缩扩展，不支持通用 CONNECT 隧道。</li>
+</ul>
+<p>自定义业务可用 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/router.rs"><code>Router::with_handler_factory</code></a> 为目标路由绑定实现了 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/types.rs"><code>Handler::websocket</code></a> 的处理器。返回 <code>Err(Response::empty(403))</code> 可拒绝握手，返回 <code>Ok(Upgrade::new(session))</code> 则创建独立会话。可用 <code>with_protocol</code> 选择客户端提供的子协议。<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/websocket.rs">Rust 示例及接口</a> 展示了按会话保存状态和响应消息的方式。需要主动推送时实现 <code>Session::poll_outbound</code>，队列为空时保存唤醒器并返回 <code>Action::None</code>。限制队列长度并通过 <code>buffered_bytes</code> 报告保留容量，所有回调都应快速返回。</p>
+<h2 id="websocket-反向代理">WebSocket 反向代理</h2>
+<p>在 GET 代理路由上设置 <code>websocket = true</code>，用 <code>websocket_upstream_version</code> 单独选择上游协议。HTTP/1.1、HTTP/2、HTTP/3 入口都可连接下表中的任意一种上游。</p>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>路由配置</th>
+<th>上游传输</th>
+<th>握手</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>&quot;v1&quot;</code>（默认）</td>
+<td>TCP 或 TLS</td>
+<td>HTTP/1.1 GET Upgrade</td>
+</tr>
+<tr>
+<td><code>&quot;v2&quot;</code></td>
+<td>TCP 明文直连，或 TLS 协商 <code>h2</code></td>
+<td><a href="https://www.rfc-editor.org/rfc/rfc8441.html">HTTP/2 扩展 CONNECT</a></td>
+</tr>
+<tr>
+<td><code>&quot;v3&quot;</code></td>
+<td>UDP 上的 QUIC v1，TLS 1.3 协商 <code>h3</code></td>
+<td><a href="https://www.rfc-editor.org/rfc/rfc9220.html">HTTP/3 扩展 CONNECT</a></td>
+</tr>
+</tbody>
+</table></div>
+<p>下例将 <code>/ws</code> 和原始查询串转发到本机的明文 HTTP/2 上游，将 <code>/chat</code> 转发到使用系统信任根的 HTTP/3 上游。</p>
+<pre data-lang="toml"><code><span class="hljs-section">[[modules.http.routes]]</span>
+<span class="hljs-attr">path</span> = <span class="hljs-string">&quot;/ws&quot;</span>
+<span class="hljs-attr">websocket</span> = <span class="hljs-literal">true</span>
+<span class="hljs-attr">proxy_pass</span> = <span class="hljs-string">&quot;ws://127.0.0.1:9000&quot;</span>
+<span class="hljs-attr">websocket_upstream_version</span> = <span class="hljs-string">&quot;v2&quot;</span>
+
+<span class="hljs-section">[[modules.http.routes]]</span>
+<span class="hljs-attr">path</span> = <span class="hljs-string">&quot;/chat&quot;</span>
+<span class="hljs-attr">websocket</span> = <span class="hljs-literal">true</span>
+<span class="hljs-attr">proxy_pass</span> = <span class="hljs-string">&quot;wss://chat.example.com:443&quot;</span>
+<span class="hljs-attr">websocket_upstream_version</span> = <span class="hljs-string">&quot;v3&quot;</span></code></pre>
+<ul>
+<li>可选 <code>proxy_pass</code>、<code>proxy_backends</code> 或 <code>proxy_upstream</code>。上游 <code>ws://</code> 和 <code>wss://</code> 分别沿用 HTTP 和 HTTPS 的端口及 TLS 策略。使用这两种地址的路由都要开启 WebSocket。普通路由与升级路由共用命名上游时，用 <code>http://</code>、<code>https://</code> 或主机加端口。客户端与上游的 TLS 可独立配置。</li>
+<li>握手沿用<a href="#websocket-服务端">服务端</a>的同源检查。Maia 保留客户端的 <code>Origin</code> 和子协议列表，去除扩展提议，按代理规则重建 <code>Host</code> 和转发头。如果上游也检查来源，应允许对外服务的源。</li>
+<li>连接 HTTP/1.1 上游时，Maia 转发 HTTP/1.1 客户端的握手密钥，或为每条入站扩展 CONNECT 流生成新的密钥，并校验上游 101 和 <code>Sec-WebSocket-Accept</code>。</li>
+<li>连接 HTTP/2、HTTP/3 上游时，Maia 等待上游在 SETTINGS 中启用扩展 CONNECT，再发送 <code>:protocol = websocket</code>。<code>:authority</code> 优先使用路由的 <code>proxy_host</code>，省略时取自选中节点，<code>:scheme</code> 取决于上游 TLS。上游握手不携带 HTTP/1.1 升级头或密钥。每个会话独占一条双向流。上游未启用扩展 CONNECT 或 ALPN 不匹配时返回 502，不自动降级。</li>
+<li>校验上游握手和子协议后，Maia 向 HTTP/1.1 客户端返回 101 及对应的 <code>Sec-WebSocket-Accept</code>，向 HTTP/2 或 HTTP/3 客户端返回 200。无效的握手返回 502。上游扩展 CONNECT 的 3xx、4xx、5xx 拒绝响应在收完后转发，正文上限为 64 KiB，超限或长度不符返回 502。握手成功后，<code>max_body_bytes</code> 按每条 WebSocket 消息计算。</li>
+<li>同一路由上的普通 HTTP 请求和主动健康检查使用 <a href="../../../docs/http/proxy/#上游-http-版本"><code>proxy_http_version</code></a>。上游只提供 HTTP/2 或 HTTP/3 时，请同时设置这两个版本字段。</li>
+<li>同一 worker 下的 HTTP/2、HTTP/3 上游自动<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/reverse_proxy/multiplexed/shared.rs">复用连接</a>。先按负载均衡和健康状态选节点，再匹配<a href="../../../docs/http/pool/#上游连接池">连接池分区</a>、协议、含端口的上游 authority、当前解析结果和 TLS 身份。同一站点内的并发握手可共用一次建连。跨站点共享上游连接需显式引用全局组。每条连接的并发会话数受 <code>[modules.http]</code> 下的 <code>max_concurrent_streams</code>（默认 128，取值 1 到 1024）和上游流额度共同限制。该配置与 HTTP/2、HTTP/3 入站连接共用，HTTP/1.1 入口转发到这两种上游时也生效。额度不足或收到 GOAWAY 后，新会话可另建连接。单流取消不影响其他会话，物理连接故障会影响该连接上的会话。已发送的 CONNECT 不会重放。</li>
+<li>最后一个会话结束后，可复用的上游连接与普通 HTTP/1.1 连接共用空闲池容量和过期时间。设 <code>proxy_pool_max_idle = 0</code> 可关闭空闲保留，活动连接仍能承载并发会话。HTTP/1.1 Upgrade、NTLM 和 Negotiate 认证使用专用连接。文件描述符和共享协议缓冲按物理连接计费，空闲期间继续计入预算。HTTP/3 的传输窗口预算随并发上限调整。默认 128 条流时，每条上游连接为传输窗口和握手预留约 1.36 MiB，另计流状态和实际缓冲。</li>
+<li>每个会话单独占用 worker、组和节点的在途名额，直到会话关闭。两个方向分别按帧检查并流式转发，保留客户端掩码、分片和 Ping/Pong，慢接收方只暂停本方向的读取。消息大小和帧速率限制分别作用于两端。收到 Close 后等待对端最多 5 秒。排空或超时时，在完整帧边界尝试向两端发送关闭帧。</li>
+<li>自定义处理器可调用 <code>ReverseProxyHandler::from_authority(&quot;wss://chat.example.com&quot;)?.with_websocket_upstream(WebSocketUpstream::V3)?</code>。<code>with_websocket()</code> 保留默认的 HTTP/1.1 上游握手。</li>
+</ul>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/README.md">modules/http/README.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/http/pool/"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>上游超时与连接池</a>
+    <a href="../../../docs/http/verify/">验证与排查<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#websocket-服务端">WebSocket 服务端</a><a href="#websocket-反向代理">WebSocket 反向代理</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

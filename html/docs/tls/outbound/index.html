@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>出站 TLS · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=7cdaec05b99b">
+
+<script defer src="../../../docs/_static/site.js?v=2a27a64611d5" data-search-index="../../../docs/_static/search.js?v=be48605d94bb"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/">快速开始</a><a href="../../../docs/config/">配置参考</a><a href="../../../docs/reports/">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader m-wide">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a><div class="m-sub"><a href="../../../docs/tls/">启用 HTTPS</a><a href="../../../docs/tls/context/">TLS 上下文与动态证书</a><a href="../../../docs/tls/outbound/" aria-current="page">出站 TLS</a><a href="../../../docs/tls/inbound/">入站 TCP 与 HTTP/3</a><a href="../../../docs/tls/sni/">会话策略与证书选择</a><a href="../../../docs/tls/mtls/">mTLS 与 SNI 通配符</a><a href="../../../docs/tls/acme/">ACME 自动签发</a><a href="../../../docs/tls/renewal/">证书生效、续期与恢复</a></div>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/tls/">TLS 与 ACME</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>出站 TLS</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/tls/">启用 HTTPS</a><a href="../../../docs/tls/context/">TLS 上下文与动态证书</a><a href="../../../docs/tls/outbound/" aria-current="page">出站 TLS</a><a href="../../../docs/tls/inbound/">入站 TCP 与 HTTP/3</a><a href="../../../docs/tls/sni/">会话策略与证书选择</a><a href="../../../docs/tls/mtls/">mTLS 与 SNI 通配符</a><a href="../../../docs/tls/acme/">ACME 自动签发</a><a href="../../../docs/tls/renewal/">证书生效、续期与恢复</a></details>
+    <article data-page="tls" class="m-prose"><h1 id="出站-tls">出站 TLS</h1>
+<p><strong>每种 TLS 策略对应可复用的上下文，每条新建的 TLS 连接对应独立的握手实例。</strong> <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/tls/client.rs">Core 的客户端上下文</a>由 <code>TlsContextManager</code> 管理。以 TCP 为例，<code>rustls::ClientConfig</code> 对应 <code>SSL_CTX</code>，<code>rustls::ClientConnection</code> 对应 <code>SSL</code>。</p>
+<ol>
+<li><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/reverse_proxy/tls.rs">HTTP 模块</a>通过 <code>Module::client_tls_policies</code> 声明上游 TLS 策略，包括没有显式配置 <code>proxy_tls</code> 的 HTTPS 和 WSS。节点策略整体覆盖继承策略。未引用的组和被完全覆盖的策略仍校验显式文件，无需为它们加载系统信任根。</li>
+<li>master 在启动和重载时通过 Core 预建上下文。校验开关、CA 内容、客户端证书链、传输协议和 ALPN 相同的策略共用一个模板。TCP 的 <code>http/1.1</code> 与 <code>h2</code> 分别使用 TLS 1.2 或 1.3，QUIC 的 <code>h3</code> 只用 TLS 1.3。目标名称和握手期限由连接使用，无需为每个域名或请求创建上下文。需要系统信任根时，Core 在本轮配置校验中加载一次。若没有可用根证书，<code>check</code>、启动或本次重载会失败。</li>
+<li>Linux worker 在 <code>fork</code> 后继承本代上下文，复用校验器和客户端证书解析器，重置私有会话缓存。同代补拉也沿用原模板，无需再次读取系统根和显式 PEM 文件。Windows worker 按与入站相同的流程从配置快照重建，在就绪前核对显式 CA、公开证书链和实际使用的系统信任锚摘要。私钥和 TLS 对象不通过 IPC 传输。</li>
+<li>worker 启动时通过 <code>ctx.tls.client_tcp</code> 和 <code>ctx.tls.client_quic</code> 取出预建句柄。缺失策略会导致绑定失败。<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/reverse_proxy/dial.rs">拨号流程</a>先尝试从连接池取出匹配的连接。命中 Keepalive 时直接复用原 TLS 实例和握手结果。只有新建连接才创建新的 TLS 实例，此时即便使用会话恢复也会执行握手。</li>
+</ol>
+<p>普通代理使用 <code>proxy_http_version</code>，<a href="../../../docs/http/websocket/#websocket-反向代理">WebSocket 反向代理</a>使用 <code>websocket_upstream_version</code>。两者独立选择，默认 <code>&quot;v1&quot;</code> 使用 HTTP/1.1 TLS 配置。<code>&quot;v2&quot;</code> 的 TLS 连接只提供 <code>h2</code>，明文连接直接发送 HTTP/2 前言。<code>&quot;v3&quot;</code> 通过<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/quic/client.rs">核心 QUIC 客户端</a>使用 TLS 1.3 和 <code>h3</code>，每个上游都必须启用 TLS。HTTP/2 和 HTTP/3 使用 TLS 时都会校验协商的 ALPN，失败时不降级。客户端证书、信任根、服务端名称和握手超时沿用上游的 TLS 策略。</p>
+<p>HTTP/1.1 Upgrade 独占连接。HTTP/2 和 HTTP/3 可在同一 worker 内复用已认证的上游连接，普通请求和 WebSocket 扩展 CONNECT 会话各用一条独立的流。复用要求<a href="../../../docs/http/pool/#上游连接池">连接池分区</a>、协议、上游 authority、验证开关、服务端名称、信任根和客户端证书身份一致，且对端地址仍在当前 DNS 结果中。连接不会跨 worker 或 reload 代共享。带 NTLM 或 Negotiate 认证的会话单独建连。</p>
+<p>HTTP 模块启用核心的 <code>quic-client</code> 特性，出站 QUIC 由 <code>quinn-proto</code> 处理传输状态，UDP 就绪通知沿用 worker 的连接事件循环，无需 Tokio。每条上游 QUIC 连接按 <code>max_concurrent_streams</code> 预留接收窗口，另预留 128 KiB 发送窗口和 16 KiB 握手缓冲。默认 128 条流时，三项合计约 1.36 MiB，另计数据报、流状态和应用缓冲。同一连接的多个请求和 WebSocket 会话共享一份传输预算，空闲连接仍占用预算。入站 QUIC 仍由核心的 <code>Server</code> 处理。</p>
+<p><code>Connector</code> 完成 TCP 建连后已将连接注册到 reactor。<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/reverse_proxy.rs"><code>ReverseProxyHandler</code></a> 调用 <code>start_tls_client_context</code> 传入包含校验名称的 TCP 上下文句柄和握手期限，通过 <code>watch_io</code> 接收通知。<code>tls_ready()</code> 仅检查状态，等待期间返回 <code>Ok(false)</code>，校验成功返回 <code>Ok(true)</code>。握手失败和超时会保留错误。代理只在 TLS 握手完成后写入 HTTP 请求，待 <code>flush</code> 确认密文已发出再接收下一批正文。</p>
+<p>普通 HTTP/1.1 上游连接只有在请求和响应均完整结束后才可回池。<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/reverse_proxy/pool.rs">连接池</a>在入池时调用 <code>can_pool()</code>，取出时调用 <code>try_watch_idle()</code>，检查通过后才将就绪通知交给新请求。空闲 TLS 连接收到通知时，<code>is_reusable_tls()</code> 会复查 TLS 记录边界、未读数据、待写密文、关闭状态及底层套接字。连接池还校验配置的上游地址、当前 DNS 候选、证书名称、校验开关、信任根策略和客户端证书身份。配置示例见 <a href="../../../docs/http/upstream-tls/#上游-tls">上游 TLS</a>。</p>
+<p>出站默认使用系统信任根并认证后端。<code>ca_file</code> 将信任范围限定为指定的 PEM 证书包。双向 TLS 还需设置 <code>client_cert</code> 与 <code>client_key</code>。<code>verify = false</code> 仍校验握手签名，但无法确认后端身份。</p>
+<p>使用 <code>proxy_pass</code> 或 <code>proxy_backends</code> 时，继续在路由上配置 <code>proxy_tls</code>。使用 <code>proxy_upstream</code> 时，在<a href="../../../docs/http/upstreams/#命名上游组">命名上游组</a>的 <code>tls</code> 表中设置相同字段，引用路由不能覆盖它。下例假定两个节点都持有覆盖 <code>api.example.com</code> 的服务端证书。HTTP Host 仍取选中节点的地址和端口。</p>
+<pre data-lang="toml"><code><span class="hljs-section">[modules.http.upstreams.api]</span>
+<span class="hljs-attr">backends</span> = [
+    { address = <span class="hljs-string">&quot;https://10.0.0.8:8443&quot;</span>, weight = <span class="hljs-number">2</span> },
+    { address = <span class="hljs-string">&quot;https://10.0.0.9:8443&quot;</span> },
+]
+<span class="hljs-attr">health</span> = { path = <span class="hljs-string">&quot;/ready&quot;</span> }
+
+<span class="hljs-section">[modules.http.upstreams.api.tls]</span>
+<span class="hljs-attr">server_name</span> = <span class="hljs-string">&quot;api.example.com&quot;</span>
+<span class="hljs-attr">handshake_timeout_ms</span> = <span class="hljs-number">5000</span>
+<span class="hljs-comment"># 使用私有 CA 时启用下一行</span>
+<span class="hljs-comment"># ca_file = &quot;certs/origin-ca.pem&quot;</span>
+<span class="hljs-comment"># 上游要求双向认证时成对启用</span>
+<span class="hljs-comment"># client_cert = &quot;certs/client-chain.pem&quot;</span>
+<span class="hljs-comment"># client_key = &quot;certs/client-key.pem&quot;</span>
+
+<span class="hljs-section">[[modules.http.routes]]</span>
+<span class="hljs-attr">match_type</span> = <span class="hljs-string">&quot;prefix&quot;</span>
+<span class="hljs-attr">path</span> = <span class="hljs-string">&quot;/api/&quot;</span>
+<span class="hljs-attr">proxy_upstream</span> = <span class="hljs-string">&quot;api&quot;</span></code></pre>
+<p>节点的 <code>tls = { ... }</code> 会<strong>完整替换</strong>所在组或路由的策略。仅设置节点级 <code>server_name</code> 时，其余字段会采用默认值，包括系统信任根和不发送客户端证书。若仍需私有 CA 或双向认证，请在节点上重新指定相应文件。组内禁止混用明文和 TLS 节点。</p>
+<p><a href="../../../docs/http/upstreams/#负载均衡和健康检查">主动健康检查</a>使用与业务请求相同的节点 TLS 策略。所有代的 worker 按上游组和节点协调探测，多条路由引用同一命名组时共用探测结果。各 worker 独立维护连接池和 TLS 连接。上游状态按 TLS 配置区分，文件按路径识别。在原路径替换证书后 reload，新代重新加载凭据，同时沿用原组的轮询进度和健康状态。</p>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/docs/tls.md">docs/tls.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/tls/context/"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>TLS 上下文与动态证书</a>
+    <a href="../../../docs/tls/inbound/">入站 TCP 与 HTTP/3<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

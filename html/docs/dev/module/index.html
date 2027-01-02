@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>模块开发与生命周期 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=7cdaec05b99b">
+
+<script defer src="../../../docs/_static/site.js?v=2a27a64611d5" data-search-index="../../../docs/_static/search.js?v=be48605d94bb"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/">快速开始</a><a href="../../../docs/config/">配置参考</a><a href="../../../docs/reports/">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a><div class="m-sub"><a href="../../../docs/dev/">编译与装配</a><a href="../../../docs/dev/module/" aria-current="page">模块开发与生命周期</a><a href="../../../docs/dev/echo/">Echo 模块实例</a><a href="../../../docs/dev/delivery/">配置、验证与交付</a><a href="../../../docs/dev/handbook/">构建与更新手册</a><a href="../../../docs/dev/tests/">运行项目测试</a><a href="../../../docs/dev/load/">HTTP 负载工具</a></div>
+<h3>运维与验证</h3><a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/dev/">模块开发</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>模块开发与生命周期</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/dev/">编译与装配</a><a href="../../../docs/dev/module/" aria-current="page">模块开发与生命周期</a><a href="../../../docs/dev/echo/">Echo 模块实例</a><a href="../../../docs/dev/delivery/">配置、验证与交付</a><a href="../../../docs/dev/handbook/">构建与更新手册</a><a href="../../../docs/dev/tests/">运行项目测试</a><a href="../../../docs/dev/load/">HTTP 负载工具</a></details>
+    <article data-page="dev" class="m-prose"><h1>模块开发与生命周期</h1><h2 id="4-新建业务模块">4. 新建业务模块</h2>
+<p>以 <code>modules/hello/</code> 为例，新建以下三个文件；不修改根 Cargo 清单或 core。</p>
+<p><code>modules/hello/Cargo.toml</code>：模块声明自己的全部依赖；如果使用 serde/toml 等，必须在这里显式添加，不能借用 core 的间接依赖。</p>
+<pre data-lang="toml"><code><span class="hljs-section">[package]</span>
+<span class="hljs-attr">name</span> = <span class="hljs-string">&quot;maia-module-hello&quot;</span>
+<span class="hljs-attr">version</span> = <span class="hljs-string">&quot;0.1.0&quot;</span>
+<span class="hljs-attr">edition</span> = <span class="hljs-string">&quot;2024&quot;</span>
+<span class="hljs-attr">rust-version</span> = <span class="hljs-string">&quot;1.85&quot;</span>
+
+<span class="hljs-section">[workspace]</span>
+
+<span class="hljs-section">[dependencies]</span>
+<span class="hljs-attr">aeg-maia</span> = { path = <span class="hljs-string">&quot;../..&quot;</span> }</code></pre>
+<p><code>modules/hello/module.toml</code>：与自己的 Cargo 清单位于同一目录。<code>id</code> 是元数据身份，不要求等于 Cargo package 名；真实 package 名只从 Cargo 清单读取。</p>
+<pre data-lang="toml"><code><span class="hljs-attr">schema_version</span> = <span class="hljs-number">1</span>
+<span class="hljs-attr">id</span> = <span class="hljs-string">&quot;hello&quot;</span>
+
+<span class="hljs-section">[registration]</span>
+<span class="hljs-attr">entry</span> = <span class="hljs-string">&quot;register&quot;</span>
+<span class="hljs-attr">instances</span> = [<span class="hljs-string">&quot;hello&quot;</span>]</code></pre>
+<p><code>entry</code> 必须是库根部导出的单个 ASCII Rust 函数标识符。<code>instances</code> 按注册顺序列出函数实际新增的实例，生成的 factory 会检查这份声明和注册结果是否一致。更改注册顺序时请同步修改清单。</p>
+<p>实例名区分大小写。装配工具和 <code>Registry::register</code> 都拒绝重复实例名以及保留名 <code>logging</code> 和 <code>include</code>。Core 使用 <code>include</code> <a href="../../../docs/config/include/#用-include-拆分配置">导入运行配置</a>，因此 <code>[modules.include]</code> 不能用作业务配置节。清单的 <code>id</code> 仅用于标识模块，可以使用 <code>id = &quot;include&quot;</code>，但 <code>logging</code> 仍是保留的模块 ID。</p>
+<p><code>modules/hello/src/lib.rs</code>：最小的无监听业务模块。资源只能在 worker 生命周期里创建。</p>
+<pre data-lang="rust"><code><span class="hljs-keyword">use</span> aeg_maia::module::{Module, Registry, WorkerContext};
+<span class="hljs-keyword">use</span> std::sync::Arc;
+
+<span class="hljs-keyword">struct</span> <span class="hljs-title class_">Hello</span>;
+
+<span class="hljs-keyword">impl</span> <span class="hljs-title class_">Module</span> <span class="hljs-keyword">for</span> <span class="hljs-title class_">Hello</span> {
+    <span class="hljs-keyword">fn</span> <span class="hljs-title function_">name</span>(&amp;<span class="hljs-keyword">self</span>) <span class="hljs-punctuation">-&gt;</span> &amp;<span class="hljs-type">str</span> { <span class="hljs-string">&quot;hello&quot;</span> }
+
+    <span class="hljs-keyword">fn</span> <span class="hljs-title function_">start</span>(&amp;<span class="hljs-keyword">self</span>, ctx: &amp;WorkerContext) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">String</span>&gt; {
+        ctx.logger.<span class="hljs-title function_ invoke__">info</span>(<span class="hljs-keyword">self</span>.<span class="hljs-title function_ invoke__">name</span>(), <span class="hljs-string">&quot;hello worker&quot;</span>).<span class="hljs-title function_ invoke__">map_err</span>(|error| error.<span class="hljs-title function_ invoke__">to_string</span>())
+    }
+}
+
+<span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">register</span>(registry: &amp;<span class="hljs-keyword">mut</span> Registry) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">String</span>&gt; {
+    registry.<span class="hljs-title function_ invoke__">register</span>(Arc::<span class="hljs-title function_ invoke__">new</span>(Hello))
+}</code></pre>
+<p>先独立测试，再显式加入自己的计划或命令：</p>
+<pre data-lang="sh"><code>cargo <span class="hljs-built_in">test</span> --manifest-path modules/hello/Cargo.toml
+cargo run --manifest-path tools/maia-build/Cargo.toml -- build --module modules/hello --output-dir target/assembled/hello --release</code></pre>
+<p>若加入计划，路径仍相对计划文件；不要再同时传 <code>--module</code>。构建会验证函数是否导出及签名是否兼容，应用 <code>check</code> 会调用生成的 factory 并验证实际注册实例。不要注册 <code>LoggingModule</code>；其公开准备辅助 API 不表示它是业务 <code>Module</code>。</p>
+<h3 id="必须遵守的-fork--生命周期契约">必须遵守的 fork / 生命周期契约</h3>
+<p>Linux worker 通过 fork 继承注册表。Windows master 使用相同的可执行文件和命令行参数启动各个 worker，装配工具生成的入口会自动处理。自定义入口必须能再次进入 <code>aeg_maia::run</code> 并构造等价的注册表。Windows worker 从控制管道接收配置快照，再执行模块校验、变量注册与共享区规划。声明结果必须在各进程间一致，启动时不要覆盖核心保留的 <code>AEG_MAIA_WORKER_BOOTSTRAP</code> 环境变量。</p>
+<ul>
+<li>Core 在解析运行配置时递归展开 <a href="../../../docs/config/include/#用-include-拆分配置"><code>include</code></a>。任何模块都可以直接拆分 TOML，无需实现额外回调。模块不能将 <code>include</code> 用作业务字段。</li>
+<li>如需处理模块特有的外部文件，可实现 <code>Module::expand_config</code>。回调收到已经合并的模块配置和<strong>入口文件</strong>所在目录。<code>reload-if-changed</code> 发现配置输入未变时会跳过此回调。用 <code>config::ConfigSource::open</code> 打开普通文件，从返回的句柄读取内容，在回调结束前释放句柄。将所有额外输入的 <code>ConfigSource</code> 返回给核心。核心按实际读取的文件身份检查 PID 和日志冲突。展开完成后再进行控制帧预检和模块校验，worker 直接接收展开后的快照。</li>
+<li>构造器、<code>name</code>、注册函数、<code>validate</code>、<code>validate_and_declare_tls</code>、<code>client_tls_policies</code>、变量声明/校验、<code>listeners</code>、<code>udp_listeners</code>、<code>udp_policy</code>、<code>udp_handler</code>、<code>is_quic_listener</code>、<code>quic_receive_queues</code>、<code>shared_regions</code>、<code>shared_zones</code> 都在单线程 master 执行，必须纯声明、无活动资源、无后台线程，不把已持锁状态跨 fork 继承。<code>Send + Sync</code> 不等于 fork-safe。</li>
+<li><code>start</code> 在 worker 内初始化私有状态；<code>tick</code>、连接和 peer 回调有界、非阻塞。<code>quiesce</code> 停止新工作，<code>is_drained</code> 统计在途任务，<code>stop</code> 释放资源并 join 自己创建的线程。</li>
+<li>使用 <code>ctx.timers</code> 的统一接口注册单次/周期业务任务，保存 <code>TimerId</code> 供取消/重置与生命周期管理；core 按顶层 <code>[timer] backend = &quot;wheel&quot;</code>（默认）或 <code>&quot;rbtree&quot;</code> 选择 intrusive 时间轮 / 真实红黑树。Master 私有服务只做进程生命周期监督；每个 Worker 启动后建立独立业务服务，不继承驱动 Master 队列，不通过 IPC / 共享内存传 timer ID、节点或回调。业务不修改内部链接，不自行 <code>dispatch</code>，不启动额外定时线程。Worker 每轮最多 256 个维护单位、64 次回调、1ms 软耗时；Wheel 每次降层 / 入 READY 计 1，RB 每个 due 节点摘树入 READY 计 1，未完成工作跨轮续跑，让业务 tick 获得执行机会，但不能抢占慢回调。两种后端均按 1ms 向上量化、不提前触发、锁外回调；QUIT 期间仍派发，模块应在 quiesce / stop 取消不再需要的任务，定时器本身不阻止排空退出。公共 API 见<a href="../../../docs/core/timer/#定时器进程私有双后端与公共接口">定时器说明</a>，职责与验证方式见<a href="../../../docs/core/timer-runtime/">运行时设计</a>。</li>
+<li>入站 TLS 模块实现 <code>Module::validate_and_declare_tls</code>，在同一次回调中完成模块校验并返回 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/tls/context.rs"><code>TlsContextSpec</code></a> 列表。默认实现调用原有的 <code>validate</code> 并返回空列表。覆盖此回调后，Registry 不会再次调用 <code>validate</code>。上下文名称在模块内唯一，禁用某种传输时将对应的 ALPN 设置为 <code>None</code>。在 <code>start</code> 中通过 <code>ctx.tls.tcp(self.name(), name)</code> 或 <code>ctx.tls.quic(self.name(), name)</code> 取得句柄。详见<a href="../../../docs/tls/context/#入站上下文的生命周期">入站上下文的生命周期</a>。外部测试若手动构造 <code>WorkerContext</code>，可以用 <code>tls: Default::default()</code> 初始化空管理器。</li>
+<li>出站 TLS 模块通过 <code>Module::client_tls_policies</code> 返回 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/tls/client.rs"><code>ClientTlsDeclaration</code></a> 列表，包含配置位置、有效策略和 <code>protocols</code>。即使省略证书配置，使用系统信任根的默认策略也要声明。<code>protocols</code> 的每个 <code>ClientTlsProtocol::Tcp(alpn)</code> 或 <code>Quic(alpn)</code> 对应一个单 ALPN 上下文，空列表只校验显式文件。master 通过 Core 在配置阶段按策略去重并创建模板。在 <code>start</code> 中调用 <code>ctx.tls.client_tcp(&amp;policy, host, alpn)</code> 或 <code>ctx.tls.client_quic(&amp;policy, host, alpn)</code> 取得句柄。在每次新建连接时将句柄交给 <code>Connection::start_tls_client_context</code> 或 <code>quic::Client::connect_with_context</code>。详见<a href="../../../docs/tls/outbound/#出站-tls">出站 TLS</a>。</li>
+<li>TCP 通过 <code>listeners</code> 申报 <code>ListenerSpec</code>，core 负责监听和 accept，并将连接交给 <code>on_connection</code>。worker 主动外连用 <code>ctx.connector</code>。模块不自行 bind、connect 或 accept。</li>
+<li>UDP 通过 <code>fn udp_listeners(&amp;self, config: &amp;Config) -&gt; Result&lt;Vec&lt;ListenerSpec&gt;, String&gt;</code> 申报。core 单独校验 UDP 名称和地址。默认 <code>UdpPolicy::PlainSingle</code> 由 master 绑定后按本代 worker 顺序轮流分配，每个地址只有一个接收方。</li>
+<li>普通 UDP 可按监听名实现 <code>udp_policy</code>。Linux 的 <code>PlainGroup(n)</code> 和 Windows 的 <code>SharedConcurrent</code> 使用 <code>ctx.connector.udp_listeners(self.name(), name)</code> 遍历分配到本进程的队列。收发与业务状态由模块管理。</li>
+<li><code>Managed</code> 监听由 Core 驱动，不公开原始监听句柄。模块提供纯构造方法 <code>udp_handler</code>，预检时用于验证请求状态版本，Worker 内重新构造。详见<a href="../../../docs/stream/udp/">普通 UDP 会话说明</a>和<a href="../../../docs/stream/requests/#请求与异步完成">异步请求、版本及发送回调</a>。</li>
+<li>在 <code>start</code> 中调用 <code>ctx.connector.udp_listener(self.name(), name)</code> 获取 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/datagram.rs"><code>DatagramSocket</code></a>。未分配给本 worker 的监听返回 <code>None</code>。在 <code>tick</code> 中有界调用 <code>recv_from</code>、<code>send_to</code>。通配地址监听可用 <code>recv_from_local</code> 取得目的 IP，再用 <code>send_from_to</code> 从该 IP 回复。</li>
+<li>对需要<a href="../../../docs/http/quic/">多 worker 分流</a>的 QUIC 监听，覆盖 <code>Module::is_quic_listener(&amp;self, name: &amp;str) -&gt; bool</code>，按监听名返回 <code>true</code>。同一个模块同时使用其他 UDP 协议时，按名称调用 <code>ctx.connector.udp_listeners(self.name(), name)</code>，将返回的所有 QUIC 接收队列交给 <code>Server::new</code>。</li>
+<li>自定义 QUIC 模块默认使用 <code>QuicReceiveQueues::PerWorker</code>。如需为 Linux 热扩容预留队列，可实现纯声明方法 <code>Module::quic_receive_queues</code>，返回 <code>Auto</code> 或 <code>AtLeast(n)</code>。策略对本模块的所有 QUIC 地址生效，普通 UDP 地址不受影响。</li>
+<li>使用受管 TLS 上下文的 QUIC 模块在 <code>start</code> 中调用 <code>ctx.connector.quic_server_with_context</code>，由核心将本 worker 分配给该模块的 UDP 监听交给 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/quic/mod.rs"><code>aeg_maia::net::quic::Server</code></a>，在 <code>tick</code> 中驱动服务端。核心负责数据报收发、握手、连接和流调度。模块实现 <code>Application</code> 接口，定义自己的协议和配额策略。若按对端地址限制连接，需要在 <code>Application::migrate</code> 中检查新地址并转移名额，失败时返回 <code>false</code> 并保留旧名额。默认实现允许迁移且不调整配额。可参考 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/v3/mod.rs">HTTP/3 实现</a>。</li>
+<li>使用 TCP 的事件驱动模块用 <code>ctx.connector.register_connection(&amp;connection)</code> 注册连接，通过 <code>connection.watch_io(waker)</code> 接收就绪通知。明文默认订阅读，写操作遇到 <code>WouldBlock</code> 时用 <code>connection.set_interest(false, true)</code> 订阅可写，输出排空后恢复读兴趣。TLS 由核心根据握手和密文队列设置兴趣。唤醒会在核心释放锁后执行，回调应尽快返回。</li>
+<li>Linux 上，模块可在同步网络唤醒时调用 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/direct.rs"><code>aeg_maia::net::dispatch_ready(name, id)</code></a>。返回 <code>true</code> 时，核心按就绪顺序将连接 ID 交给对应模块的 <code>Module::on_network_ready</code>，模块须校验槽位代数。返回 <code>false</code> 时，模块须自行将任务排入工作队列。Linux 已连接 TCP 使用边沿触发，读写尚未到达 <code>WouldBlock</code> 就用完预算时，也须主动安排续跑。</li>
+<li>如果 <code>tick</code> 用完预算后还有可立即执行的工作，模块的 <code>has_pending_work()</code> 应返回 <code>true</code>，让 worker 在下一轮零等待检查控制和网络事件。等待套接字或定时器时返回 <code>false</code>，避免忙等。默认实现返回 <code>false</code>。HTTP 的<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/scheduler.rs">调度器</a>演示了就绪去重、定时器清理和排空唤醒。</li>
+<li>变量次序固定为：core 内置只读变量 → 全部业务 provider → freeze → Logging 和全部业务 consumer 校验。变量 getter 只在运行期求值，不能捕获活动请求或在注册阶段做 I/O。</li>
+<li>使用 <code>ctx.logger</code> 在锁外记录日志。变量在调用线程求值，worker 的日志线程批量写入已渲染的记录。队列满时丢弃新记录并返回 <code>WouldBlock</code>，可通过 <code>dropped_records()</code> 和 <code>failed_batches()</code> 查看累计丢弃条数及写入失败批次。配置仍为顶层 <code>[logging]</code>。只编入 Echo 不会获得 HTTP 变量，core-only 也不会自动伪造业务变量。</li>
+<li>Rust 容器、上下文、连接、线程和普通锁均为进程私有；共享区可使用<a href="../../../docs/core/shared-memory/">可重定位的容器与 Slab</a>或模块定义的字节布局，仅存放定长数据、偏移、原子及进程共享同步对象。</li>
+</ul>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/docs/module-assembly.md">docs/module-assembly.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>编译与装配</a>
+    <a href="../../../docs/dev/echo/">Echo 模块实例<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#4-新建业务模块">4. 新建业务模块</a><a href="#必须遵守的-fork--生命周期契约">必须遵守的 fork / 生命周期契约</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

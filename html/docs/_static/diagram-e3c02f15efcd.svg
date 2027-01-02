@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 587.0175 684" width="587.0175" height="684" style="--bg:#f7faff;--fg:#193455;--accent:#255fe8;background:var(--bg)">
+<style>
+
+  text { font-family: 'system-ui', system-ui, sans-serif; }
+  svg {
+    /* Derived from --bg and --fg (overridable via --line, --accent, etc.) */
+    --_text:          var(--fg);
+    --_text-sec:      var(--muted, color-mix(in srgb, var(--fg) 60%, var(--bg)));
+    --_text-muted:    var(--muted, color-mix(in srgb, var(--fg) 40%, var(--bg)));
+    --_text-faint:    color-mix(in srgb, var(--fg) 25%, var(--bg));
+    --_line:          var(--line, color-mix(in srgb, var(--fg) 50%, var(--bg)));
+    --_arrow:         var(--accent, color-mix(in srgb, var(--fg) 85%, var(--bg)));
+    --_node-fill:     var(--surface, color-mix(in srgb, var(--fg) 3%, var(--bg)));
+    --_node-stroke:   var(--border, color-mix(in srgb, var(--fg) 20%, var(--bg)));
+    --_group-fill:    var(--bg);
+    --_group-hdr:     color-mix(in srgb, var(--fg) 5%, var(--bg));
+    --_inner-stroke:  color-mix(in srgb, var(--fg) 12%, var(--bg));
+    --_key-badge:     color-mix(in srgb, var(--fg) 10%, var(--bg));
+  }
+</style>
+<defs>
+  <marker id="seq-arrow" markerWidth="8" markerHeight="5" refX="8" refY="2.5" orient="auto-start-reverse">
+    <polygon points="0 0, 8 2.5, 0 5" fill="var(--_arrow)" />
+  </marker>
+  <marker id="seq-arrow-open" markerWidth="8" markerHeight="5" refX="8" refY="2.5" orient="auto-start-reverse">
+    <polyline points="0 0, 8 2.5, 0 5" fill="none" stroke="var(--_arrow)" stroke-width="1" />
+  </marker>
+</defs>
+<line class="lifeline" data-actor="C" x1="70" y1="70" x2="70" y2="654" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<line class="lifeline" data-actor="G1" x1="210" y1="70" x2="210" y2="654" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<line class="lifeline" data-actor="G2" x1="362.496" y1="70" x2="362.496" y2="654" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<line class="lifeline" data-actor="U" x1="504.9885" y1="70" x2="504.9885" y2="654" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<g class="message" data-from="C" data-to="G1" data-label="Request 1" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="70" y1="90" x2="210" y2="90" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="140" y="80" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Request 1</text>
+</g>
+<g class="message" data-from="G1" data-to="U" data-label="Request 1 · Socket A" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="210" y1="130" x2="504.9885" y2="130" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="357.49424999999997" y="120" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Request 1 · Socket A</text>
+</g>
+<g class="message" data-from="U" data-to="G2" data-label="Response 1 · Socket A" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="504.9885" y1="239" x2="362.496" y2="239" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="433.74225" y="229" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Response 1 · Socket A</text>
+</g>
+<g class="message" data-from="G2" data-to="C" data-label="Response 1" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="362.496" y1="279" x2="70" y2="279" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="216.248" y="269" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Response 1</text>
+</g>
+<g class="message" data-from="C" data-to="G2" data-label="Request 2" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="70" y1="319" x2="362.496" y2="319" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="216.248" y="309" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Request 2</text>
+</g>
+<g class="message" data-from="G2" data-to="U" data-label="Request 2 · Socket A" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="362.496" y1="359" x2="504.9885" y2="359" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="433.74225" y="349" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Request 2 · Socket A</text>
+</g>
+<g class="message" data-from="U" data-to="G2" data-label="Response 2 · Socket A" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="504.9885" y1="399" x2="362.496" y2="399" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="433.74225" y="389" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Response 2 · Socket A</text>
+</g>
+<g class="message" data-from="G2" data-to="C" data-label="Response 2" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="362.496" y1="439" x2="70" y2="439" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="216.248" y="429" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Response 2</text>
+</g>
+<g class="message" data-from="C" data-to="G2" data-label="Request 3" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="70" y1="494" x2="362.496" y2="494" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="216.248" y="484" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Request 3</text>
+</g>
+<g class="message" data-from="G2" data-to="U" data-label="Request 3 · Socket A" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="362.496" y1="534" x2="504.9885" y2="534" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="433.74225" y="524" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Request 3 · Socket A</text>
+</g>
+<g class="message" data-from="U" data-to="G2" data-label="Response 3 · Socket A" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="504.9885" y1="574" x2="362.496" y2="574" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="433.74225" y="564" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Response 3 · Socket A</text>
+</g>
+<g class="message" data-from="G2" data-to="C" data-label="Response 3" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="362.496" y1="614" x2="70" y2="614" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="216.248" y="604" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Response 3</text>
+</g>
+<g class="note" data-position="over" data-actors="U">
+  <polygon points="452.9595,138 551.0175,138 557.0175,144 557.0175,161 452.9595,161" fill="var(--bg)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <polygon points="551.0175,138 557.0175,144 551.0175,144" fill="var(--_inner-stroke)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="504.9885" y="149.5" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">暂扣 Response 1</text>
+</g>
+<g class="note" data-position="over" data-actors="G1,G2">
+  <polygon points="213.42899999999997,165 353.067,165 359.067,171 359.067,188 213.42899999999997,188" fill="var(--bg)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <polygon points="353.067,165 359.067,171 353.067,171" fill="var(--_inner-stroke)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="286.248" y="176.5" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Gen 1 冻结，移交读写权</text>
+</g>
+<g class="note" data-position="over" data-actors="G1,G2">
+  <polygon points="215.50799999999998,192 350.988,192 356.988,198 356.988,215 215.50799999999998,215" fill="var(--bg)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <polygon points="350.988,192 356.988,198 350.988,198" fill="var(--_inner-stroke)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="286.248" y="203.5" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Gen 2 接管并报 Serving</text>
+</g>
+<g class="note" data-position="over" data-actors="G1">
+  <polygon points="167.475,447 246.525,447 252.525,453 252.525,470 167.475,470" fill="var(--bg)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <polygon points="246.525,447 252.525,453 246.525,453" fill="var(--_inner-stroke)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="210" y="458.5" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">旧进程退出</text>
+</g>
+<g class="actor" data-id="C" data-label="Client" data-type="participant">
+  <rect x="30" y="30" width="80" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="70" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">Client</text>
+</g>
+<g class="actor" data-id="G1" data-label="Worker Gen 1" data-type="participant">
+  <rect x="154.8635" y="30" width="110.273" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="210" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">Worker Gen 1</text>
+</g>
+<g class="actor" data-id="G2" data-label="Worker Gen 2" data-type="participant">
+  <rect x="305.13649999999996" y="30" width="114.71900000000001" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="362.496" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">Worker Gen 2</text>
+</g>
+<g class="actor" data-id="U" data-label="Upstream" data-type="participant">
+  <rect x="459.8555" y="30" width="90.266" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="504.9885" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">Upstream</text>
+</g>
+</svg>

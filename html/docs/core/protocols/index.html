@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Core 与业务协议 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=7cdaec05b99b">
+
+<script defer src="../../../docs/_static/site.js?v=2a27a64611d5" data-search-index="../../../docs/_static/search.js?v=be48605d94bb"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/">快速开始</a><a href="../../../docs/config/">配置参考</a><a href="../../../docs/reports/">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a><div class="m-sub"><a href="../../../docs/core/">架构与启动</a><a href="../../../docs/core/workers/">模块与事件循环</a><a href="../../../docs/core/listeners/">监听、连接与解析</a><a href="../../../docs/core/timer/">定时器接口</a><a href="../../../docs/core/timer-runtime/">定时器调度</a><a href="../../../docs/core/ipc/">IPC 与内存</a><a href="../../../docs/core/shared-memory/">跨代共享内存</a><a href="../../../docs/core/protocols/" aria-current="page">Core 与业务协议</a></div>
+<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/core/">Core 运行时</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>Core 与业务协议</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/core/">架构与启动</a><a href="../../../docs/core/workers/">模块与事件循环</a><a href="../../../docs/core/listeners/">监听、连接与解析</a><a href="../../../docs/core/timer/">定时器接口</a><a href="../../../docs/core/timer-runtime/">定时器调度</a><a href="../../../docs/core/ipc/">IPC 与内存</a><a href="../../../docs/core/shared-memory/">跨代共享内存</a><a href="../../../docs/core/protocols/" aria-current="page">Core 与业务协议</a></details>
+    <article data-page="core" class="m-prose"><h1>Core 与业务协议</h1><h2 id="核心-tls-与-http-内部-https-适配">核心 TLS 与 HTTP 内部 HTTPS 适配</h2>
+<p>TCP <code>Connection</code> 通过 rustls 支持 TLS 1.2 和 TLS 1.3，握手与密文收发由核心 reactor 驱动。启用 TLS 后，TCP 上的 HTTP/1 和 HTTP/2 分别使用 ALPN <code>http/1.1</code> 和 <code>h2</code>。HTTP/3 仅通过 UDP 上的 QUIC 使用 TLS 1.3 和 ALPN <code>h3</code>。同一监听上的协议共用一套证书配置。在 <code>[[modules.http.listeners]]</code> 或 <code>listen</code> 内联表中设置 <code>tls = true</code> 即可使用 <code>[modules.http.tls]</code>。省略 <code>tls</code> 时，前者继承模块的 TLS 设置，后者保持明文。含 HTTP 的构建都可以启用 TLS，无需额外模块。证书准备和启动步骤见 <a href="../../../docs/tls/#装配与运行">TLS 说明</a>。</p>
+<p>master 在配置阶段通过 Core 创建<a href="../../../docs/tls/context/#入站上下文的生命周期">入站服务端上下文</a>和<a href="../../../docs/tls/outbound/#出站-tls">出站代理客户端上下文</a>。HTTP 声明证书、信任策略和协议。Linux worker 继承本代模板，Windows worker 按快照重建并核对证书和信任根摘要。worker 只在新建 TLS 连接时创建握手实例。上游 Keepalive 命中时沿用同一条 TLS 连接。</p>
+<p>核心提供有容量和 TTL 限制的 Session 缓存，HTTP 通过 <code>[modules.http.tls.session]</code> 配置，默认按 worker 和代隔离。HTTP 支持<a href="../../../docs/tls/mtls/">入站 mTLS 和 SNI 通配符</a>。<code>client_auth</code> 支持 <code>off</code>、<code>optional</code> 和 <code>required</code>，启用时需指定 <code>client_ca_file</code>。证书选择优先精确名称，其次匹配单层 <code>*.example.com</code>。未知或缺失 SNI 可分别配置 fallback 或 reject。<code>Request.tls</code> 与 <code>AccessLog.tls</code> 共享握手快照，包含 SNI、ALPN、版本、cipher、恢复状态和已验证客户端的证书指纹。</p>
+<h2 id="http-模块">HTTP 模块</h2>
+<p><a href="../../../docs/http/">HTTP 模块 README</a> 包含<a href="../../../docs/http/#快速开始">独立构建与最小配置</a>、<a href="../../../docs/http/architecture/#模块架构">架构图</a>、<a href="../../../docs/http/architecture/#请求处理流程">请求流程图</a>和 <a href="../../../docs/http/architecture/#换代与排空">HTTP/3 换代时序</a>。同一个 HTTP 实例可<a href="../../../docs/http/sites/#按监听配置独立路由">同时提供明文和 HTTPS</a>，也可在同一端口上通过 TCP 提供 HTTP/1 和 HTTP/2，通过 UDP 提供 HTTP/3。默认装配已包含 HTTP，监听由 <code>[modules.http]</code> 声明。</p>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>场景</th>
+<th>配置与实现</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>协议</td>
+<td><a href="../../../docs/http/sites/#多协议共存与-alpn">多协议共存与 ALPN</a> · <a href="../../../docs/http/http2/#http1-传输与限制">HTTP/1 传输与限制</a> · <a href="../../../docs/http/http2/#启用-http2">启用 HTTP/2</a> · <a href="../../../docs/http/http3/#启用-http3">启用 HTTP/3</a></td>
+</tr>
+<tr>
+<td>接入</td>
+<td><a href="../../../docs/http/sites/#虚拟主机与独立站点">虚拟主机与独立站点</a> · <a href="../../../docs/http/routes/#路由与运行限制">路由与运行限制</a> · <a href="../../../docs/http/access/#可信入口代理与共享-nat-出口">可信入口代理与共享 NAT 出口</a></td>
+</tr>
+<tr>
+<td>容量</td>
+<td><a href="../../../docs/http/limits/#http-资源限额与超时">HTTP 资源限额与超时</a> · <a href="../../../docs/http/http2/#http2-入站速率限制">HTTP/2 入站速率限制</a> · <a href="../../../docs/http/http3/#http3-入站速率限制">HTTP/3 入站速率限制</a></td>
+</tr>
+<tr>
+<td>内容</td>
+<td><a href="../../../docs/http/handler/#自定义-handler-和流式传输">自定义 Handler 和流式传输</a> · <a href="../../../docs/http/compression/#动态压缩与预压缩文件">动态压缩与预压缩文件</a> · <a href="../../../docs/http/cache/#路由响应缓存">路由响应缓存</a> · <a href="../../../docs/http/static/#静态文件服务">静态文件服务</a></td>
+</tr>
+<tr>
+<td>代理</td>
+<td><a href="../../../docs/http/fastcgi/#fastcgi-与-php-fpm">FastCGI 与 PHP-FPM</a> · <a href="../../../docs/http/proxy/#反向代理">反向代理</a> · <a href="../../../docs/http/proxy/#路由级代理配置">路由级代理配置</a> · <a href="../../../docs/http/upstream-tls/#请求与响应转发">全双工与 trailers</a> · <a href="../../../docs/http/grpc/#grpc-反向代理">gRPC</a> · <a href="../../../docs/http/upstream-tls/#上游-tls">上游 TLS</a> · <a href="../../../docs/http/pool/#上游响应超时">上游响应超时</a></td>
+</tr>
+<tr>
+<td>调度</td>
+<td><a href="../../../docs/http/upstreams/#命名上游组">命名上游组</a> · <a href="../../../docs/http/upstreams/#负载均衡和健康检查">负载均衡和健康检查</a> · <a href="../../../docs/http/pool/#上游并发与文件描述符">上游并发与文件描述符</a> · <a href="../../../docs/http/pool/#上游连接池">上游连接池</a></td>
+</tr>
+<tr>
+<td>会话与日志</td>
+<td><a href="../../../docs/http/websocket/#websocket-服务端">WebSocket 服务端</a> · <a href="../../../docs/http/websocket/#websocket-反向代理">WebSocket 反向代理</a> · <a href="../../../docs/http/access/#访问日志与请求-id">访问日志与请求 ID</a></td>
+</tr>
+</tbody>
+</table></div>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/README.md">README.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/core/shared-memory/"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>跨代共享内存</a>
+    <a href="../../../docs/http/">快速开始与最小配置<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#核心-tls-与-http-内部-https-适配">核心 TLS 与 HTTP 内部 HTTPS 适配</a><a href="#http-模块">HTTP 模块</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

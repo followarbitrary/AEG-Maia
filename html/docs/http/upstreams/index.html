@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>上游组与健康检查 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=7cdaec05b99b">
+
+<script defer src="../../../docs/_static/site.js?v=2a27a64611d5" data-search-index="../../../docs/_static/search.js?v=be48605d94bb"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/">快速开始</a><a href="../../../docs/config/">配置参考</a><a href="../../../docs/reports/">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a><div class="m-sub"><a href="../../../docs/http/">快速开始与最小配置</a><a href="../../../docs/http/architecture/">架构、请求与换代</a><a href="../../../docs/http/sites/">监听与虚拟主机</a><a href="../../../docs/http/http2/">HTTP/1 与 HTTP/2</a><a href="../../../docs/http/http3/">HTTP/3 与连接迁移</a><a href="../../../docs/http/quic/">QUIC 多 Worker 分流</a><a href="../../../docs/http/routes/">路由与响应头</a><a href="../../../docs/http/limits/">限额、超时与容量</a><a href="../../../docs/http/access/">可信代理与访问日志</a><a href="../../../docs/http/proxy-protocol/">PROXY protocol</a><a href="../../../docs/http/phases/">九阶段执行引擎</a><a href="../../../docs/http/pipeline/">阶段扩展与排空</a><a href="../../../docs/http/handler/">Handler 与流式传输</a><a href="../../../docs/http/compression/">压缩与预压缩</a><a href="../../../docs/http/cache/">路由响应缓存</a><a href="../../../docs/http/static/">静态文件服务</a><a href="../../../docs/http/fastcgi/">FastCGI 与 PHP-FPM</a><a href="../../../docs/http/proxy/">反向代理</a><a href="../../../docs/http/upstreams/" aria-current="page">上游组与健康检查</a><a href="../../../docs/http/upstream-tls/">上游 TLS 与转发</a><a href="../../../docs/http/grpc/">gRPC 反向代理</a><a href="../../../docs/http/pool/">上游超时与连接池</a><a href="../../../docs/http/websocket/">WebSocket 服务与代理</a><a href="../../../docs/http/verify/">验证与排查</a></div>
+<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/http/">HTTP 服务</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>上游组与健康检查</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/http/">快速开始与最小配置</a><a href="../../../docs/http/architecture/">架构、请求与换代</a><a href="../../../docs/http/sites/">监听与虚拟主机</a><a href="../../../docs/http/http2/">HTTP/1 与 HTTP/2</a><a href="../../../docs/http/http3/">HTTP/3 与连接迁移</a><a href="../../../docs/http/quic/">QUIC 多 Worker 分流</a><a href="../../../docs/http/routes/">路由与响应头</a><a href="../../../docs/http/limits/">限额、超时与容量</a><a href="../../../docs/http/access/">可信代理与访问日志</a><a href="../../../docs/http/proxy-protocol/">PROXY protocol</a><a href="../../../docs/http/phases/">九阶段执行引擎</a><a href="../../../docs/http/pipeline/">阶段扩展与排空</a><a href="../../../docs/http/handler/">Handler 与流式传输</a><a href="../../../docs/http/compression/">压缩与预压缩</a><a href="../../../docs/http/cache/">路由响应缓存</a><a href="../../../docs/http/static/">静态文件服务</a><a href="../../../docs/http/fastcgi/">FastCGI 与 PHP-FPM</a><a href="../../../docs/http/proxy/">反向代理</a><a href="../../../docs/http/upstreams/" aria-current="page">上游组与健康检查</a><a href="../../../docs/http/upstream-tls/">上游 TLS 与转发</a><a href="../../../docs/http/grpc/">gRPC 反向代理</a><a href="../../../docs/http/pool/">上游超时与连接池</a><a href="../../../docs/http/websocket/">WebSocket 服务与代理</a><a href="../../../docs/http/verify/">验证与排查</a></details>
+    <article data-page="http" class="m-prose"><h1>上游组与健康检查</h1><h2 id="命名上游组">命名上游组</h2>
+<p>在 <code>[modules.http.upstreams.api]</code> 定义一次后端列表，再用 <code>proxy_upstream = &quot;api&quot;</code> 引用。下例让 GET、HEAD 和 POST 按最少连接策略共用节点在途计数与健康状态。两个后端都需提供 <code>GET /health</code>，正常时返回 2xx。</p>
+<pre data-lang="toml"><code><span class="hljs-section">[modules.http.upstreams.api]</span>
+<span class="hljs-attr">balance</span> = <span class="hljs-string">&quot;least_conn&quot;</span>
+<span class="hljs-attr">max_in_flight</span> = <span class="hljs-number">512</span>
+<span class="hljs-attr">backends</span> = [
+    { address = <span class="hljs-string">&quot;127.0.0.1:9001&quot;</span>, weight = <span class="hljs-number">2</span>, max_in_flight = <span class="hljs-number">256</span> },
+    { address = <span class="hljs-string">&quot;localhost:9002&quot;</span> },
+]
+<span class="hljs-attr">health</span> = { path = <span class="hljs-string">&quot;/health&quot;</span>, interval_ms = <span class="hljs-number">300</span>, timeout_ms = <span class="hljs-number">150</span>, fall = <span class="hljs-number">1</span>, rise = <span class="hljs-number">1</span> }
+
+<span class="hljs-section">[[modules.http.routes]]</span>
+<span class="hljs-attr">match_type</span> = <span class="hljs-string">&quot;prefix&quot;</span>
+<span class="hljs-attr">path</span> = <span class="hljs-string">&quot;/shared/&quot;</span>
+<span class="hljs-attr">proxy_upstream</span> = <span class="hljs-string">&quot;api&quot;</span>
+
+<span class="hljs-section">[[modules.http.routes]]</span>
+<span class="hljs-attr">match_type</span> = <span class="hljs-string">&quot;prefix&quot;</span>
+<span class="hljs-attr">path</span> = <span class="hljs-string">&quot;/shared/&quot;</span>
+<span class="hljs-attr">method</span> = <span class="hljs-string">&quot;POST&quot;</span>
+<span class="hljs-attr">proxy_upstream</span> = <span class="hljs-string">&quot;api&quot;</span></code></pre>
+<p>最多声明 1024 个组。组名区分大小写，限 1 到 64 个 ASCII 字母、数字、点、下划线或连字符。含点的名称要用引号，例如 <code>[modules.http.upstreams.&quot;api.v2&quot;]</code>。<code>check</code> 检查所有组和引用，即使某个组尚未被路由使用。引用不存在的组，或在引用路由上再设置 <code>proxy_pass</code>、<code>proxy_backends</code>、<code>proxy_tls</code>、<code>proxy_health</code>，都会报错。</p>
+<p>同一组的路由共享调度进度、最少连接策略的在途计数、失败与恢复计数、摘除状态和探测时间。<strong>只要组名和上游配置一致，reload、兼容的二进制热升级和 worker 补拉都会沿用这些状态</strong>，单 worker 部署也一样。上游配置包括按顺序排列的后端地址和权重、组和节点在途上限、负载均衡算法及其参数、TLS 配置、健康检查策略以及引用该组的路由所用的最高普通 HTTP 版本。更改组名、节点顺序、权重或策略会使用独立状态，旧代在途请求仍按原配置处理。DNS 缓存、连接池和 TLS 连接由各 worker 独立维护。</p>
+<h2 id="负载均衡和健康检查">负载均衡和健康检查</h2>
+<p>命名组和站点内的命名组使用 <code>balance</code>、<code>hash_key</code>、<code>sticky_cookie</code>。使用 <code>proxy_backends</code> 的内联路由对应使用 <code>proxy_balance</code>、<code>proxy_hash_key</code>、<code>proxy_sticky_cookie</code>。引用 <code>proxy_upstream</code> 的路由直接沿用组的策略。单地址 <code>proxy_pass</code> 不接受这些选项。</p>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th><code>balance</code> 或 <code>proxy_balance</code></th>
+<th>如何选择节点</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>round_robin</code>（默认）</td>
+<td>平滑加权轮询。</td>
+</tr>
+<tr>
+<td><code>least_conn</code></td>
+<td>比较各节点的全局在途请求数除以权重，选择比值最小的节点。并列时只在并列节点间平滑加权轮询。</td>
+</tr>
+<tr>
+<td><code>consistent_hash</code></td>
+<td>加权 Rendezvous 一致性哈希。用 <code>hash_key</code> 指定 <code>uri</code>（默认，含查询串）、<code>path</code>（不含查询串）、<code>header:X-Tenant</code> 或 <code>cookie:session</code>。读取首个匹配值，缺失或为空时回退到加权轮询。</td>
+</tr>
+<tr>
+<td><code>ip_hash</code></td>
+<td>按<a href="../../../docs/http/access/#可信入口代理与共享-nat-出口">可信入口代理</a>规则解析出的客户端 IP 做加权一致性哈希。忽略端口，将 IPv4 映射地址归一为 IPv4。共享 NAT 出口的客户端可能集中在同一节点。</td>
+</tr>
+<tr>
+<td><code>sticky</code></td>
+<td>优先选择路由 Cookie 指定的节点。缺失、未知或目标不可用时按权重轮询，选定新节点后通过 <code>Set-Cookie</code> 建立或更新绑定。</td>
+</tr>
+</tbody>
+</table></div>
+<p>每种策略都跳过已摘除、正被其他请求试探、在当前 worker 已满或本次请求已尝试过的节点。哈希策略按请求键与节点规范化地址计算稳定顺序，有节点不可用时顺延。其他节点权重不变时，增加节点只会迁移由新节点接管的键，删除节点只会重新分配原来命中它的键。哈希排序在共享锁外完成，等待共享锁和重试时沿用同一请求键。</p>
+<p><code>least_conn</code> 在同一把进程间锁内选址并登记占用。等待建连、上传、读取响应正文和 WebSocket 会话都计入负载，HTTP/2 和 HTTP/3 每个在途流分别计数，空闲连接与健康探测不计。请求完成、取消或换节点时归还。共享区同时保存各 worker 的占用，master 确认进程退出后按槽位和启动序号回收，避免误清同槽新进程。原有<a href="../../../docs/http/pool/#上游并发与文件描述符">并发上限</a>仍按 worker 执行。共用同一映射且配置相同的组共享负载。</p>
+<p>多后端组和开启健康检查的组通过共享区同步选路状态。每次操作最多尝试获取锁 8 次。Linux 上连续 4 次未获取锁时，会先让出一次 CPU，给同一 CPU 上被抢占的持锁 worker 运行机会。8 次后仍忙时延后处理，同一 worker 按顺序提交结果。下次选址或申请探测取得锁时，先在同一把锁内提交该组最多 16 条待处理结果。仍有积压则本次只提交结果，稍后重试选址。worker 定期刷新队列，即使没有新请求也会处理。归还操作排队期间，所有 worker 都按尚未释放的计数选址，提交后生效。</p>
+<p>只读选址和仅改变在途计数的操作无需重新发布健康状态快照。<code>fall = 1</code> 时，普通成功请求若没有在途计数需要归还，也不需要另行取锁上报。失败、恢复试探和计数归还仍经过共享区。更高的 <code>fall</code> 阈值下，成功请求仍检查并清零其他 worker 累计的连续失败数。</p>
+<p><code>sticky_cookie</code> 仅用于 <code>sticky</code>，默认名为 <code>MAIA_ROUTE</code>。同一主机上的不同组请使用不同名称，并避开应用自己的 Cookie。名称须为不超过 128 字节的 HTTP token，不能以 <code>__Host-</code> 或 <code>__Secure-</code> 开头。代理保留该名称，过滤上游写入的同名 Cookie，保留其他 Cookie。路由 Cookie 使用 <code>Path=/</code>、<code>HttpOnly</code>、<code>SameSite=Lax</code>，入站 TLS 时还带 <code>Secure</code>。签发或更新绑定时会追加 <code>Cache-Control: private, no-store</code>，防止下游共享缓存向其他客户端重放路由 Cookie。已命中绑定、上游返回 5xx 或预留压缩头后无法同时容纳这两个字段时不签发。该策略不填充 Maia 的响应缓存。Cookie 只作为选路提示，不能用作身份凭据。已有业务会话 Cookie 时，也可用 <code>balance = &quot;consistent_hash&quot;</code> 和 <code>hash_key = &quot;cookie:session&quot;</code> 按其值分配请求。</p>
+<p>单条路由可以直接使用 <code>proxy_backends</code>。下面的路由将 GET 和 HEAD 请求按 2∶1 分配给两个 HTTPS 后端。两个节点都使用系统信任根，无需配置证书文件。</p>
+<pre data-lang="toml"><code><span class="hljs-section">[[modules.http.routes]]</span>
+<span class="hljs-attr">match_type</span> = <span class="hljs-string">&quot;prefix&quot;</span>
+<span class="hljs-attr">path</span> = <span class="hljs-string">&quot;/balanced/&quot;</span>
+<span class="hljs-attr">proxy_backends</span> = [
+    { address = <span class="hljs-string">&quot;https://api-a.example.com&quot;</span>, weight = <span class="hljs-number">2</span> },
+    { address = <span class="hljs-string">&quot;https://api-b.example.com&quot;</span>, weight = <span class="hljs-number">1</span> },
+]
+<span class="hljs-attr">proxy_health</span> = { path = <span class="hljs-string">&quot;/ready&quot;</span>, interval_ms = <span class="hljs-number">5000</span>, timeout_ms = <span class="hljs-number">2000</span>, fall = <span class="hljs-number">2</span>, rise = <span class="hljs-number">2</span> }</code></pre>
+<p>命名组的 <code>backends</code> 和路由内的 <code>proxy_backends</code> 都支持 1 到 64 个不同的地址，<code>weight</code> 默认 1，范围 1 到 65535。组内所有节点使用相同的传输协议，避免 HTTPS 故障时降级到明文。代理先选择健康节点，再查找本 worker 的连接池。</p>
+<p>内联代理用匹配类型、方法和路径标识路由。只要这些字段和上游配置保持不变，所有代的 worker 就共用轮询和健康状态。上例两个节点都健康时，从初始状态依次选择 A、B、A、A、B、A。另一条路由即使写了相同的 <code>proxy_backends</code>，也有自己的轮询进度和探测计划。需要合并时请引用同一个命名组。</p>
+<p>多节点默认记录实际请求的失败。DNS 或连接错误、TLS 握手失败、上游超时、响应解析或读取错误及 HTTP 5xx 都计入被动健康检查。仅当等待上游正文的读取间隔超时先于或等于响应总写时限时，才会因该次等待计入上游失败。上传绝对期限到期、响应总时限先到、客户端中断或下游背压不会导致摘除。worker 本地文件描述符、临时端口、内存、事件监听名额或套接字缓冲不足时，代理在能返回错误响应的阶段返回 503，停止重试，主动和被动检查都保持原有健康状态。上游实际返回的 503 仍按上游错误计数。单节点需要显式配置 <code>health</code> 或 <code>proxy_health</code> 才启用健康管理。</p>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>组的 <code>health</code> 或路由的 <code>proxy_health</code> 字段</th>
+<th>默认值</th>
+<th>行为</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>path</code></td>
+<td>省略</td>
+<td>指定规范化路径后，worker 激活时开始主动 GET 探测。收到合法的最终 2xx 响应头视为成功。探测沿用节点的 DNS、Host、SNI、证书和双向认证配置，使用独立连接。</td>
+</tr>
+<tr>
+<td><code>interval_ms</code></td>
+<td>5000</td>
+<td>50 到 86400000 毫秒。有主动探测时从上次探测结束开始计时。无主动探测时，故障节点在冷却期结束后可接受一个试探请求。</td>
+</tr>
+<tr>
+<td><code>timeout_ms</code></td>
+<td>2000</td>
+<td>单次主动探测的总时限，1 到 300000 毫秒，包含解析、连接、握手和等待响应头。</td>
+</tr>
+<tr>
+<td><code>fall</code></td>
+<td>1</td>
+<td>连续失败多少次后摘除节点。主动探测和业务请求分别计数，任一达到阈值即可摘除。</td>
+</tr>
+<tr>
+<td><code>rise</code></td>
+<td>1</td>
+<td>摘除后连续成功多少次才恢复。启用主动探测时只靠探测恢复，否则使用冷却后的试探请求。</td>
+</tr>
+</tbody>
+</table></div>
+<p>主动探测按路由的 <code>proxy_http_version</code> 发送 GET。引用同一命名组的路由使用不同版本时，整组按其中最高的版本探测，顺序为 <code>v3</code>、<code>v2</code>、<code>v1</code>。如果不同协议的健康状态需要独立判断，请分成不同的组。</p>
+<p>HTTP/2 和 HTTP/3 主动探测没有下游请求可分摊缓冲用量，必须使用 worker 的共享缓冲记录。记录暂时耗尽时跳过本次探测，保留节点健康状态。本地缓冲预算不足也不会计为上游故障。</p>
+<p><strong>每组的每个节点每轮由一个 worker 发起探测。</strong> 同组的多条路由和新旧 worker 共用探测计划。每次探测的租期为 <code>timeout_ms</code> 加 100 毫秒。若负责探测的 worker 退出，其他 worker 可在租期到期后接手。过期的结果或节点摘除前启动的旧探测不能恢复节点。每个 worker 最多同时运行 32 个探测，超出时按到期顺序等待。停止接收新请求时取消探测。没有可选节点时立即返回 503。</p>
+<p>仅启用被动检查时，同一节点在冷却结束后同时只允许一个试探请求。试探期间的 worker 若异常退出，其他 worker 在试探期限结束后可重新尝试。期限覆盖请求读取、等待上游响应和响应写入，总计 <code>max(header_timeout_ms, body_timeout_ms) + proxy_response_timeout_ms + write_timeout_ms + 100</code> 毫秒，其中响应超时取本次试探路由的有效值。</p>
+<p><strong>故障转移只发生在上游接受第一个 HTTP 请求字节之前。</strong> 代理按剩余候选节点分配建连时间，依次尝试其他健康节点，每个节点至多选择一次。切换节点时默认更新 <code>Host</code> 或 <code>:authority</code>，显式设置的 <code>proxy_host</code> 保持不变。请求目标和正文始终保留。写入开始后发生的错误不会触发重发，已收到的 5xx 响应仍返回给当前客户端。所有节点共用<a href="../../../docs/http/proxy/#路由级代理配置">路由建连预算</a>，客户端侧的超时仍然生效。</p>
+<p>HTTP 使用<a href="../../../docs/core/ipc/#跨代共享区">跨代共享区</a>保存上游状态。需要跨 worker 协同时，在配置中声明代理路由，并通过 <a href="../../../docs/http/handler/#自定义-handler-和流式传输"><code>RouteHandlers</code></a> 绑定。直接在 worker 工厂中调用 <code>ReverseProxyHandler::from_backends(&amp;nodes, tls, health)?</code> 创建的组仅在这个 worker 内共享状态。</p>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/README.md">modules/http/README.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/http/proxy/"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>反向代理</a>
+    <a href="../../../docs/http/upstream-tls/">上游 TLS 与转发<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#命名上游组">命名上游组</a><a href="#负载均衡和健康检查">负载均衡和健康检查</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

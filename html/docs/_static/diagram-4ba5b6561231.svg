@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 580 622" width="580" height="622" style="--bg:#f7faff;--fg:#193455;--accent:#255fe8;background:var(--bg)">
+<style>
+
+  text { font-family: 'system-ui', system-ui, sans-serif; }
+  svg {
+    /* Derived from --bg and --fg (overridable via --line, --accent, etc.) */
+    --_text:          var(--fg);
+    --_text-sec:      var(--muted, color-mix(in srgb, var(--fg) 60%, var(--bg)));
+    --_text-muted:    var(--muted, color-mix(in srgb, var(--fg) 40%, var(--bg)));
+    --_text-faint:    color-mix(in srgb, var(--fg) 25%, var(--bg));
+    --_line:          var(--line, color-mix(in srgb, var(--fg) 50%, var(--bg)));
+    --_arrow:         var(--accent, color-mix(in srgb, var(--fg) 85%, var(--bg)));
+    --_node-fill:     var(--surface, color-mix(in srgb, var(--fg) 3%, var(--bg)));
+    --_node-stroke:   var(--border, color-mix(in srgb, var(--fg) 20%, var(--bg)));
+    --_group-fill:    var(--bg);
+    --_group-hdr:     color-mix(in srgb, var(--fg) 5%, var(--bg));
+    --_inner-stroke:  color-mix(in srgb, var(--fg) 12%, var(--bg));
+    --_key-badge:     color-mix(in srgb, var(--fg) 10%, var(--bg));
+  }
+</style>
+<defs>
+  <marker id="seq-arrow" markerWidth="8" markerHeight="5" refX="8" refY="2.5" orient="auto-start-reverse">
+    <polygon points="0 0, 8 2.5, 0 5" fill="var(--_arrow)" />
+  </marker>
+  <marker id="seq-arrow-open" markerWidth="8" markerHeight="5" refX="8" refY="2.5" orient="auto-start-reverse">
+    <polyline points="0 0, 8 2.5, 0 5" fill="none" stroke="var(--_arrow)" stroke-width="1" />
+  </marker>
+</defs>
+<g class="block" data-type="par" data-label="登记通道">
+  <rect x="30" y="258" width="520" height="314" rx="0" ry="0" fill="none" stroke="var(--_node-stroke)" stroke-width="1" />
+  <rect x="30" y="258" width="97.51" height="18" fill="var(--_group-hdr)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="36" y="267" font-size="11" font-weight="600" fill="var(--_text-sec)" dy="3.8499999999999996">par [登记通道]</text>
+  <line x1="30" y1="444" x2="550" y2="444" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+  <text x="38" y="458" font-size="11" text-anchor="start" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">[业务通道]</text>
+</g>
+<line class="lifeline" data-actor="C" x1="80" y1="70" x2="80" y2="592" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<line class="lifeline" data-actor="W" x1="220" y1="70" x2="220" y2="592" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<line class="lifeline" data-actor="M" x1="360" y1="70" x2="360" y2="592" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<line class="lifeline" data-actor="U" x1="500" y1="70" x2="500" y2="592" stroke="var(--_line)" stroke-width="0.75" stroke-dasharray="6 4" />
+<g class="message" data-from="C" data-to="W" data-label="新会话首包" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="80" y1="90" x2="220" y2="90" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="150" y="80" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">新会话首包</text>
+</g>
+<g class="message" data-from="W" data-to="W" data-label="选择后端，绑定并连接 A" data-line-style="solid" data-arrow-head="filled" data-self="true">
+  <polyline points="220,130 250,130 250,150 220,150" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="258" y="140" font-size="11" text-anchor="start" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">选择后端，绑定并连接 A</text>
+</g>
+<g class="message" data-from="W" data-to="W" data-label="加入本地就绪表，登记操作入队" data-line-style="solid" data-arrow-head="filled" data-self="true">
+  <polyline points="220,200 250,200 250,220 220,220" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="258" y="210" font-size="11" text-anchor="start" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">加入本地就绪表，登记操作入队</text>
+</g>
+<g class="message" data-from="W" data-to="M" data-label="Register · 移交 A 的引用" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="220" y1="298" x2="360" y2="298" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="290" y="288" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Register · 移交 A 的引用</text>
+</g>
+<g class="message" data-from="M" data-to="M" data-label="核对并保存引用" data-line-style="solid" data-arrow-head="filled" data-self="true">
+  <polyline points="360,338 390,338 390,358 360,358" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="398" y="348" font-size="11" text-anchor="start" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">核对并保存引用</text>
+</g>
+<g class="message" data-from="M" data-to="W" data-label="Accepted" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="360" y1="408" x2="220" y2="408" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="290" y="398" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">Accepted</text>
+</g>
+<g class="message" data-from="W" data-to="U" data-label="从 A 发送首包" data-line-style="solid" data-arrow-head="filled" data-self="false">
+  <line x1="220" y1="472" x2="500" y2="472" stroke="var(--_line)" stroke-width="1" marker-end="url(#seq-arrow)" />
+  <text x="360" y="462" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">从 A 发送首包</text>
+</g>
+<g class="message" data-from="U" data-to="W" data-label="回复至 A" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="500" y1="512" x2="220" y2="512" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="360" y="502" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">回复至 A</text>
+</g>
+<g class="message" data-from="W" data-to="C" data-label="返回响应" data-line-style="dashed" data-arrow-head="filled" data-self="false">
+  <line x1="220" y1="552" x2="80" y2="552" stroke="var(--_line)" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#seq-arrow)" />
+  <text x="150" y="542" font-size="11" text-anchor="middle" font-weight="400" fill="var(--_text-muted)" dy="3.8499999999999996">返回响应</text>
+</g>
+<g class="actor" data-id="C" data-label="客户端" data-type="participant">
+  <rect x="40" y="30" width="80" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="80" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">客户端</text>
+</g>
+<g class="actor" data-id="W" data-label="Worker" data-type="participant">
+  <rect x="180" y="30" width="80" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="220" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">Worker</text>
+</g>
+<g class="actor" data-id="M" data-label="Master" data-type="participant">
+  <rect x="320" y="30" width="80" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="360" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">Master</text>
+</g>
+<g class="actor" data-id="U" data-label="上游" data-type="participant">
+  <rect x="460" y="30" width="80" height="40" rx="4" ry="4" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="500" y="50" font-size="13" text-anchor="middle" font-weight="500" fill="var(--_text)" dy="4.55">上游</text>
+</g>
+</svg>

@@ -1,0 +1,15 @@
+{
+  "commit": "4cab15639c7e6a7db146ab43ececf146ae574275",
+  "version": "0.1.0",
+  "date": "2027-01-02",
+  "target": "aarch64-unknown-linux-musl",
+  "kernel": "7.1.3-200.fc44.aarch64",
+  "host": "Apple M3 Pro",
+  "vcpus": 4,
+  "memory_gib": 4,
+  "profile": "release",
+  "plan": "builds/http-only.toml",
+  "udp": "tools/udp_sessions.rs",
+  "network": "loopback",
+  "manifest_sha256": "e0e2b16e9972789b08e2cbbee291268abec8401a71222d9a376c5d514c6fe173"
+}

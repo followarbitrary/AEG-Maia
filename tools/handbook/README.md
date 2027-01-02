@@ -15,7 +15,19 @@ npm --prefix tools/handbook run check
 
 在原 Markdown、构建计划或示例配置中维护内容。`tools/handbook/content.mjs` 选择章节、页面地址、选用段落和归档清单。新增文档时一并登记。图表在构建时转成 SVG，保留可查看的图定义。章节链接在生成时重写，源码引用指向项目仓库。只发布 `html/`，请勿将静态根目录设置为仓库根目录。
 
+[主配置](../../examples/maia.toml)、[HTTP 监听](../../examples/listeners/http.toml)、[HTTPS 站点](../../examples/listeners/https.toml)、[Stream](../../examples/stream.toml) 和 [ACME](../../examples/acme.toml) 的字段说明维护在 `tools/handbook/config/`。三级标题以该示例文件中的 TOML 表路径开始，下方每行依次写配置项、作用、可选值与限制、程序默认值。生成器用表路径和键名创建定位链接及搜索条目。修改示例时请同步核对可选项和内联表，完整示例由生成器直接读取。
+
+修改 [Core 模块接口](../../src/module.rs) 时，同步更新 [Module 与 Registry 的方法签名](../../docs/core-module-api.md)和 [WorkerContext 字段表](../../docs/core-worker-api.md)。`npm --prefix tools/handbook test` 会对照源码检查这两处。修改[创建模块教程](../../docs/core-new-module.md)中的代码时，可在独立的仓库副本里按步骤验证，避免将教学用的 Pulse 编入实际计划。
+
+[Worker 私有内存](../../docs/core-worker-api.md#按需借用缓冲)、[共享内存通用接口](../../docs/core-shared-api.md)、[共享容器](../../docs/core-shared-containers.md)和 [Slab](../../docs/core-shared-slab.md) 使用三列表格，每行分别填写 `类型::方法(参数)`、`返回类型` 和使用说明。前两列使用行内代码。字段写作 `类型.字段`，枚举值写作 `类型::变体`，避免字段与同名方法共用定位链接。测试会核对公开方法签名、字段类型及枚举值的索引。
+
 `build` 生成静态站点，`check` 在内存中重新生成并检查文件、链接和锚点。修改文档后应将生成结果一起交付。站点首页使用 `assets/maia.svg`，多尺寸图标来自 `assets/maia.ico`。
+
+### 维护接口索引和原文链接
+
+[QUIC 应用](../../docs/core-quic-api.md)、[控制消息](../../docs/core-ipc-api.md)、[进程状态](../../docs/core-status-api.md)和 [HTTP 接口](../../docs/http-rust-api.md)等页面启用 `methods: true` 后，接口表使用三列。首列仅放一个行内代码标识符，如 `Application::poll`、`Packet::encode(&self)` 或 `RuntimeStatus.workers`。每页的限定名称必须唯一。搜索短名称或限定名称均可定位到表格行。正文有右侧目录的页面会自动生成可在窄屏展开的本页目录。
+
+页面下方的“原文”指向仓库 `master` 上的源文件。手册测试会检查本地路径，发布前仍应核对新文件是否已纳入提交。可在仓库根目录执行 `git status --short --untracked-files=all`，检查 Markdown、配置说明、生成器和 `html/`。待对应源文件进入 `master` 后再对外发布静态目录，避免读者访问尚未发布的原文。部署包只需包含静态产物，仓库原文不依赖 HTTP 服务转发。
 
 ## 更新实测数据
 

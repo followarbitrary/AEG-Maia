@@ -1,0 +1,30 @@
+/* One setting per row, with room for long TOML paths and numeric limits. */
+#maia-handbook .m-example{margin:18px 0;scroll-margin-top:100px}
+#maia-handbook .m-example summary{padding:10px 14px;border:1px solid var(--edge);border-radius:8px;background:var(--wash);font-weight:550}
+#maia-handbook .m-example summary code{background:transparent;color:var(--text)}
+#maia-handbook .m-example pre code{max-height:58vh;overflow:auto}
+#maia-handbook .m-prose h3 code{font-size:14px}
+#maia-handbook .m-table{overflow:visible}
+#maia-handbook .m-table table,#maia-handbook .m-table tbody{display:block}
+#maia-handbook .m-table thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+#maia-handbook .m-table tr[id]{display:flex;align-items:baseline;flex-wrap:wrap;gap:5px 16px;padding:15px 18px;scroll-margin-top:104px}
+#maia-handbook .m-table tr[id]+tr{border-top:1px solid var(--edge)}
+#maia-handbook .m-table tr[id]:target{background:var(--wash);box-shadow:inset 3px 0 var(--rich)}
+#maia-handbook .m-table tr[id] td{min-width:0;max-width:100%;border:0;padding:0}
+#maia-handbook .m-table tr[id] td:first-child{margin-right:auto}
+#maia-handbook .m-table tr[id] td:first-child a{text-decoration:none}
+#maia-handbook .m-table tr[id] td:first-child a:hover{text-decoration:underline}
+#maia-handbook .m-table tr[id]:target a[data-scope]::before{content:attr(data-scope) ".";font:13px var(--mono);color:var(--soft)}
+#maia-handbook .m-table tr[id] td:first-child code{padding:0;background:none;font-size:14px;font-weight:600}
+#maia-handbook .m-table tr[id] td:nth-child(2){color:var(--ink);width:100%;order:1}
+#maia-handbook .m-table tr[id] td:nth-child(3){width:100%;order:2}
+#maia-handbook .m-table tr[id] td:nth-child(3)::before{content:"可选值"}
+#maia-handbook .m-table tr[id] td:last-child::before{content:"默认值"}
+#maia-handbook .m-table tr[id] td::before{font-size:13px;color:var(--soft);margin-right:9px}
+#maia-handbook .m-table tr[id] td:last-child code{color:var(--green);background:var(--wash)}
+@container maia (max-width:600px){
+  #maia-handbook .m-table tr[id]{padding:13px;gap:6px 10px}
+  #maia-handbook .m-table tr[id] td{font-size:14px}
+  #maia-handbook .m-table tr[id] td:first-child{width:100%}
+  #maia-handbook .m-table tr[id] td:last-child{order:3}
+}

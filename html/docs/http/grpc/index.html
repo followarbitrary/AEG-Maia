@@ -7,9 +7,9 @@
 <title>gRPC 反向代理 · AEG Maia 使用手册</title>
 <link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
 <link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
-<link rel="stylesheet" href="../../../docs/_static/site.css?v=7cdaec05b99b">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=d8ecd41329eb">
 
-<script defer src="../../../docs/_static/site.js?v=2a27a64611d5" data-search-index="../../../docs/_static/search.js?v=be48605d94bb"></script>
+<script defer src="../../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../../docs/_static/search.js?v=17e919bf09dc"></script>
 
 </head>
 <body id="top">
@@ -43,43 +43,43 @@
     <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
     <nav class="m-nav" aria-label="主导航">
     <a href="../../../">文档首页</a>
-    <a href="../../../docs/start/">快速开始</a><a href="../../../docs/config/">配置参考</a><a href="../../../docs/reports/">性能报告</a>
+    <a href="../../../docs/start/index.html">快速开始</a><a href="../../../docs/config/index.html">配置参考</a><a href="../../../docs/reports/index.html">性能报告</a>
     </nav>
     <div class="m-tools">
       <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
       <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
       <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
       <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
-      <noscript><a href="../../../docs/">文档目录</a></noscript>
+      <noscript><a href="../../../docs/index.html">文档目录</a></noscript>
     </div>
   </div>
-  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
-<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
-<a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
-<a href="../../../docs/http/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
-<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
-<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
-<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
-<a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
-<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/index.html" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
   <div class="m-popsearch" hidden>
     <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
     <div class="m-results" aria-live="polite"></div>
   </div>
 </header>
 <main><div class="m-shell m-reader m-wide">
-  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
-<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
-<h3>架构与模块</h3><a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
-<a href="../../../docs/http/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a><div class="m-sub"><a href="../../../docs/http/">快速开始与最小配置</a><a href="../../../docs/http/architecture/">架构、请求与换代</a><a href="../../../docs/http/sites/">监听与虚拟主机</a><a href="../../../docs/http/http2/">HTTP/1 与 HTTP/2</a><a href="../../../docs/http/http3/">HTTP/3 与连接迁移</a><a href="../../../docs/http/quic/">QUIC 多 Worker 分流</a><a href="../../../docs/http/routes/">路由与响应头</a><a href="../../../docs/http/limits/">限额、超时与容量</a><a href="../../../docs/http/access/">可信代理与访问日志</a><a href="../../../docs/http/proxy-protocol/">PROXY protocol</a><a href="../../../docs/http/phases/">九阶段执行引擎</a><a href="../../../docs/http/pipeline/">阶段扩展与排空</a><a href="../../../docs/http/handler/">Handler 与流式传输</a><a href="../../../docs/http/compression/">压缩与预压缩</a><a href="../../../docs/http/cache/">路由响应缓存</a><a href="../../../docs/http/static/">静态文件服务</a><a href="../../../docs/http/fastcgi/">FastCGI 与 PHP-FPM</a><a href="../../../docs/http/proxy/">反向代理</a><a href="../../../docs/http/upstreams/">上游组与健康检查</a><a href="../../../docs/http/upstream-tls/">上游 TLS 与转发</a><a href="../../../docs/http/grpc/" aria-current="page">gRPC 反向代理</a><a href="../../../docs/http/pool/">上游超时与连接池</a><a href="../../../docs/http/websocket/">WebSocket 服务与代理</a><a href="../../../docs/http/verify/">验证与排查</a></div>
-<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
-<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
-<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
-<h3>运维与验证</h3><a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
-<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/index.html" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a><div class="m-sub"><a href="../../../docs/http/index.html">快速开始与最小配置</a><a href="../../../docs/http/architecture/index.html">架构、请求与换代</a><a href="../../../docs/http/sites/index.html">监听与虚拟主机</a><a href="../../../docs/http/http2/index.html">HTTP/1 与 HTTP/2</a><a href="../../../docs/http/http3/index.html">HTTP/3 与连接迁移</a><a href="../../../docs/http/quic/index.html">QUIC 多 Worker 分流</a><a href="../../../docs/http/routes/index.html">路由与响应头</a><a href="../../../docs/http/limits/index.html">限额、超时与容量</a><a href="../../../docs/http/access/index.html">可信代理与访问日志</a><a href="../../../docs/http/proxy-protocol/index.html">PROXY protocol</a><a href="../../../docs/http/phases/index.html">九阶段执行引擎</a><a href="../../../docs/http/pipeline/index.html">阶段扩展与排空</a><a href="../../../docs/http/handler/index.html">Handler 与流式传输</a><a href="../../../docs/http/rust-api/index.html">HTTP Rust 接口速查</a><a href="../../../docs/http/compression/index.html">压缩与预压缩</a><a href="../../../docs/http/cache/index.html">路由响应缓存</a><a href="../../../docs/http/static/index.html">静态文件服务</a><a href="../../../docs/http/fastcgi/index.html">FastCGI 与 PHP-FPM</a><a href="../../../docs/http/proxy/index.html">反向代理</a><a href="../../../docs/http/upstreams/index.html">上游组与健康检查</a><a href="../../../docs/http/upstream-tls/index.html">上游 TLS 与转发</a><a href="../../../docs/http/grpc/index.html" aria-current="page">gRPC 反向代理</a><a href="../../../docs/http/pool/index.html">上游超时与连接池</a><a href="../../../docs/http/websocket/index.html">WebSocket 服务与代理</a><a href="../../../docs/http/verify/index.html">验证与排查</a></div>
+<a href="../../../docs/stream/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
   <div class="m-article">
-    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/http/">HTTP 服务</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>gRPC 反向代理</span></nav>
-    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/http/">快速开始与最小配置</a><a href="../../../docs/http/architecture/">架构、请求与换代</a><a href="../../../docs/http/sites/">监听与虚拟主机</a><a href="../../../docs/http/http2/">HTTP/1 与 HTTP/2</a><a href="../../../docs/http/http3/">HTTP/3 与连接迁移</a><a href="../../../docs/http/quic/">QUIC 多 Worker 分流</a><a href="../../../docs/http/routes/">路由与响应头</a><a href="../../../docs/http/limits/">限额、超时与容量</a><a href="../../../docs/http/access/">可信代理与访问日志</a><a href="../../../docs/http/proxy-protocol/">PROXY protocol</a><a href="../../../docs/http/phases/">九阶段执行引擎</a><a href="../../../docs/http/pipeline/">阶段扩展与排空</a><a href="../../../docs/http/handler/">Handler 与流式传输</a><a href="../../../docs/http/compression/">压缩与预压缩</a><a href="../../../docs/http/cache/">路由响应缓存</a><a href="../../../docs/http/static/">静态文件服务</a><a href="../../../docs/http/fastcgi/">FastCGI 与 PHP-FPM</a><a href="../../../docs/http/proxy/">反向代理</a><a href="../../../docs/http/upstreams/">上游组与健康检查</a><a href="../../../docs/http/upstream-tls/">上游 TLS 与转发</a><a href="../../../docs/http/grpc/" aria-current="page">gRPC 反向代理</a><a href="../../../docs/http/pool/">上游超时与连接池</a><a href="../../../docs/http/websocket/">WebSocket 服务与代理</a><a href="../../../docs/http/verify/">验证与排查</a></details>
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/index.html">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/http/index.html">HTTP 服务</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>gRPC 反向代理</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/http/index.html">快速开始与最小配置</a><a href="../../../docs/http/architecture/index.html">架构、请求与换代</a><a href="../../../docs/http/sites/index.html">监听与虚拟主机</a><a href="../../../docs/http/http2/index.html">HTTP/1 与 HTTP/2</a><a href="../../../docs/http/http3/index.html">HTTP/3 与连接迁移</a><a href="../../../docs/http/quic/index.html">QUIC 多 Worker 分流</a><a href="../../../docs/http/routes/index.html">路由与响应头</a><a href="../../../docs/http/limits/index.html">限额、超时与容量</a><a href="../../../docs/http/access/index.html">可信代理与访问日志</a><a href="../../../docs/http/proxy-protocol/index.html">PROXY protocol</a><a href="../../../docs/http/phases/index.html">九阶段执行引擎</a><a href="../../../docs/http/pipeline/index.html">阶段扩展与排空</a><a href="../../../docs/http/handler/index.html">Handler 与流式传输</a><a href="../../../docs/http/rust-api/index.html">HTTP Rust 接口速查</a><a href="../../../docs/http/compression/index.html">压缩与预压缩</a><a href="../../../docs/http/cache/index.html">路由响应缓存</a><a href="../../../docs/http/static/index.html">静态文件服务</a><a href="../../../docs/http/fastcgi/index.html">FastCGI 与 PHP-FPM</a><a href="../../../docs/http/proxy/index.html">反向代理</a><a href="../../../docs/http/upstreams/index.html">上游组与健康检查</a><a href="../../../docs/http/upstream-tls/index.html">上游 TLS 与转发</a><a href="../../../docs/http/grpc/index.html" aria-current="page">gRPC 反向代理</a><a href="../../../docs/http/pool/index.html">上游超时与连接池</a><a href="../../../docs/http/websocket/index.html">WebSocket 服务与代理</a><a href="../../../docs/http/verify/index.html">验证与排查</a></details>
     <article data-page="http" class="m-prose"><h1 id="grpc-反向代理">gRPC 反向代理</h1>
 <p>原生 <a href="https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md">gRPC over HTTP/2</a> 使用普通 POST 代理路由。将入站和上游都设为 HTTP/2，即可转发一元调用、客户端流、服务端流和双向流。下面的明文配置将 <code>/maia.test.Echo/Chat</code> 等方法转发给本机 50051 端口的服务。</p>
 <pre data-lang="toml"><code><span class="hljs-section">[modules.http]</span>
@@ -93,19 +93,19 @@
 <span class="hljs-attr">proxy_pass</span> = <span class="hljs-string">&quot;http://127.0.0.1:50051&quot;</span>
 <span class="hljs-attr">proxy_http_version</span> = <span class="hljs-string">&quot;v2&quot;</span></code></pre>
 <ul>
-<li>将路径替换为实际的 <code>/包名.服务名/</code>。明文使用 h2c 直接连接。启用入站 TLS 时，在该监听中设置 <code>tls = true</code> 并配置 <code>[modules.http.tls]</code>。加密上游使用 <code>https://</code> 和<a href="../../../docs/http/upstream-tls/#上游-tls">上游 TLS</a> 设置，双方各自通过 ALPN 协商 <code>h2</code>。</li>
+<li>将路径替换为实际的 <code>/包名.服务名/</code>。明文使用 h2c 直接连接。启用入站 TLS 时，在该监听中设置 <code>tls = true</code> 并配置 <code>[modules.http.tls]</code>。加密上游使用 <code>https://</code> 和<a href="../../../docs/http/upstream-tls/index.html#上游-tls">上游 TLS</a> 设置，双方各自通过 ALPN 协商 <code>h2</code>。</li>
 <li>Maia 为上游生成 <code>te: trailers</code>，透传 gRPC 消息、<code>grpc-timeout</code>、消息压缩设置和二进制元数据。上游的 <code>grpc-status</code>、<code>grpc-message</code> 和其他尾部字段随流结束交付。仅含最终头部的 Trailers-Only 响应也可转发。代理自身的连接和超时错误仍按 HTTP 状态或流重置处理。</li>
-<li><code>max_body_bytes</code> 限制<strong>整条 RPC 的请求体</strong>，包括消息帧头，默认 64 KiB。示例提高到 4 MiB。长连接还需按最长通话时间和消息间隔配置 <code>body_timeout_ms</code>、<code>write_timeout_ms</code> 和 <a href="../../../docs/http/pool/#上游响应超时"><code>proxy_response_timeout_ms</code></a>。代理不解析 Protobuf 消息，也不做 gRPC-Web 转码。</li>
-<li>Linux 上可用 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/tests/common/grpc_proxy.py">grpcio 互操作测试</a> 验证明文和双端 TLS，运行方式见<a href="../../../docs/dev/tests/#验证">验证</a>。</li>
+<li><code>max_body_bytes</code> 限制<strong>整条 RPC 的请求体</strong>，包括消息帧头，默认 64 KiB。示例提高到 4 MiB。长连接还需按最长通话时间和消息间隔配置 <code>body_timeout_ms</code>、<code>write_timeout_ms</code> 和 <a href="../../../docs/http/pool/index.html#上游响应超时"><code>proxy_response_timeout_ms</code></a>。代理不解析 Protobuf 消息，也不做 gRPC-Web 转码。</li>
+<li>Linux 上可用 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/tests/common/grpc_proxy.py">grpcio 互操作测试</a> 验证明文和双端 TLS，运行方式见<a href="../../../docs/dev/tests/index.html#验证">验证</a>。</li>
 </ul>
 </article>
     <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/README.md">modules/http/README.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
-    <a href="../../../docs/http/upstream-tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>上游 TLS 与转发</a>
-    <a href="../../../docs/http/pool/">上游超时与连接池<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+    <a href="../../../docs/http/upstream-tls/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>上游 TLS 与转发</a>
+    <a href="../../../docs/http/pool/index.html">上游超时与连接池<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
   </div>
 
 </div></main>
-<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/">MITNC-1.0</a></span>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/index.html">MITNC-1.0</a></span>
 <a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
 </div>
 </body>

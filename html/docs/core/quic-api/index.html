@@ -1,0 +1,826 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>QUIC 应用与客户端接口 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=d8ecd41329eb">
+
+<script defer src="../../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../../docs/_static/search.js?v=17e919bf09dc"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/index.html">快速开始</a><a href="../../../docs/config/index.html">配置参考</a><a href="../../../docs/reports/index.html">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/index.html">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/index.html" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/index.html" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a><div class="m-sub"><a href="../../../docs/core/index.html">架构与启动</a><a href="../../../docs/core/new-module/index.html">从零创建业务模块</a><a href="../../../docs/core/module-api/index.html">Module 与 Registry 接口</a><a href="../../../docs/core/worker-api/index.html">WorkerContext 与运行时服务</a><a href="../../../docs/core/status-api/index.html">进程状态与配置类型</a><a href="../../../docs/core/network-api/index.html">Core 网络接口</a><a href="../../../docs/core/quic-api/index.html" aria-current="page">QUIC 应用与客户端接口</a><a href="../../../docs/core/workers/index.html">模块与事件循环</a><a href="../../../docs/core/listeners/index.html">监听、连接与解析</a><a href="../../../docs/core/timer/index.html">定时器接口</a><a href="../../../docs/core/timer-runtime/index.html">定时器调度</a><a href="../../../docs/core/ipc/index.html">IPC 与内存</a><a href="../../../docs/core/ipc-api/index.html">控制消息与 Linux 平台接口</a><a href="../../../docs/core/shared-memory/index.html">跨代共享内存</a><a href="../../../docs/core/shared-api/index.html">共享内存通用接口</a><a href="../../../docs/core/shared-containers/index.html">共享内存容器</a><a href="../../../docs/core/shared-slab/index.html">Slab 与动态分配接口</a><a href="../../../docs/core/protocols/index.html">Core 与业务协议</a></div>
+<a href="../../../docs/http/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/index.html">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/core/index.html">Core 运行时</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>QUIC 应用与客户端接口</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/core/index.html">架构与启动</a><a href="../../../docs/core/new-module/index.html">从零创建业务模块</a><a href="../../../docs/core/module-api/index.html">Module 与 Registry 接口</a><a href="../../../docs/core/worker-api/index.html">WorkerContext 与运行时服务</a><a href="../../../docs/core/status-api/index.html">进程状态与配置类型</a><a href="../../../docs/core/network-api/index.html">Core 网络接口</a><a href="../../../docs/core/quic-api/index.html" aria-current="page">QUIC 应用与客户端接口</a><a href="../../../docs/core/workers/index.html">模块与事件循环</a><a href="../../../docs/core/listeners/index.html">监听、连接与解析</a><a href="../../../docs/core/timer/index.html">定时器接口</a><a href="../../../docs/core/timer-runtime/index.html">定时器调度</a><a href="../../../docs/core/ipc/index.html">IPC 与内存</a><a href="../../../docs/core/ipc-api/index.html">控制消息与 Linux 平台接口</a><a href="../../../docs/core/shared-memory/index.html">跨代共享内存</a><a href="../../../docs/core/shared-api/index.html">共享内存通用接口</a><a href="../../../docs/core/shared-containers/index.html">共享内存容器</a><a href="../../../docs/core/shared-slab/index.html">Slab 与动态分配接口</a><a href="../../../docs/core/protocols/index.html">Core 与业务协议</a></details>
+    <article data-page="core" class="m-prose"><h1>QUIC 应用与客户端接口</h1><details class="m-page-nav"><summary>本页目录</summary><nav aria-label="本页导航"><a href="#最小双向流示例">最小双向流示例</a><a href="#服务端限制与调度">服务端限制与调度</a><a href="#连接状态与预算">连接状态与预算</a><a href="#双向流的接纳与取消">双向流的接纳与取消</a><a href="#读写调度与续跑">读写调度与续跑</a><a href="#单向流与连接级状态">单向流与连接级状态</a><a href="#错误码与排空">错误码与排空</a><a href="#出站-quic">出站 QUIC</a></nav></details><p>业务模块在 <a href="../../../docs/core/network-api/index.html#服务端接入顺序">网络接口页</a> 声明 UDP 监听和 TLS 上下文，在 Worker 内实现 <code>aeg_maia::net::quic::Application</code>。Core 管理握手、可靠传输、流量控制和重传。应用负责请求边界、处理进度、缓冲预算和错误码。</p>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>开发任务</th>
+<th>入口</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>首次实现协议</td>
+<td>从<a href="#最小双向流示例">最小双向流示例</a>开始，实现三个必选方法。</td>
+</tr>
+<tr>
+<td>增加并发限制、取消或超时</td>
+<td>先区分<a href="#服务端限制与调度">服务端限制</a>，再看<a href="#双向流的接纳与取消">双向流</a>和<a href="#读写调度与续跑">读写调度</a>。</td>
+</tr>
+<tr>
+<td>扩展控制流和换代逻辑</td>
+<td>参见<a href="#单向流与连接级状态">单向流</a>和<a href="#错误码与排空">排空</a>。</td>
+</tr>
+<tr>
+<td>主动连接上游</td>
+<td>启用 <code>quic-client</code>，按<a href="#出站-quic">出站 QUIC</a>的步骤驱动连接。</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="最小双向流示例">最小双向流示例</h2>
+<p>这个示例协议让每个客户端双向流上传一段字节，以 FIN 表示输入结束。服务端逐片计数，最后返回一个 8 字节的大端整数并结束发送。事件中记录流 ID 和计数，便于观察请求处理。此事件只表示应用已生成回答，对端确认由传输层处理。</p>
+<pre data-lang="rust"><code><span class="hljs-keyword">use</span> aeg_maia::net::quic::{Action, Application, Budget, Context, Input, Output};
+<span class="hljs-keyword">use</span> std::time::Instant;
+
+<span class="hljs-keyword">struct</span> <span class="hljs-title class_">CountBytes</span>;
+<span class="hljs-keyword">struct</span> <span class="hljs-title class_">Limit</span>;
+
+<span class="hljs-keyword">impl</span> <span class="hljs-title class_">Budget</span> <span class="hljs-keyword">for</span> <span class="hljs-title class_">Limit</span> {
+    <span class="hljs-keyword">fn</span> <span class="hljs-title function_">buffer_limit</span>(&amp;<span class="hljs-keyword">self</span>) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">usize</span> {
+        <span class="hljs-number">1</span> &lt;&lt; <span class="hljs-number">20</span>
+    }
+
+    <span class="hljs-keyword">fn</span> <span class="hljs-title function_">retain</span>(&amp;<span class="hljs-keyword">mut</span> <span class="hljs-keyword">self</span>, bytes: <span class="hljs-type">usize</span>) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">bool</span> {
+        bytes &lt;= <span class="hljs-keyword">self</span>.<span class="hljs-title function_ invoke__">buffer_limit</span>()
+    }
+}
+
+<span class="hljs-keyword">impl</span> <span class="hljs-title class_">Application</span> <span class="hljs-keyword">for</span> <span class="hljs-title class_">CountBytes</span> {
+    <span class="hljs-keyword">type</span> <span class="hljs-title class_">Budget</span> = Limit;
+    <span class="hljs-keyword">type</span> <span class="hljs-title class_">Session</span> = ();
+    <span class="hljs-keyword">type</span> <span class="hljs-title class_">Uni</span> = ();
+    <span class="hljs-keyword">type</span> <span class="hljs-title class_">Bidi</span> = (<span class="hljs-type">u64</span>, <span class="hljs-type">u64</span>);
+    <span class="hljs-keyword">type</span> <span class="hljs-title class_">Event</span> = (<span class="hljs-type">u64</span>, <span class="hljs-type">u64</span>);
+
+    <span class="hljs-keyword">fn</span> <span class="hljs-title function_">open</span>(&amp;<span class="hljs-keyword">self</span>, _: &amp;Limit, id: <span class="hljs-type">u64</span>, _: Instant) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Option</span>&lt;<span class="hljs-keyword">Self</span>::Bidi&gt; {
+        <span class="hljs-title function_ invoke__">Some</span>((id, <span class="hljs-number">0</span>))
+    }
+
+    <span class="hljs-keyword">fn</span> <span class="hljs-title function_">wants_write</span>(_: &amp;<span class="hljs-keyword">Self</span>::Bidi) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">bool</span> {
+        <span class="hljs-literal">false</span>
+    }
+
+    <span class="hljs-keyword">fn</span> <span class="hljs-title function_">poll</span>(
+        _: &amp;<span class="hljs-keyword">mut</span> <span class="hljs-keyword">Self</span>::Session,
+        stream: &amp;<span class="hljs-keyword">mut</span> <span class="hljs-keyword">Self</span>::Bidi,
+        input: &amp;<span class="hljs-keyword">mut</span> Input&lt;<span class="hljs-symbol">&#x27;_</span>&gt;,
+        output: &amp;<span class="hljs-keyword">mut</span> Output,
+        ctx: &amp;<span class="hljs-keyword">mut</span> Context&lt;<span class="hljs-symbol">&#x27;_</span>, <span class="hljs-keyword">Self</span>&gt;,
+    ) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;Action, <span class="hljs-type">u64</span>&gt; {
+        <span class="hljs-keyword">let</span> <span class="hljs-variable">n</span> = input.<span class="hljs-title function_ invoke__">available</span>().<span class="hljs-title function_ invoke__">len</span>();
+        stream.<span class="hljs-number">1</span> += n <span class="hljs-keyword">as</span> <span class="hljs-type">u64</span>;
+        input.<span class="hljs-title function_ invoke__">consume</span>(n);
+        <span class="hljs-keyword">if</span> input.<span class="hljs-title function_ invoke__">finished</span>() &amp;&amp; !output.finish {
+            output.data.<span class="hljs-title function_ invoke__">extend</span>(stream.<span class="hljs-number">1</span>.<span class="hljs-title function_ invoke__">to_be_bytes</span>());
+            output.finish = <span class="hljs-literal">true</span>;
+            ctx.events.<span class="hljs-title function_ invoke__">push</span>(*stream);
+        }
+        <span class="hljs-title function_ invoke__">Ok</span>(Action::Continue)
+    }
+}</code></pre>
+<p>把 <code>CountBytes</code> 传给 <code>quic_server_with_context</code>，为此协议配置独立 ALPN，客户端选用同一标识。示例用 <code>server.tick(|_| Some(Limit))</code> 为每个连接单独限制传输缓冲，应用没有额外的待写数据源，所以 <code>wants_write</code> 返回 <code>false</code>。要限制整个 Worker 的内存，需让所有 <code>Limit</code> 实例从同一额度池申请和归还字节。流 ID 仅在本连接内唯一，多连接统计可在 <code>Budget</code> 中保存业务连接编号，创建流时复制到 <code>Bidi</code>。</p>
+<p>完整的套接字互通示例见 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/quic/wire_tests/outbound.rs">StreamingEcho</a>，有多个控制流的实现见 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/v3/mod.rs">HTTP/3</a>。下表按调用顺序列出<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/quic/application.rs">接口定义</a>，参数列省略了方法的接收者及类型标注。</p>
+<h2 id="服务端限制与调度">服务端限制与调度</h2>
+<h3 id="连接流和超时">连接、流和超时</h3>
+<p><code>quic::Config</code> 作用于一个 Worker 内同一服务管理的监听。模块填写以下字段，时间单位为毫秒。具体判定见<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/quic/connection.rs">连接定时器</a>和<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/quic/flows.rs">流调度</a>。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>字段或回调</th>
+<th>类型或返回值</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="Config.max_connections">
+<td><a href="#Config.max_connections" title="Config.max_connections"><code>Config.max_connections</code></a></td>
+<td><code>usize</code></td>
+<td>此服务可保留的连接上限，握手中的连接也占用名额。多个流共用一个连接。</td>
+</tr>
+<tr class="m-member" id="Config.handshake_timeout_ms">
+<td><a href="#Config.handshake_timeout_ms" title="Config.handshake_timeout_ms"><code>Config.handshake_timeout_ms</code></a></td>
+<td><code>u64</code></td>
+<td>从建立连接状态开始限制握手时间。使用已准备的 TLS 上下文时由上下文提供。</td>
+</tr>
+<tr class="m-member" id="Config.idle_timeout_ms">
+<td><a href="#Config.idle_timeout_ms" title="Config.idle_timeout_ms"><code>Config.idle_timeout_ms</code></a></td>
+<td><code>u64</code></td>
+<td>首次接纳请求前和处理双向流时使用的传输空闲时间。</td>
+</tr>
+<tr class="m-member" id="Config.keep_alive_timeout_ms">
+<td><a href="#Config.keep_alive_timeout_ms" title="Config.keep_alive_timeout_ms"><code>Config.keep_alive_timeout_ms</code></a></td>
+<td><code>u64</code></td>
+<td>已接纳过双向流且所有双向流都已结束时使用的空闲时间。传输空闲时间还受对端通告和丢包恢复所需最短时间影响。</td>
+</tr>
+<tr class="m-member" id="Config.drain_timeout_ms">
+<td><a href="#Config.drain_timeout_ms" title="Config.drain_timeout_ms"><code>Config.drain_timeout_ms</code></a></td>
+<td><code>u64</code></td>
+<td>限制 QUIC 连接排空时间。要为仍在处理的流留出完成期限。</td>
+</tr>
+<tr class="m-member" id="Config.max_bidi_total">
+<td><a href="#Config.max_bidi_total" title="Config.max_bidi_total"><code>Config.max_bidi_total</code></a></td>
+<td><code>usize</code></td>
+<td>单条连接累计接纳的双向流数。0 表示不限，达到非零上限后开始排空。</td>
+</tr>
+<tr id="Application::max_concurrent_bidi_streams">
+<td><a href="#Application::max_concurrent_bidi_streams" title="Application::max_concurrent_bidi_streams"><code>Application::max_concurrent_bidi_streams()</code></a></td>
+<td><code>usize</code></td>
+<td><strong>同时</strong>开放的对端双向流上限，每连接读取一次。范围 1 至 1024，默认 128。超界会导致连接建立失败。</td>
+</tr>
+</tbody>
+</table></div>
+<p>例如，同时上限为 8、累计上限为 100 时，先前完成的流腾出并发名额，累计计数仍然保留。接纳第 100 条流后停止接纳新流，已接纳的流继续执行。并发默认值和上界分别由 <code>DEFAULT_CONCURRENT_BIDI_STREAMS</code>、<code>MAX_CONCURRENT_BIDI_STREAMS</code> 定义。</p>
+<h3 id="在-worker-中驱动服务">在 Worker 中驱动服务</h3>
+<p>以下接口来自 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/quic/mod.rs">quic::Server 与 Connector</a>。<code>A</code> 表示应用类型。传入 <code>Arc&lt;rustls::ServerConfig&gt;</code> 时必须配置 TLS 1.3 和所需 ALPN。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>调用</th>
+<th>返回值</th>
+<th>使用时机</th>
+</tr>
+</thead>
+<tbody>
+<tr id="Connector::quic_server_with_context">
+<td><a href="#Connector::quic_server_with_context" title="Connector::quic_server_with_context"><code>Connector::quic_server_with_context(module, config, tls, app, timers)</code></a></td>
+<td><code>Server&lt;A&gt;</code></td>
+<td>整个模块的本地 UDP 监听都属于同一服务时，传入 <code>&amp;QuicTlsContext</code>。</td>
+</tr>
+<tr id="Connector::quic_server">
+<td><a href="#Connector::quic_server" title="Connector::quic_server"><code>Connector::quic_server(module, config, tls, app, timers)</code></a></td>
+<td><code>Server&lt;A&gt;</code></td>
+<td>同样收集该模块的全部 UDP 监听，直接传入服务端配置并自行设置握手时限。</td>
+</tr>
+<tr id="Server::new">
+<td><a href="#Server::new" title="Server::new"><code>Server::new(config, tls, app, sockets, timers)</code></a></td>
+<td><code>Server&lt;A&gt;</code></td>
+<td>混合协议或多证书时，显式提供该服务的 <code>Vec&lt;DatagramSocket&gt;</code>。没有本地队列也能创建。</td>
+</tr>
+<tr id="Server::tick">
+<td><a href="#Server::tick" title="Server::tick"><code>Server::tick(admit)</code></a></td>
+<td><code>Result&lt;Vec&lt;A::Event&gt;, String&gt;</code></td>
+<td>处理有限一批报文和就绪事件。新连接调用 <code>admit(peer: SocketAddr)</code>，返回 <code>Some(budget)</code> 接纳，<code>None</code> 丢弃本次尝试。</td>
+</tr>
+<tr id="Server::tick_with_batch">
+<td><a href="#Server::tick_with_batch" title="Server::tick_with_batch"><code>Server::tick_with_batch(batch, admit)</code></a></td>
+<td><code>Result&lt;Vec&lt;A::Event&gt;, String&gt;</code></td>
+<td>顺序驱动多个服务时，将同一个 <code>&amp;mut ReceiveBatch</code> 依次传入。可用 <code>ReceiveBatch::default()</code> 初始化。</td>
+</tr>
+<tr id="Server::has_pending_work">
+<td><a href="#Server::has_pending_work" title="Server::has_pending_work"><code>Server::has_pending_work()</code></a></td>
+<td><code>bool</code></td>
+<td>为真时由模块安排下轮执行。</td>
+</tr>
+<tr id="Server::take_capacity_rejections">
+<td><a href="#Server::take_capacity_rejections" title="Server::take_capacity_rejections"><code>Server::take_capacity_rejections()</code></a></td>
+<td><code>u64</code></td>
+<td>读取并清零因本地上限或准入拒绝而丢弃的 Initial 尝试次数。重试会重复计数。</td>
+</tr>
+<tr id="Server::connection_count">
+<td><a href="#Server::connection_count" title="Server::connection_count"><code>Server::connection_count()</code></a></td>
+<td><code>usize</code></td>
+<td>当前服务的活连接数，包含等待握手的连接。</td>
+</tr>
+<tr id="Server::quiesce">
+<td><a href="#Server::quiesce" title="Server::quiesce"><code>Server::quiesce()</code></a></td>
+<td><code>()</code></td>
+<td>停止接纳并通知存量连接排空。随后仍需驱动 <code>tick</code>。</td>
+</tr>
+<tr id="Server::is_drained">
+<td><a href="#Server::is_drained" title="Server::is_drained"><code>Server::is_drained()</code></a></td>
+<td><code>bool</code></td>
+<td>连接已清空且无需继续转交旧代报文时返回真。</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="连接状态与预算">连接状态与预算</h2>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>关联类型或调用</th>
+<th>类型约束或返回值</th>
+<th>何时使用</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="Application::Session">
+<td><a href="#Application::Session" title="Application::Session"><code>Application::Session</code></a></td>
+<td><code>Default</code></td>
+<td>每连接一份。TLS 认证后的各条流共享该状态。</td>
+</tr>
+<tr class="m-member" id="Application::Uni">
+<td><a href="#Application::Uni" title="Application::Uni"><code>Application::Uni</code></a></td>
+<td><code>Default</code></td>
+<td>每条对端单向流的解析状态。</td>
+</tr>
+<tr class="m-member" id="Application::Bidi">
+<td><a href="#Application::Bidi" title="Application::Bidi"><code>Application::Bidi</code></a></td>
+<td>自定义类型</td>
+<td>每条双向流的请求、响应和业务进度。</td>
+</tr>
+<tr class="m-member" id="Application::Event">
+<td><a href="#Application::Event" title="Application::Event"><code>Application::Event</code></a></td>
+<td>自定义类型</td>
+<td>往 <code>ctx.events</code> 追加，由本轮 <code>tick</code> 返回给模块。</td>
+</tr>
+<tr class="m-member" id="Application::Budget">
+<td><a href="#Application::Budget" title="Application::Budget"><code>Application::Budget</code></a></td>
+<td><code>quic::Budget</code></td>
+<td>连接的准入凭据和缓冲配额。连接释放时一并释放。</td>
+</tr>
+<tr id="Budget::buffer_limit">
+<td><a href="#Budget::buffer_limit" title="Budget::buffer_limit"><code>Budget::buffer_limit()</code></a></td>
+<td><code>usize</code></td>
+<td>必须实现。返回含本连接现有占用在内的可用总字节数。</td>
+</tr>
+<tr id="Budget::retain">
+<td><a href="#Budget::retain" title="Budget::retain"><code>Budget::retain(bytes)</code></a></td>
+<td><code>bool</code></td>
+<td>必须实现。用新的总字节数原子替换旧占用。额度不足时返回 <code>false</code> 并保持原值。</td>
+</tr>
+<tr id="Budget::validated">
+<td><a href="#Budget::validated" title="Budget::validated"><code>Budget::validated()</code></a></td>
+<td><code>()</code></td>
+<td>路径经 Handshake 报文确认后归还待验证地址配额。默认无操作。未经验证就释放的连接也要在销毁时归还额度。</td>
+</tr>
+<tr id="Application::migrate">
+<td><a href="#Application::migrate" title="Application::migrate"><code>Application::migrate(budget, peer)</code></a></td>
+<td><code>bool</code></td>
+<td>验证新路径后迁移来源配额。默认允许。拒绝迁移时须保证旧路径和旧配额可继续使用。</td>
+</tr>
+<tr id="Application::session_buffered">
+<td><a href="#Application::session_buffered" title="Application::session_buffered"><code>Application::session_buffered(session)</code></a></td>
+<td><code>usize</code></td>
+<td>报告连接级应用存储，计入待生成帧的开销，默认 0。</td>
+</tr>
+</tbody>
+</table></div>
+<p>例如，某连接已占 32 KiB，<code>retain(49152)</code> 成功时只需再扣 16 KiB。若申请失败，该连接仍占 32 KiB。减少占用时退还差额，销毁凭据时退还余量。</p>
+<h2 id="双向流的接纳与取消">双向流的接纳与取消</h2>
+<p><code>id</code> 是流 ID，<code>now</code> 是 Worker 的单调时钟 <code>Instant</code>。接纳时返回 <code>None</code> 可以只拒绝当前流。返回类型为 <code>Result&lt;_, u64&gt;</code> 的应用回调若返回 <code>Err(code)</code>，Core 会按应用错误码关闭整条连接。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>调用</th>
+<th>返回值</th>
+<th>处理约定</th>
+</tr>
+</thead>
+<tbody>
+<tr id="Application::on_stream">
+<td><a href="#Application::on_stream" title="Application::on_stream"><code>Application::on_stream(session, now)</code></a></td>
+<td><code>Result&lt;(), u64&gt;</code></td>
+<td>每条新发现的对端流一次。包括首次因重置才被发现、尚未分配业务状态就被拒绝的流。可用于计数或限流。</td>
+</tr>
+<tr id="Application::open">
+<td><a href="#Application::open" title="Application::open"><code>Application::open(budget, id, now)</code></a></td>
+<td><code>Option&lt;Self::Bidi&gt;</code></td>
+<td>必须实现。为新请求分配状态。返回 <code>None</code> 时不会调用该流的 <code>poll</code>。</td>
+</tr>
+<tr id="Application::try_open">
+<td><a href="#Application::try_open" title="Application::try_open"><code>Application::try_open(budget, id, now)</code></a></td>
+<td><code>Poll&lt;Option&lt;Self::Bidi&gt;&gt;</code></td>
+<td>默认直接返回 <code>Poll::Ready</code> 包装的 <code>open</code> 结果。仅在尚未执行任何预留时可返回 <code>Pending</code>。Core 保存输入，后续有限次重试沿用原始开始时间，最后直接调用 <code>open</code>。</td>
+</tr>
+<tr id="Application::on_reset">
+<td><a href="#Application::on_reset" title="Application::on_reset"><code>Application::on_reset(session, now)</code></a></td>
+<td><code>Result&lt;(), u64&gt;</code></td>
+<td>收到对端的 RESET_STREAM 或 STOP_SENDING 时调用。主动取消不计入。</td>
+</tr>
+<tr id="Application::abandon_bidi">
+<td><a href="#Application::abandon_bidi" title="Application::abandon_bidi"><code>Application::abandon_bidi(session, id)</code></a></td>
+<td><code>()</code></td>
+<td>双向流被拒绝或在正常完成前重置时清理关联状态。即使尚未成功创建 <code>Bidi</code> 也要能处理。</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="读写调度与续跑">读写调度与续跑</h2>
+<h3 id="驱动一条双向流">驱动一条双向流</h3>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>调用</th>
+<th>返回值</th>
+<th>处理约定</th>
+</tr>
+</thead>
+<tbody>
+<tr id="Application::poll">
+<td><a href="#Application::poll" title="Application::poll"><code>Application::poll(session, stream, input, output, ctx)</code></a></td>
+<td><code>Result&lt;Action, u64&gt;</code></td>
+<td>必须实现。处理本轮连续输入，追加输出并登记下次唤醒。三个成功动作的含义见下表。</td>
+</tr>
+<tr id="Application::wants_write">
+<td><a href="#Application::wants_write" title="Application::wants_write"><code>Application::wants_write(stream)</code></a></td>
+<td><code>bool</code></td>
+<td>必须实现。有待生成的数据时返回真，供调度器分配写额度。若得到正额度仍未输出，须自行安排唤醒或期限。</td>
+</tr>
+<tr id="Application::wants_initial_write">
+<td><a href="#Application::wants_initial_write" title="Application::wants_initial_write"><code>Application::wants_initial_write()</code></a></td>
+<td><code>bool</code></td>
+<td>默认关闭。启用后，当收到 FIN 且另有 MAX_STREAMS 更新待发时，允许在首次声明可写之前取得一次有限的写额度。</td>
+</tr>
+<tr id="Application::receive_blocked">
+<td><a href="#Application::receive_blocked" title="Application::receive_blocked"><code>Application::receive_blocked(stream)</code></a></td>
+<td><code>bool</code></td>
+<td>默认关闭。等待另一条流的输入时返回真，暂停增加本流接收额度。连接级流控独立推进。</td>
+</tr>
+<tr id="Application::take_buffered_fin">
+<td><a href="#Application::take_buffered_fin" title="Application::take_buffered_fin"><code>Application::take_buffered_fin(stream, limit)</code></a></td>
+<td><code>Option&lt;VecDeque&lt;u8&gt;&gt;</code></td>
+<td>仅在剩余内容已经全部缓冲且长度不超过 <code>limit</code> 时交出完整尾段。禁止在此读数据源或等待 I/O。默认 <code>None</code>，继续普通写调度。</td>
+</tr>
+<tr id="Application::append_buffered_fin">
+<td><a href="#Application::append_buffered_fin" title="Application::append_buffered_fin"><code>Application::append_buffered_fin(stream, data, limit)</code></a></td>
+<td><code>Result&lt;bool, u64&gt;</code></td>
+<td>在首次写出的前缀后追加完整尾段。<code>limit</code> 只计算新增字节。返回 <code>Ok(false)</code> 时保持前缀和来源不变。默认调用上一方法。</td>
+</tr>
+<tr class="m-member" id="Application::MIN_WRITE">
+<td><a href="#Application::MIN_WRITE" title="Application::MIN_WRITE"><code>Application::MIN_WRITE</code></a></td>
+<td><code>usize</code></td>
+<td>生成一个应用片段所需的最少空间，默认 1 字节。</td>
+</tr>
+<tr class="m-member" id="Application::INCREMENTAL_BIDI_INPUT">
+<td><a href="#Application::INCREMENTAL_BIDI_INPUT" title="Application::INCREMENTAL_BIDI_INPUT"><code>Application::INCREMENTAL_BIDI_INPUT</code></a></td>
+<td><code>bool</code></td>
+<td>默认 <code>false</code>。支持逐片消费输入的协议可开启，允许 Windows 共享 Winsock 队列采用较小的初始双向流接收窗口。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="输入输出和事件">输入、输出和事件</h3>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>接口</th>
+<th>类型或返回值</th>
+<th>操作</th>
+</tr>
+</thead>
+<tbody>
+<tr id="Input::new">
+<td><a href="#Input::new" title="Input::new"><code>Input::new(bytes, fin)</code></a></td>
+<td><code>Input</code></td>
+<td>包装连续片段，可用于测试应用回调。运行时由 Core 提供。</td>
+</tr>
+<tr id="Input::available">
+<td><a href="#Input::available" title="Input::available"><code>Input::available()</code></a></td>
+<td><code>&amp;[u8]</code></td>
+<td>本轮尚未消费的连续字节。空片段也可能带有 FIN。</td>
+</tr>
+<tr id="Input::consume">
+<td><a href="#Input::consume" title="Input::consume"><code>Input::consume(size)</code></a></td>
+<td><code>()</code></td>
+<td>仅推进已处理字节。不得超过 <code>available().len()</code>，否则会越界。</td>
+</tr>
+<tr id="Input::has_final_size">
+<td><a href="#Input::has_final_size" title="Input::has_final_size"><code>Input::has_final_size()</code></a></td>
+<td><code>bool</code></td>
+<td>已知结束偏移，前面仍可能缺少数据。</td>
+</tr>
+<tr id="Input::ends_stream">
+<td><a href="#Input::ends_stream" title="Input::ends_stream"><code>Input::ends_stream()</code></a></td>
+<td><code>bool</code></td>
+<td>当前连续片段的末尾就是 FIN。</td>
+</tr>
+<tr id="Input::finished">
+<td><a href="#Input::finished" title="Input::finished"><code>Input::finished()</code></a></td>
+<td><code>bool</code></td>
+<td>已到达 FIN 且连续片段已消费完。</td>
+</tr>
+<tr class="m-member" id="Output.data">
+<td><a href="#Output.data" title="Output.data"><code>Output.data</code></a></td>
+<td><code>VecDeque&lt;u8&gt;</code></td>
+<td>按协议顺序追加待发字节。已交付的部分由 Core 维护偏移和重传。</td>
+</tr>
+<tr class="m-member" id="Output::MAX_FRAME_PAYLOAD">
+<td><a href="#Output::MAX_FRAME_PAYLOAD" title="Output::MAX_FRAME_PAYLOAD"><code>Output::MAX_FRAME_PAYLOAD</code></a></td>
+<td><code>usize</code></td>
+<td>调度器在单个 STREAM 帧可放入的最大负载，当前为 1088 字节。</td>
+</tr>
+<tr id="Output::queued_capacity">
+<td><a href="#Output::queued_capacity" title="Output::queued_capacity"><code>Output::queued_capacity(len)</code></a></td>
+<td><code>usize</code></td>
+<td>估算可靠发送 <code>len</code> 字节所需的队列容量，除负载外按每 1024 字节向上取整预留 20 字节帧开销。</td>
+</tr>
+<tr class="m-member" id="Output.finish">
+<td><a href="#Output.finish" title="Output.finish"><code>Output.finish</code></a></td>
+<td><code>bool</code></td>
+<td>输出完成后设为真，Core 在队列末尾发送 FIN。</td>
+</tr>
+<tr class="m-member" id="Action::Continue">
+<td><a href="#Action::Continue" title="Action::Continue"><code>Action::Continue</code></a></td>
+<td>成功动作</td>
+<td>保留流并继续调度。</td>
+</tr>
+<tr class="m-member" id="Action::StopReceiving">
+<td><a href="#Action::StopReceiving" title="Action::StopReceiving"><code>Action::StopReceiving</code></a></td>
+<td>成功动作</td>
+<td>停止接收输入，仍发送排队中的输出。</td>
+</tr>
+<tr class="m-member" id="Action::Reset">
+<td><a href="#Action::Reset" title="Action::Reset"><code>Action::Reset</code></a></td>
+<td>成功动作</td>
+<td>终止当前流的两个方向并释放应用状态。</td>
+</tr>
+</tbody>
+</table></div>
+<p><code>Context</code> 将本次调用的预算、握手信息和调度入口交给应用。流式输出按 <code>allowance</code> 生成，实际可发送量还受拥塞和流量控制限制。服务端单轮调度上限 <code>WRITE_QUANTUM</code> 为 8 KiB。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>接口</th>
+<th>类型或返回值</th>
+<th>操作</th>
+</tr>
+</thead>
+<tbody>
+<tr id="Context::new">
+<td><a href="#Context::new" title="Context::new"><code>Context::new(app, tls, events, now, waker, deadline)</code></a></td>
+<td><code>Context</code></td>
+<td>构造一轮调用，初始写额度为零。实际运行中由调度器在回调前分配额度。</td>
+</tr>
+<tr class="m-member" id="Context.app">
+<td><a href="#Context.app" title="Context.app"><code>Context.app</code></a></td>
+<td><code>&amp;A</code></td>
+<td>读取当前应用配置。</td>
+</tr>
+<tr class="m-member" id="Context.tls">
+<td><a href="#Context.tls" title="Context.tls"><code>Context.tls</code></a></td>
+<td><code>&amp;Arc&lt;TlsHandshakeInfo&gt;</code></td>
+<td>读取此连接的握手快照，包括 SNI 和 ALPN。</td>
+</tr>
+<tr class="m-member" id="Context.now">
+<td><a href="#Context.now" title="Context.now"><code>Context.now</code></a></td>
+<td><code>Instant</code></td>
+<td>以本轮时间核对协议期限。</td>
+</tr>
+<tr class="m-member" id="Context.allowance">
+<td><a href="#Context.allowance" title="Context.allowance"><code>Context.allowance</code></a></td>
+<td><code>usize</code></td>
+<td>下一批生成数据的建议上限。为零时仍可解析、检查期限和生成有界的回复头。</td>
+</tr>
+<tr class="m-member" id="Context.reply_credit">
+<td><a href="#Context.reply_credit" title="Context.reply_credit"><code>Context.reply_credit</code></a></td>
+<td><code>usize</code></td>
+<td>已缓冲回复在本轮可使用的流和连接额度，使用它仍须另行核算内存。</td>
+</tr>
+<tr class="m-member" id="Context.events">
+<td><a href="#Context.events" title="Context.events"><code>Context.events</code></a></td>
+<td><code>&amp;mut Vec&lt;A::Event&gt;</code></td>
+<td>追加要交付给 Worker 的事件。</td>
+</tr>
+<tr class="m-member" id="Context.waker">
+<td><a href="#Context.waker" title="Context.waker"><code>Context.waker</code></a></td>
+<td><code>&amp;Waker</code></td>
+<td>可以克隆。异步结果就绪后唤醒对应流。</td>
+</tr>
+<tr id="Context::wake_at">
+<td><a href="#Context::wake_at" title="Context::wake_at"><code>Context::wake_at(at)</code></a></td>
+<td><code>()</code></td>
+<td>设置绝对期限，同轮多次调用取最早值。下一轮仍要等待时重新登记。</td>
+</tr>
+</tbody>
+</table></div>
+<p>协议如使用 QUIC 变长整数，<code>quic::varint(&amp;mut input)</code> 成功时返回 <code>Some(u64)</code> 并推进切片，输入不完整时返回 <code>None</code> 且保留切片。该函数接受非最短编码。需要最短编码的字段由协议层另行校验。<code>quic::put(n, &amp;mut vec)</code> 写出最短编码，传入的数必须小于 <code>1 &lt;&lt; 62</code>。参见<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/quic/packet.rs">编码实现</a>。</p>
+<h2 id="单向流与连接级状态">单向流与连接级状态</h2>
+<h3 id="发送服务端控制流">发送服务端控制流</h3>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>调用或常量</th>
+<th>返回值或类型</th>
+<th>处理约定</th>
+</tr>
+</thead>
+<tbody>
+<tr id="Application::start">
+<td><a href="#Application::start" title="Application::start"><code>Application::start(session)</code></a></td>
+<td><code>Option&lt;Vec&lt;u8&gt;&gt;</code></td>
+<td>返回 <code>Some(bytes)</code> 创建首条服务端单向流，ID 为 3。默认 <code>None</code>，此时也不会创建额外的单向流。</td>
+</tr>
+<tr class="m-member" id="Application::EXTRA_UNI_STREAMS">
+<td><a href="#Application::EXTRA_UNI_STREAMS" title="Application::EXTRA_UNI_STREAMS"><code>Application::EXTRA_UNI_STREAMS</code></a></td>
+<td><code>u64</code></td>
+<td>首条之后的长期单向流数，默认 0，ID 依次为 7、11 等。</td>
+</tr>
+<tr id="Application::take_uni">
+<td><a href="#Application::take_uni" title="Application::take_uni"><code>Application::take_uni(session, id)</code></a></td>
+<td><code>Vec&lt;u8&gt;</code></td>
+<td>启动时及处理应用输入输出后，按顺序取走额外流的待发字节，首次包含协议前言。默认返回空数组。</td>
+</tr>
+<tr id="Application::batch_uni">
+<td><a href="#Application::batch_uni" title="Application::batch_uni"><code>Application::batch_uni(id)</code></a></td>
+<td><code>bool</code></td>
+<td>默认 <code>false</code>。独立反馈可设为真，延迟到本轮末尾批量发送。响应依赖的控制数据必须及时发送。</td>
+</tr>
+<tr id="Application::uni_credit">
+<td><a href="#Application::uni_credit" title="Application::uni_credit"><code>Application::uni_credit(session, id, bytes)</code></a></td>
+<td><code>()</code></td>
+<td>在双向流回调前告知非批量额外流的剩余流控额度，便于应用避免生成依赖受阻控制流的回复。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="接收对端控制流">接收对端控制流</h3>
+<p>Core 在同轮先处理单向输入，再调度双向流。每次回调成功后会消费交付的全部字节。若协议帧尚不完整，将所需片段保存到有界的 <code>Uni</code> 状态中。收到完整 FIN 后还会以空切片和 <code>fin = true</code> 通知结束。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>调用</th>
+<th>返回值</th>
+<th>处理约定</th>
+</tr>
+</thead>
+<tbody>
+<tr id="Application::receive_uni">
+<td><a href="#Application::receive_uni" title="Application::receive_uni"><code>Application::receive_uni(session, stream, bytes, fin)</code></a></td>
+<td><code>Result&lt;(), u64&gt;</code></td>
+<td>更新单向流解析状态和连接共享状态。默认接受并忽略输入。</td>
+</tr>
+<tr id="Application::receive_uni_at">
+<td><a href="#Application::receive_uni_at" title="Application::receive_uni_at"><code>Application::receive_uni_at(session, stream, bytes, fin, now)</code></a></td>
+<td><code>Result&lt;(), u64&gt;</code></td>
+<td>可访问应用配置及时间，适合对控制流计量。默认转交给 <code>receive_uni</code>。</td>
+</tr>
+<tr id="Application::uni_buffered">
+<td><a href="#Application::uni_buffered" title="Application::uni_buffered"><code>Application::uni_buffered(stream)</code></a></td>
+<td><code>usize</code></td>
+<td>返回当前单向流额外持有的字节数，默认 0。</td>
+</tr>
+<tr id="Application::reset_uni">
+<td><a href="#Application::reset_uni" title="Application::reset_uni"><code>Application::reset_uni(stream)</code></a></td>
+<td><code>Result&lt;(), u64&gt;</code></td>
+<td><code>Some(&amp;Uni)</code> 表示对端单向流重置，<code>None</code> 表示对端对服务端单向流发送 STOP_SENDING。</td>
+</tr>
+<tr id="Application::reset_uni_pending">
+<td><a href="#Application::reset_uni_pending" title="Application::reset_uni_pending"><code>Application::reset_uni_pending(session, stream, bytes)</code></a></td>
+<td><code>Result&lt;(), u64&gt;</code></td>
+<td>对端重置可能先于已缓冲前缀的交付。可检查连续前缀以识别流类型。默认转交给 <code>reset_uni(Some(stream))</code>。</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="错误码与排空">错误码与排空</h2>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>关联常量或调用</th>
+<th>类型或返回值</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="Application::NO_ERROR">
+<td><a href="#Application::NO_ERROR" title="Application::NO_ERROR"><code>Application::NO_ERROR</code></a></td>
+<td><code>u64</code></td>
+<td>正常关闭或停止接收时的应用码。</td>
+</tr>
+<tr class="m-member" id="Application::CANCELLED">
+<td><a href="#Application::CANCELLED" title="Application::CANCELLED"><code>Application::CANCELLED</code></a></td>
+<td><code>u64</code></td>
+<td>取消流时使用。</td>
+</tr>
+<tr class="m-member" id="Application::REJECTED">
+<td><a href="#Application::REJECTED" title="Application::REJECTED"><code>Application::REJECTED</code></a></td>
+<td><code>u64</code></td>
+<td>未接纳请求时使用。</td>
+</tr>
+<tr class="m-member" id="Application::OVERLOADED">
+<td><a href="#Application::OVERLOADED" title="Application::OVERLOADED"><code>Application::OVERLOADED</code></a></td>
+<td><code>u64</code></td>
+<td>超过缓冲等容量约束时使用。</td>
+</tr>
+<tr id="Application::draining">
+<td><a href="#Application::draining" title="Application::draining"><code>Application::draining(session)</code></a></td>
+<td><code>bool</code></td>
+<td>默认 <code>false</code>。返回真请求连接进入排空，停止接纳新流。</td>
+</tr>
+<tr id="Application::drain">
+<td><a href="#Application::drain" title="Application::drain"><code>Application::drain(session, next_bidi)</code></a></td>
+<td><code>Vec&lt;u8&gt;</code></td>
+<td>开始排空且首条服务端单向流仍存在时调用。参数给出下一双向流 ID，可构造最终通知字节，如 GOAWAY。</td>
+</tr>
+<tr id="Application::shutdown">
+<td><a href="#Application::shutdown" title="Application::shutdown"><code>Application::shutdown(session)</code></a></td>
+<td><code>()</code></td>
+<td>Worker 退出时通知长期流完成各自的关闭握手。仅达到累计流数上限时，Core 触发排空而不要求长期流立即关闭。</td>
+</tr>
+</tbody>
+</table></div>
+<p>四个应用码默认均为 0。实现具体协议时按该协议设置，均须能编码为 QUIC 变长整数。传输错误及 TLS 告警由 Core 分别处理。</p>
+<h2 id="出站-quic">出站 QUIC</h2>
+<p>为依赖 <code>aeg-maia</code> 开启 <code>quic-client</code> 特性。在 Worker 中通过 <a href="../../../docs/core/network-api/index.html#出站策略与客户端句柄">客户端 TLS 声明</a> 取得 <code>QuicClientTlsContext</code>。以下调用属于 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/quic/client.rs">quic::Client</a>。握手和流 I/O 均为非阻塞操作。</p>
+<h3 id="建连并驱动-udp">建连并驱动 UDP</h3>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>调用</th>
+<th>返回值</th>
+<th>使用方式</th>
+</tr>
+</thead>
+<tbody>
+<tr id="Client::connect_with_context">
+<td><a href="#Client::connect_with_context" title="Client::connect_with_context"><code>Client::connect_with_context(connector, peer, tls, timeout, waker, max_streams)</code></a></td>
+<td><code>io::Result&lt;Client&gt;</code></td>
+<td>传入 <code>&amp;ctx.connector</code>、<code>RemoteEndpoint</code>、客户端上下文引用、正的 <code>Duration</code>、<code>&amp;Waker</code> 和并发双向流上限。</td>
+</tr>
+<tr id="Client::connect">
+<td><a href="#Client::connect" title="Client::connect"><code>Client::connect(connector, peer, tls, server_name, timeout, waker)</code></a></td>
+<td><code>io::Result&lt;Client&gt;</code></td>
+<td>直接传入 <code>Arc&lt;rustls::ClientConfig&gt;</code> 和 <code>ServerName&lt;'static&gt;</code>。并发默认 128。须启用 TLS 1.3，仅配置一个 1 至 255 字节的 ALPN。</td>
+</tr>
+<tr id="Client::connect_with_stream_limit">
+<td><a href="#Client::connect_with_stream_limit" title="Client::connect_with_stream_limit"><code>Client::connect_with_stream_limit(connector, peer, tls, server_name, timeout, waker, max_streams)</code></a></td>
+<td><code>io::Result&lt;Client&gt;</code></td>
+<td>在上一调用基础上设置并发上限。两种接受 <code>max_streams</code> 的入口均要求 1 至 <code>MAX_CLIENT_BIDI_STREAMS</code>，当前为 1024。</td>
+</tr>
+<tr id="Client::deadline">
+<td><a href="#Client::deadline" title="Client::deadline"><code>Client::deadline()</code></a></td>
+<td><code>Option&lt;Instant&gt;</code></td>
+<td>下次维护时间，包括握手和丢包计时器。模块另行设置请求与空闲期限。</td>
+</tr>
+<tr id="Client::drive">
+<td><a href="#Client::drive" title="Client::drive"><code>Client::drive()</code></a></td>
+<td><code>io::Result&lt;bool&gt;</code></td>
+<td>每次唤醒、期限到达、流 I/O 后驱动。成功且 ALPN 匹配时返回 <code>Ok(true)</code>，<code>Ok(false)</code> 仍在握手。发生错误后停止复用。</td>
+</tr>
+<tr id="Client::drive_with_streams">
+<td><a href="#Client::drive_with_streams" title="Client::drive_with_streams"><code>Client::drive_with_streams(ready)</code></a></td>
+<td><code>io::Result&lt;bool&gt;</code></td>
+<td>通过 <code>FnMut(u64)</code> 按双向流 ID 通知所属请求。握手、控制流及 UDP 仍由连接唤醒器负责。</td>
+</tr>
+<tr id="Client::stream_limit">
+<td><a href="#Client::stream_limit" title="Client::stream_limit"><code>Client::stream_limit()</code></a></td>
+<td><code>usize</code></td>
+<td>本地并发双向流上限，实际开流还要检查对端信用额度。</td>
+</tr>
+<tr id="Client::buffered_bytes">
+<td><a href="#Client::buffered_bytes" title="Client::buffered_bytes"><code>Client::buffered_bytes()</code></a></td>
+<td><code>usize</code></td>
+<td>用于预算的保留容量，空闲时也计入完整收发窗口。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="发送接收和释放">发送、接收和释放</h3>
+<ol>
+<li>完成握手后打开请求流。对短读、短写只推进实际字节数。<code>WouldBlock</code> 时保存偏移，继续按连接通知和期限驱动。</li>
+<li>发送完调用 <code>finish</code>，同时继续读取响应。若收到取消发送通知，仍可读取对端响应。</li>
+<li>请求正常结束后释放流，提前取消时通知对端。连接退役时停止分配新请求，处理完现有流后释放客户端对象，UDP 订阅随之撤销。</li>
+</ol>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>调用</th>
+<th>返回值</th>
+<th>使用方式</th>
+</tr>
+</thead>
+<tbody>
+<tr id="Client::open">
+<td><a href="#Client::open" title="Client::open"><code>Client::open(bidi)</code></a></td>
+<td><code>io::Result&lt;u64&gt;</code></td>
+<td><code>true</code> 打开双向流，<code>false</code> 打开本地单向流，最多 3 条。暂缺并发名额或对端流控额度时可尝试其他连接。</td>
+</tr>
+<tr id="Client::accept_uni">
+<td><a href="#Client::accept_uni" title="Client::accept_uni"><code>Client::accept_uni()</code></a></td>
+<td><code>io::Result&lt;u64&gt;</code></td>
+<td>接受对端发起的单向流，最多 8 条，暂无可接收流时返回 <code>WouldBlock</code>。</td>
+</tr>
+<tr id="Client::write">
+<td><a href="#Client::write" title="Client::write"><code>Client::write(id, buf)</code></a></td>
+<td><code>io::Result&lt;usize&gt;</code></td>
+<td>单次最多排入 16 KiB，保留未写完的部分。</td>
+</tr>
+<tr id="Client::finish">
+<td><a href="#Client::finish" title="Client::finish"><code>Client::finish(id)</code></a></td>
+<td><code>io::Result&lt;()&gt;</code></td>
+<td>在已有数据后排入 FIN。</td>
+</tr>
+<tr id="Client::flushed">
+<td><a href="#Client::flushed" title="Client::flushed"><code>Client::flushed(id)</code></a></td>
+<td><code>bool</code></td>
+<td>对端确认全部数据和 FIN，且未要求停止发送时为真。</td>
+</tr>
+<tr id="Client::stopped">
+<td><a href="#Client::stopped" title="Client::stopped"><code>Client::stopped(id)</code></a></td>
+<td><code>bool</code></td>
+<td>对端已要求停止发送。读方向仍可用。</td>
+</tr>
+<tr id="Client::read">
+<td><a href="#Client::read" title="Client::read"><code>Client::read(id, buf)</code></a></td>
+<td><code>io::Result&lt;usize&gt;</code></td>
+<td>按流内顺序读取。非空目标缓冲读到零表示 EOF，重置返回 <code>ConnectionReset</code>。</td>
+</tr>
+<tr id="Client::release">
+<td><a href="#Client::release" title="Client::release"><code>Client::release(id)</code></a></td>
+<td><code>()</code></td>
+<td>释放已完成的双向流名额，保留尚未确认的发送数据和 FIN，提前结束时停止接收剩余响应。</td>
+</tr>
+<tr id="Client::cancel">
+<td><a href="#Client::cancel" title="Client::cancel"><code>Client::cancel(id, error_code)</code></a></td>
+<td><code>()</code></td>
+<td>放弃一个双向流，其他流继续工作。超过 QUIC 变长整数范围的错误码回退到 0。</td>
+</tr>
+<tr id="Client::reusable">
+<td><a href="#Client::reusable" title="Client::reusable"><code>Client::reusable()</code></a></td>
+<td><code>bool</code></td>
+<td>为假时停止向该连接分配新请求。暂时没有名额不要求退役。</td>
+</tr>
+<tr id="Client::peer_close_code">
+<td><a href="#Client::peer_close_code" title="Client::peer_close_code"><code>Client::peer_close_code()</code></a></td>
+<td><code>Option&lt;u64&gt;</code></td>
+<td>收到对端应用关闭码时返回 <code>Some(code)</code>。连接已终止，仍可用 <code>read</code> 取出已收到的数据。</td>
+</tr>
+</tbody>
+</table></div>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/docs/core-quic-api.md">docs/core-quic-api.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/core/network-api/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>Core 网络接口</a>
+    <a href="../../../docs/core/workers/index.html">模块与事件循环<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#最小双向流示例">最小双向流示例</a><a href="#服务端限制与调度">服务端限制与调度</a><a href="#连接状态与预算">连接状态与预算</a><a href="#双向流的接纳与取消">双向流的接纳与取消</a><a href="#读写调度与续跑">读写调度与续跑</a><a href="#单向流与连接级状态">单向流与连接级状态</a><a href="#错误码与排空">错误码与排空</a><a href="#出站-quic">出站 QUIC</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/index.html">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

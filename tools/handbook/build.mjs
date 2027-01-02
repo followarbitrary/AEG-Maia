@@ -42,7 +42,7 @@ function asset(name, data) {
   files.set('docs/_static/' + name, data);
 }
 for (const name of ['maia.svg', 'maia.ico']) asset(name, readFileSync(join(root, 'assets', name)));
-for (const name of ['site.css', 'site.js']) asset(name, read('tools/handbook/theme/' + name));
+for (const name of ['site.css', 'site.js', 'settings.css']) asset(name, read('tools/handbook/theme/' + name));
 asset('search.js', `window.maiaIndex=${JSON.stringify(index).replaceAll('<','\\u003c')};\n`);
 asset('report.js', report.js);
 asset('report.css', report.css);

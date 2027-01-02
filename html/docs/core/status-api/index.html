@@ -1,0 +1,1062 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>进程状态与配置类型 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=d8ecd41329eb">
+
+<script defer src="../../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../../docs/_static/search.js?v=17e919bf09dc"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/index.html">快速开始</a><a href="../../../docs/config/index.html">配置参考</a><a href="../../../docs/reports/index.html">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/index.html">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/index.html" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/index.html" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a><div class="m-sub"><a href="../../../docs/core/index.html">架构与启动</a><a href="../../../docs/core/new-module/index.html">从零创建业务模块</a><a href="../../../docs/core/module-api/index.html">Module 与 Registry 接口</a><a href="../../../docs/core/worker-api/index.html">WorkerContext 与运行时服务</a><a href="../../../docs/core/status-api/index.html" aria-current="page">进程状态与配置类型</a><a href="../../../docs/core/network-api/index.html">Core 网络接口</a><a href="../../../docs/core/quic-api/index.html">QUIC 应用与客户端接口</a><a href="../../../docs/core/workers/index.html">模块与事件循环</a><a href="../../../docs/core/listeners/index.html">监听、连接与解析</a><a href="../../../docs/core/timer/index.html">定时器接口</a><a href="../../../docs/core/timer-runtime/index.html">定时器调度</a><a href="../../../docs/core/ipc/index.html">IPC 与内存</a><a href="../../../docs/core/ipc-api/index.html">控制消息与 Linux 平台接口</a><a href="../../../docs/core/shared-memory/index.html">跨代共享内存</a><a href="../../../docs/core/shared-api/index.html">共享内存通用接口</a><a href="../../../docs/core/shared-containers/index.html">共享内存容器</a><a href="../../../docs/core/shared-slab/index.html">Slab 与动态分配接口</a><a href="../../../docs/core/protocols/index.html">Core 与业务协议</a></div>
+<a href="../../../docs/http/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/index.html">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/core/index.html">Core 运行时</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>进程状态与配置类型</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/core/index.html">架构与启动</a><a href="../../../docs/core/new-module/index.html">从零创建业务模块</a><a href="../../../docs/core/module-api/index.html">Module 与 Registry 接口</a><a href="../../../docs/core/worker-api/index.html">WorkerContext 与运行时服务</a><a href="../../../docs/core/status-api/index.html" aria-current="page">进程状态与配置类型</a><a href="../../../docs/core/network-api/index.html">Core 网络接口</a><a href="../../../docs/core/quic-api/index.html">QUIC 应用与客户端接口</a><a href="../../../docs/core/workers/index.html">模块与事件循环</a><a href="../../../docs/core/listeners/index.html">监听、连接与解析</a><a href="../../../docs/core/timer/index.html">定时器接口</a><a href="../../../docs/core/timer-runtime/index.html">定时器调度</a><a href="../../../docs/core/ipc/index.html">IPC 与内存</a><a href="../../../docs/core/ipc-api/index.html">控制消息与 Linux 平台接口</a><a href="../../../docs/core/shared-memory/index.html">跨代共享内存</a><a href="../../../docs/core/shared-api/index.html">共享内存通用接口</a><a href="../../../docs/core/shared-containers/index.html">共享内存容器</a><a href="../../../docs/core/shared-slab/index.html">Slab 与动态分配接口</a><a href="../../../docs/core/protocols/index.html">Core 与业务协议</a></details>
+    <article data-page="core" class="m-prose"><h1>进程状态与配置类型</h1><details class="m-page-nav"><summary>本页目录</summary><nav aria-label="本页导航"><a href="#用-rust-查询正在运行的实例">用 Rust 查询正在运行的实例</a><a href="#runtimestatus-快照">RuntimeStatus 快照</a><a href="#异步重载与完成记录">异步重载与完成记录</a><a href="#托管-udp-的分区覆盖与交接">托管 UDP 的分区覆盖与交接</a><a href="#从运行参数定位配置类型">从运行参数定位配置类型</a></nav></details><p>在 Linux 和 Windows 上，独立的 Rust 工具可以用 <code>aeg_maia::process</code> 查询本机 Master，读取与 <a href="../../../docs/ops/index.html#运行状态查询"><code>status --json</code></a> 相同的<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/status.rs">状态快照</a>。模块内要看本代的运行参数，直接读取 <a href="../../../docs/core/worker-api/index.html#读取当前配置"><code>ctx.config</code></a>。磁盘配置可能已经变更，甚至还没有通过预检。</p>
+<h2 id="用-rust-查询正在运行的实例">用 Rust 查询正在运行的实例</h2>
+<p>以下示例适用于已依赖 <code>aeg-maia</code> 的独立二进制工程。将代码保存为 <code>src/main.rs</code>，在服务工作目录运行。使用自定义 PID 文件时修改传给 <code>status</code> 的路径。Linux 查询进程与 Master 须使用相同的有效 UID，位于相同的 PID 命名空间和网络命名空间，双方 PID 均大于 1。Windows 上使用同一登录会话。</p>
+<pre data-lang="rust"><code><span class="hljs-keyword">use</span> aeg_maia::process::{<span class="hljs-keyword">self</span>, RuntimeStatus, WorkerState};
+<span class="hljs-keyword">use</span> std::path::Path;
+
+<span class="hljs-keyword">fn</span> <span class="hljs-title function_">main</span>() <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">String</span>&gt; {
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">state</span>: RuntimeStatus = process::<span class="hljs-title function_ invoke__">status</span>(Path::<span class="hljs-title function_ invoke__">new</span>(<span class="hljs-string">&quot;aeg-maia.pid&quot;</span>))?;
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">active</span> = state
+        .workers
+        .<span class="hljs-title function_ invoke__">iter</span>()
+        .<span class="hljs-title function_ invoke__">filter</span>(|w| w.state == WorkerState::Active)
+        .<span class="hljs-title function_ invoke__">count</span>();
+    <span class="hljs-built_in">println!</span>(
+        <span class="hljs-string">&quot;master={} active={}/{}&quot;</span>,
+        state.master_pid, active, state.configured_workers
+    );
+    <span class="hljs-keyword">for</span> <span class="hljs-variable">worker</span> <span class="hljs-keyword">in</span> &amp;state.workers {
+        <span class="hljs-keyword">let</span> <span class="hljs-variable">id</span> = &amp;worker.identity;
+        <span class="hljs-built_in">println!</span>(
+            <span class="hljs-string">&quot;slot={} pid={} generation={} incarnation={} state={:?}&quot;</span>,
+            id.slot, id.pid, id.generation, id.incarnation, worker.state
+        );
+    }
+    <span class="hljs-keyword">if</span> <span class="hljs-keyword">let</span> <span class="hljs-variable">Some</span>(reload) = &amp;state.last_reload {
+        <span class="hljs-built_in">println!</span>(
+            <span class="hljs-string">&quot;reload #{} {:?} {:?}&quot;</span>,
+            reload.sequence, reload.command, reload.result
+        );
+    }
+    <span class="hljs-keyword">if</span> <span class="hljs-keyword">let</span> <span class="hljs-variable">Some</span>(udp) = &amp;state.managed_udp {
+        <span class="hljs-built_in">println!</span>(
+            <span class="hljs-string">&quot;udp={:?} partitions={}/{}&quot;</span>,
+            udp.phase, udp.serving_partitions, udp.expected_partitions
+        );
+    }
+    <span class="hljs-title function_ invoke__">Ok</span>(())
+}</code></pre>
+<p>在默认示例中，两个 Worker 都已服务时会看到 <code>active=2/2</code>。配置未变时执行 <code>-s reload-if-changed</code>，完成后再查询，首次记录显示 <code>reload #1 IfChanged Skipped</code>。接着执行 <code>-s reload</code>，换代成功后显示 <code>reload #2 Force Success</code>。示例用 <code>Debug</code> 输出枚举，JSON 使用下表中的字符串。下列内容摘自跳过换代时的 <code>last_reload</code> 对象。</p>
+<pre data-lang="json"><code><span class="hljs-punctuation">{</span>
+  <span class="hljs-attr">&quot;sequence&quot;</span><span class="hljs-punctuation">:</span> <span class="hljs-number">1</span><span class="hljs-punctuation">,</span>
+  <span class="hljs-attr">&quot;completed_at_unix_ms&quot;</span><span class="hljs-punctuation">:</span> <span class="hljs-number">1798887757076</span><span class="hljs-punctuation">,</span>
+  <span class="hljs-attr">&quot;command&quot;</span><span class="hljs-punctuation">:</span> <span class="hljs-string">&quot;reload-if-changed&quot;</span><span class="hljs-punctuation">,</span>
+  <span class="hljs-attr">&quot;result&quot;</span><span class="hljs-punctuation">:</span> <span class="hljs-string">&quot;skipped&quot;</span><span class="hljs-punctuation">,</span>
+  <span class="hljs-attr">&quot;generation&quot;</span><span class="hljs-punctuation">:</span> <span class="hljs-literal"><span class="hljs-keyword">null</span></span><span class="hljs-punctuation">,</span>
+  <span class="hljs-attr">&quot;reason&quot;</span><span class="hljs-punctuation">:</span> <span class="hljs-string">&quot;configuration unchanged&quot;</span>
+<span class="hljs-punctuation">}</span></code></pre>
+<h3 id="查询与控制函数">查询与控制函数</h3>
+<p><code>status</code> 调用期间如果 PID 文件身份或 Master 发生变化，查询返回错误。热升级后重新查询，以新的 <code>master_pid</code> 建立记录。启动与升级入口见<a href="../../../docs/core/module-api/index.html#控制命令与重载边界">进程控制接口</a>。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>函数</th>
+<th>返回值</th>
+<th>何时使用</th>
+</tr>
+</thead>
+<tbody>
+<tr id="process::status">
+<td><a href="#process::status" title="process::status"><code>process::status(path: &amp;Path)</code></a></td>
+<td><code>Result&lt;RuntimeStatus, String&gt;</code></td>
+<td>读取一个一致快照，无需重新加载配置。失败时保留错误，不能将失败解释为零个 Worker。</td>
+</tr>
+<tr id="process::control">
+<td><a href="#process::control" title="process::control"><code>process::control(path: &amp;Path, command: Control)</code></a></td>
+<td><code>Result&lt;i32, String&gt;</code></td>
+<td>发送异步命令，成功返回目标 PID。重载是否完成要看后续快照。</td>
+</tr>
+<tr id="process::is_master_running">
+<td><a href="#process::is_master_running" title="process::is_master_running"><code>process::is_master_running(path: &amp;Path)</code></a></td>
+<td><code>bool</code></td>
+<td>探测 PID 文件锁。打开或检查失败也可能返回 <code>false</code>。</td>
+</tr>
+<tr id="process::is_alive">
+<td><a href="#process::is_alive" title="process::is_alive"><code>process::is_alive(pid: i32)</code></a></td>
+<td><code>bool</code></td>
+<td>探测给定 PID。无权限时也可能返回 <code>true</code>，无法确认进程身份或就绪状态。</td>
+</tr>
+<tr id="process::run">
+<td><a href="#process::run" title="process::run"><code>process::run(path: &amp;Path, registry: Registry)</code></a></td>
+<td><code>Result&lt;(), String&gt;</code></td>
+<td>在当前进程启动前台服务，传入配置入口和模块注册表。Linux 使用单线程 Master，Windows 的 Worker 会重新进入此入口。</td>
+</tr>
+<tr id="process::upgrade">
+<td><a href="#process::upgrade" title="process::upgrade"><code>process::upgrade(path: &amp;Path, pid_file: &amp;Path, registry: Registry)</code></a></td>
+<td><code>Result&lt;(), String&gt;</code></td>
+<td>从新程序接管原有监听。传入新配置入口、旧 Master 的 PID 文件和新注册表。接管后继续运行前台服务。</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="runtimestatus-快照">RuntimeStatus 快照</h2>
+<p>同名字段直接对应 JSON 键。除特别说明外，<code>Option</code> 的 <code>None</code> 输出为 <code>null</code>。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>Rust 字段</th>
+<th>类型</th>
+<th>读取方式</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="RuntimeStatus.master_pid">
+<td><a href="#RuntimeStatus.master_pid" title="RuntimeStatus.master_pid"><code>RuntimeStatus.master_pid</code></a></td>
+<td><code>u32</code></td>
+<td>本次响应的 Master PID，作为区分热升级前后快照的依据。</td>
+</tr>
+<tr class="m-member" id="RuntimeStatus.state">
+<td><a href="#RuntimeStatus.state" title="RuntimeStatus.state"><code>RuntimeStatus.state</code></a></td>
+<td><code>MasterState</code></td>
+<td>先判断 Master 是否仍在启动或已开始停服。</td>
+</tr>
+<tr class="m-member" id="RuntimeStatus.active_generation">
+<td><a href="#RuntimeStatus.active_generation" title="RuntimeStatus.active_generation"><code>RuntimeStatus.active_generation</code></a></td>
+<td><code>Option&lt;u64&gt;</code></td>
+<td>最近提交的活跃代。停止时仍可能保留代号。</td>
+</tr>
+<tr class="m-member" id="RuntimeStatus.pending_generation">
+<td><a href="#RuntimeStatus.pending_generation" title="RuntimeStatus.pending_generation"><code>RuntimeStatus.pending_generation</code></a></td>
+<td><code>Option&lt;u64&gt;</code></td>
+<td>启动中的候选代。等待排空名额时可能尚未分配。</td>
+</tr>
+<tr class="m-member" id="RuntimeStatus.draining_generations">
+<td><a href="#RuntimeStatus.draining_generations" title="RuntimeStatus.draining_generations"><code>RuntimeStatus.draining_generations</code></a></td>
+<td><code>Vec&lt;u64&gt;</code></td>
+<td>等待回收的排空代，停服期间还可包含活跃代。</td>
+</tr>
+<tr class="m-member" id="RuntimeStatus.configured_workers">
+<td><a href="#RuntimeStatus.configured_workers" title="RuntimeStatus.configured_workers"><code>RuntimeStatus.configured_workers</code></a></td>
+<td><code>usize</code></td>
+<td>当前配置的目标进程数。换代时新旧进程并存，进程表长度可能更大。</td>
+</tr>
+<tr class="m-member" id="RuntimeStatus.restarting_slots">
+<td><a href="#RuntimeStatus.restarting_slots" title="RuntimeStatus.restarting_slots"><code>RuntimeStatus.restarting_slots</code></a></td>
+<td><code>Vec&lt;usize&gt;</code></td>
+<td>等待补拉的槽位，用来解释短时缺员。</td>
+</tr>
+<tr class="m-member" id="RuntimeStatus.workers">
+<td><a href="#RuntimeStatus.workers" title="RuntimeStatus.workers"><code>RuntimeStatus.workers</code></a></td>
+<td><code>Vec&lt;WorkerStatus&gt;</code></td>
+<td>逐一检查尚未回收的进程。</td>
+</tr>
+<tr class="m-member" id="RuntimeStatus.reload_in_progress">
+<td><a href="#RuntimeStatus.reload_in_progress" title="RuntimeStatus.reload_in_progress"><code>RuntimeStatus.reload_in_progress</code></a></td>
+<td><code>Option&lt;ReloadMode&gt;</code></td>
+<td>正在处理的重载，包含等待排空名额的请求。</td>
+</tr>
+<tr class="m-member" id="RuntimeStatus.last_reload">
+<td><a href="#RuntimeStatus.last_reload" title="RuntimeStatus.last_reload"><code>RuntimeStatus.last_reload</code></a></td>
+<td><code>Option&lt;ReloadStatus&gt;</code></td>
+<td>本 Master 最近完成的重载记录。首次启动不产生记录。</td>
+</tr>
+<tr class="m-member" id="RuntimeStatus.managed_udp">
+<td><a href="#RuntimeStatus.managed_udp" title="RuntimeStatus.managed_udp"><code>RuntimeStatus.managed_udp</code></a></td>
+<td><code>Option&lt;ManagedUdpStatus&gt;</code></td>
+<td>仅用于 Core 托管的普通 UDP 监听。未启用时 JSON 整个省略该键。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="master-与-worker">Master 与 Worker</h3>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>枚举值</th>
+<th>JSON</th>
+<th>判断依据</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="MasterState::Starting">
+<td><a href="#MasterState::Starting" title="MasterState::Starting"><code>MasterState::Starting</code></a></td>
+<td><code>starting</code></td>
+<td>还没有提交活跃代。</td>
+</tr>
+<tr class="m-member" id="MasterState::Running">
+<td><a href="#MasterState::Running" title="MasterState::Running"><code>MasterState::Running</code></a></td>
+<td><code>running</code></td>
+<td>已有活跃代。仍要检查 Worker 数及服务状态。</td>
+</tr>
+<tr class="m-member" id="MasterState::Stopping">
+<td><a href="#MasterState::Stopping" title="MasterState::Stopping"><code>MasterState::Stopping</code></a></td>
+<td><code>stopping</code></td>
+<td>已开始停止，等待子进程退出。</td>
+</tr>
+</tbody>
+</table></div>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>Rust 字段</th>
+<th>类型</th>
+<th>读取方式</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="WorkerStatus.identity">
+<td><a href="#WorkerStatus.identity" title="WorkerStatus.identity"><code>WorkerStatus.identity</code></a></td>
+<td><code>module::PeerInfo</code></td>
+<td>JSON 把 <code>slot</code>、<code>pid</code>、<code>generation</code> 和 <code>incarnation</code> 直接放在 <code>workers[]</code> 中。槽位可复用，同代补拉也会改变 <code>incarnation</code>。</td>
+</tr>
+<tr class="m-member" id="WorkerStatus.state">
+<td><a href="#WorkerStatus.state" title="WorkerStatus.state"><code>WorkerStatus.state</code></a></td>
+<td><code>WorkerState</code></td>
+<td>区分候选代、活跃代和排空中的进程。</td>
+</tr>
+<tr class="m-member" id="WorkerStatus.quiesced">
+<td><a href="#WorkerStatus.quiesced" title="WorkerStatus.quiesced"><code>WorkerStatus.quiesced</code></a></td>
+<td><code>bool</code></td>
+<td>已确认停止新接入，仍可处理存量连接。</td>
+</tr>
+</tbody>
+</table></div>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>枚举值</th>
+<th>JSON</th>
+<th>判断依据</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="WorkerState::Starting">
+<td><a href="#WorkerState::Starting" title="WorkerState::Starting"><code>WorkerState::Starting</code></a></td>
+<td><code>starting</code></td>
+<td>还未报告就绪。</td>
+</tr>
+<tr class="m-member" id="WorkerState::Ready">
+<td><a href="#WorkerState::Ready" title="WorkerState::Ready"><code>WorkerState::Ready</code></a></td>
+<td><code>ready</code></td>
+<td>初始化完成，等待激活确认。</td>
+</tr>
+<tr class="m-member" id="WorkerState::Activated">
+<td><a href="#WorkerState::Activated" title="WorkerState::Activated"><code>WorkerState::Activated</code></a></td>
+<td><code>activated</code></td>
+<td>已确认激活，但候选代尚未提交，或托管 UDP 读者尚未确认服务。</td>
+</tr>
+<tr class="m-member" id="WorkerState::Active">
+<td><a href="#WorkerState::Active" title="WorkerState::Active"><code>WorkerState::Active</code></a></td>
+<td><code>active</code></td>
+<td>已激活且属于活跃代，满足相应的 UDP 服务条件。</td>
+</tr>
+<tr class="m-member" id="WorkerState::Draining">
+<td><a href="#WorkerState::Draining" title="WorkerState::Draining"><code>WorkerState::Draining</code></a></td>
+<td><code>draining</code></td>
+<td>已安排退役，结合 <code>quiesced</code> 判断是否停止新接入。</td>
+</tr>
+<tr class="m-member" id="WorkerState::Terminating">
+<td><a href="#WorkerState::Terminating" title="WorkerState::Terminating"><code>WorkerState::Terminating</code></a></td>
+<td><code>terminating</code></td>
+<td>已发起终止或强制清理。</td>
+</tr>
+<tr class="m-member" id="WorkerState::Exiting">
+<td><a href="#WorkerState::Exiting" title="WorkerState::Exiting"><code>WorkerState::Exiting</code></a></td>
+<td><code>exiting</code></td>
+<td>Master 正在等待进程退出。</td>
+</tr>
+<tr class="m-member" id="WorkerState::Failed">
+<td><a href="#WorkerState::Failed" title="WorkerState::Failed"><code>WorkerState::Failed</code></a></td>
+<td><code>failed</code></td>
+<td>控制通道故障，不能据此断定进程已被回收。</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="异步重载与完成记录">异步重载与完成记录</h2>
+<p>发送前记下 <code>master_pid</code> 和 <code>last_reload.sequence</code>，初始序号按 0 处理。检查同一 Master 的新完成记录时，结合命令、候选代和日志判断。重复信号可能合并，并发请求也可能先被拒绝。完成序号不具备请求 ID 的唯一对应关系。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>命令</th>
+<th>命令行</th>
+<th>预期结果</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="Control::Reload">
+<td><a href="#Control::Reload" title="Control::Reload"><code>Control::Reload</code></a></td>
+<td><code>-s reload</code></td>
+<td>强制重载，适合原路径替换证书等场景。</td>
+</tr>
+<tr class="m-member" id="Control::ReloadIfChanged">
+<td><a href="#Control::ReloadIfChanged" title="Control::ReloadIfChanged"><code>Control::ReloadIfChanged</code></a></td>
+<td><code>-s reload-if-changed</code></td>
+<td>先检查配置输入是否发生变化。</td>
+</tr>
+<tr class="m-member" id="Control::Reopen">
+<td><a href="#Control::Reopen" title="Control::Reopen"><code>Control::Reopen</code></a></td>
+<td><code>-s reopen</code></td>
+<td>重开日志文件，不产生重载记录。</td>
+</tr>
+<tr class="m-member" id="Control::Stop">
+<td><a href="#Control::Stop" title="Control::Stop"><code>Control::Stop</code></a></td>
+<td><code>-s stop</code></td>
+<td>请求优雅停服，可能取消未完成的重载。</td>
+</tr>
+</tbody>
+</table></div>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>Rust 字段</th>
+<th>类型</th>
+<th>读取方式</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="ReloadStatus.sequence">
+<td><a href="#ReloadStatus.sequence" title="ReloadStatus.sequence"><code>ReloadStatus.sequence</code></a></td>
+<td><code>u64</code></td>
+<td>从 1 开始，按完成顺序递增。</td>
+</tr>
+<tr class="m-member" id="ReloadStatus.completed_at_unix_ms">
+<td><a href="#ReloadStatus.completed_at_unix_ms" title="ReloadStatus.completed_at_unix_ms"><code>ReloadStatus.completed_at_unix_ms</code></a></td>
+<td><code>u64</code></td>
+<td>完成时的 Unix 时间，单位为毫秒。</td>
+</tr>
+<tr class="m-member" id="ReloadStatus.command">
+<td><a href="#ReloadStatus.command" title="ReloadStatus.command"><code>ReloadStatus.command</code></a></td>
+<td><code>ReloadMode</code></td>
+<td>与发出的重载方式核对。</td>
+</tr>
+<tr class="m-member" id="ReloadStatus.result">
+<td><a href="#ReloadStatus.result" title="ReloadStatus.result"><code>ReloadStatus.result</code></a></td>
+<td><code>ReloadResult</code></td>
+<td>区分提交、跳过和失败分支。</td>
+</tr>
+<tr class="m-member" id="ReloadStatus.generation">
+<td><a href="#ReloadStatus.generation" title="ReloadStatus.generation"><code>ReloadStatus.generation</code></a></td>
+<td><code>Option&lt;u64&gt;</code></td>
+<td>本次尝试获得的候选代号。回滚记录中也可能有值。</td>
+</tr>
+<tr class="m-member" id="ReloadStatus.reason">
+<td><a href="#ReloadStatus.reason" title="ReloadStatus.reason"><code>ReloadStatus.reason</code></a></td>
+<td><code>Option&lt;String&gt;</code></td>
+<td>原因摘要，详细错误查 Master 日志。</td>
+</tr>
+</tbody>
+</table></div>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>枚举值</th>
+<th>JSON</th>
+<th>使用场景</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="ReloadMode::Force">
+<td><a href="#ReloadMode::Force" title="ReloadMode::Force"><code>ReloadMode::Force</code></a></td>
+<td><code>reload</code></td>
+<td>强制重新读取并尝试换代。</td>
+</tr>
+<tr class="m-member" id="ReloadMode::IfChanged">
+<td><a href="#ReloadMode::IfChanged" title="ReloadMode::IfChanged"><code>ReloadMode::IfChanged</code></a></td>
+<td><code>reload-if-changed</code></td>
+<td>仅在输入变化时尝试换代，JSON 保留连字符。</td>
+</tr>
+<tr class="m-member" id="ReloadResult::Success">
+<td><a href="#ReloadResult::Success" title="ReloadResult::Success"><code>ReloadResult::Success</code></a></td>
+<td><code>success</code></td>
+<td>已提交，启用托管 UDP 时读者也已确认服务。</td>
+</tr>
+<tr class="m-member" id="ReloadResult::Degraded">
+<td><a href="#ReloadResult::Degraded" title="ReloadResult::Degraded"><code>ReloadResult::Degraded</code></a></td>
+<td><code>degraded</code></td>
+<td>已提交但有托管 UDP 读者停用。检查分区覆盖，排除故障后重新加载。</td>
+</tr>
+<tr class="m-member" id="ReloadResult::Skipped">
+<td><a href="#ReloadResult::Skipped" title="ReloadResult::Skipped"><code>ReloadResult::Skipped</code></a></td>
+<td><code>skipped</code></td>
+<td>输入未变，继续使用原代。</td>
+</tr>
+<tr class="m-member" id="ReloadResult::Rejected">
+<td><a href="#ReloadResult::Rejected" title="ReloadResult::Rejected"><code>ReloadResult::Rejected</code></a></td>
+<td><code>rejected</code></td>
+<td>请求被拒绝，例如配置校验失败或正在交接。</td>
+</tr>
+<tr class="m-member" id="ReloadResult::RolledBack">
+<td><a href="#ReloadResult::RolledBack" title="ReloadResult::RolledBack"><code>ReloadResult::RolledBack</code></a></td>
+<td><code>rolled_back</code></td>
+<td>候选代启动或交接失败，提交前回滚。</td>
+</tr>
+<tr class="m-member" id="ReloadResult::Cancelled">
+<td><a href="#ReloadResult::Cancelled" title="ReloadResult::Cancelled"><code>ReloadResult::Cancelled</code></a></td>
+<td><code>cancelled</code></td>
+<td>Master 停止时取消了重载。</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="托管-udp-的分区覆盖与交接">托管 UDP 的分区覆盖与交接</h2>
+<p><code>ManagedUdpStatus</code> 汇总所有托管监听。<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/udp/broker.rs">交接阶段</a>是采样时的状态，查询者可能看不到短暂的中间阶段。判断是否全面恢复时，先看 <code>phase</code>，再核对 <code>serving_partitions</code> 与 <code>expected_partitions</code>。故障处理见<a href="../../../docs/stream/handoff/index.html#观察交接">观察交接</a>。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>枚举值</th>
+<th>JSON</th>
+<th>关注点</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="UdpPhase::Preparing">
+<td><a href="#UdpPhase::Preparing" title="UdpPhase::Preparing"><code>UdpPhase::Preparing</code></a></td>
+<td><code>preparing</code></td>
+<td>启动候选代并预装会话，旧代仍可服务。</td>
+</tr>
+<tr class="m-member" id="UdpPhase::Pausing">
+<td><a href="#UdpPhase::Pausing" title="UdpPhase::Pausing"><code>UdpPhase::Pausing</code></a></td>
+<td><code>pausing</code></td>
+<td>要求旧读者暂停接收。</td>
+</tr>
+<tr class="m-member" id="UdpPhase::Freezing">
+<td><a href="#UdpPhase::Freezing" title="UdpPhase::Freezing"><code>UdpPhase::Freezing</code></a></td>
+<td><code>freezing</code></td>
+<td>结清已接收工作，等待旧读者冻结。</td>
+</tr>
+<tr class="m-member" id="UdpPhase::Sealing">
+<td><a href="#UdpPhase::Sealing" title="UdpPhase::Sealing"><code>UdpPhase::Sealing</code></a></td>
+<td><code>sealing</code></td>
+<td>旧读者已冻结，等待候选代确认安装完成。</td>
+</tr>
+<tr class="m-member" id="UdpPhase::Restoring">
+<td><a href="#UdpPhase::Restoring" title="UdpPhase::Restoring"><code>UdpPhase::Restoring</code></a></td>
+<td><code>restoring</code></td>
+<td>修复分区、重装读者或恢复执行权。</td>
+</tr>
+<tr class="m-member" id="UdpPhase::Isolating">
+<td><a href="#UdpPhase::Isolating" title="UdpPhase::Isolating"><code>UdpPhase::Isolating</code></a></td>
+<td><code>isolating</code></td>
+<td>正在撤销权限，仍需等释放证明或进程退出。</td>
+</tr>
+<tr class="m-member" id="UdpPhase::Resuming">
+<td><a href="#UdpPhase::Resuming" title="UdpPhase::Resuming"><code>UdpPhase::Resuming</code></a></td>
+<td><code>resuming</code></td>
+<td>已回滚，等待旧读者确认恢复。</td>
+</tr>
+<tr class="m-member" id="UdpPhase::PartialServing">
+<td><a href="#UdpPhase::PartialServing" title="UdpPhase::PartialServing"><code>UdpPhase::PartialServing</code></a></td>
+<td><code>partial_serving</code></td>
+<td>部分读者已服务，检查停用和恢复情况。</td>
+</tr>
+<tr class="m-member" id="UdpPhase::Unavailable">
+<td><a href="#UdpPhase::Unavailable" title="UdpPhase::Unavailable"><code>UdpPhase::Unavailable</code></a></td>
+<td><code>unavailable</code></td>
+<td>全部读者停用，已登记的套接字仍由 Master 保留。</td>
+</tr>
+<tr class="m-member" id="UdpPhase::Detaching">
+<td><a href="#UdpPhase::Detaching" title="UdpPhase::Detaching"><code>UdpPhase::Detaching</code></a></td>
+<td><code>detaching</code></td>
+<td>新代已服务，等待旧引用解除。</td>
+</tr>
+<tr class="m-member" id="UdpPhase::Serving">
+<td><a href="#UdpPhase::Serving" title="UdpPhase::Serving"><code>UdpPhase::Serving</code></a></td>
+<td><code>serving</code></td>
+<td>本代已服务，旧引用已解除。</td>
+</tr>
+<tr class="m-member" id="UdpPhase::Stopping">
+<td><a href="#UdpPhase::Stopping" title="UdpPhase::Stopping"><code>UdpPhase::Stopping</code></a></td>
+<td><code>stopping</code></td>
+<td>Master 正在停止。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="当前覆盖与累计计数">当前覆盖与累计计数</h3>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>Rust 字段</th>
+<th>类型</th>
+<th>统计对象</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="ManagedUdpStatus.phase">
+<td><a href="#ManagedUdpStatus.phase" title="ManagedUdpStatus.phase"><code>ManagedUdpStatus.phase</code></a></td>
+<td><code>UdpPhase</code></td>
+<td>本次快照的交接阶段。</td>
+</tr>
+<tr class="m-member" id="ManagedUdpStatus.registered_sessions">
+<td><a href="#ManagedUdpStatus.registered_sessions" title="ManagedUdpStatus.registered_sessions"><code>ManagedUdpStatus.registered_sessions</code></a></td>
+<td><code>usize</code></td>
+<td>已登记的上游套接字，不含未确认的本地创建。</td>
+</tr>
+<tr class="m-member" id="ManagedUdpStatus.pending_releases">
+<td><a href="#ManagedUdpStatus.pending_releases" title="ManagedUdpStatus.pending_releases"><code>ManagedUdpStatus.pending_releases</code></a></td>
+<td><code>usize</code></td>
+<td>等待解除跨进程引用的会话。</td>
+</tr>
+<tr class="m-member" id="ManagedUdpStatus.serving_readers">
+<td><a href="#ManagedUdpStatus.serving_readers" title="ManagedUdpStatus.serving_readers"><code>ManagedUdpStatus.serving_readers</code></a></td>
+<td><code>usize</code></td>
+<td>已确认首轮服务的读者角色。</td>
+</tr>
+<tr class="m-member" id="ManagedUdpStatus.parked_readers">
+<td><a href="#ManagedUdpStatus.parked_readers" title="ManagedUdpStatus.parked_readers"><code>ManagedUdpStatus.parked_readers</code></a></td>
+<td><code>usize</code></td>
+<td>已停用且未安排替代的读者角色。</td>
+</tr>
+<tr class="m-member" id="ManagedUdpStatus.expected_partitions">
+<td><a href="#ManagedUdpStatus.expected_partitions" title="ManagedUdpStatus.expected_partitions"><code>ManagedUdpStatus.expected_partitions</code></a></td>
+<td><code>usize</code></td>
+<td>全部监听的逻辑分区总数。</td>
+</tr>
+<tr class="m-member" id="ManagedUdpStatus.serving_partitions">
+<td><a href="#ManagedUdpStatus.serving_partitions" title="ManagedUdpStatus.serving_partitions"><code>ManagedUdpStatus.serving_partitions</code></a></td>
+<td><code>usize</code></td>
+<td>当前已确认服务的分区数，扣除修复中的分区。</td>
+</tr>
+<tr class="m-member" id="ManagedUdpStatus.reinstalled_readers">
+<td><a href="#ManagedUdpStatus.reinstalled_readers" title="ManagedUdpStatus.reinstalled_readers"><code>ManagedUdpStatus.reinstalled_readers</code></a></td>
+<td><code>u64</code></td>
+<td>在相同 PID 内重装读者成功的次数。</td>
+</tr>
+<tr class="m-member" id="ManagedUdpStatus.partition_repairs">
+<td><a href="#ManagedUdpStatus.partition_repairs" title="ManagedUdpStatus.partition_repairs"><code>ManagedUdpStatus.partition_repairs</code></a></td>
+<td><code>u64</code></td>
+<td>单分区修复完成次数。</td>
+</tr>
+<tr class="m-member" id="ManagedUdpStatus.registry_reconnects">
+<td><a href="#ManagedUdpStatus.registry_reconnects" title="ManagedUdpStatus.registry_reconnects"><code>ManagedUdpStatus.registry_reconnects</code></a></td>
+<td><code>u64</code></td>
+<td>替换故障登记通道完成次数。</td>
+</tr>
+<tr class="m-member" id="ManagedUdpStatus.expired_parked_sessions">
+<td><a href="#ManagedUdpStatus.expired_parked_sessions" title="ManagedUdpStatus.expired_parked_sessions"><code>ManagedUdpStatus.expired_parked_sessions</code></a></td>
+<td><code>u64</code></td>
+<td>读者停用期间按原空闲期限到期的会话数。</td>
+</tr>
+<tr class="m-member" id="ManagedUdpStatus.detected_losses">
+<td><a href="#ManagedUdpStatus.detected_losses" title="ManagedUdpStatus.detected_losses"><code>ManagedUdpStatus.detected_losses</code></a></td>
+<td><code>u64</code></td>
+<td>已观测到的拒绝与损失，不含未上报的网络丢包。</td>
+</tr>
+<tr class="m-member" id="ManagedUdpStatus.loss_rollbacks">
+<td><a href="#ManagedUdpStatus.loss_rollbacks" title="ManagedUdpStatus.loss_rollbacks"><code>ManagedUdpStatus.loss_rollbacks</code></a></td>
+<td><code>u64</code></td>
+<td>累计损失变化导致交接受阻的次数。</td>
+</tr>
+<tr class="m-member" id="ManagedUdpStatus.duplicate_registrations">
+<td><a href="#ManagedUdpStatus.duplicate_registrations" title="ManagedUdpStatus.duplicate_registrations"><code>ManagedUdpStatus.duplicate_registrations</code></a></td>
+<td><code>u64</code></td>
+<td>对已登记 ID 丢弃重复凭证的次数。</td>
+</tr>
+<tr class="m-member" id="ManagedUdpStatus.stop_timeouts">
+<td><a href="#ManagedUdpStatus.stop_timeouts" title="ManagedUdpStatus.stop_timeouts"><code>ManagedUdpStatus.stop_timeouts</code></a></td>
+<td><code>u64</code></td>
+<td>等待停权证明超时次数。超时本身不能证明可重新分配。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="交接时间点">交接时间点</h3>
+<p>下列 <code>*_us</code> 字段来自 Master 的单调时钟，单位为微秒。0 表示事件尚未发生或尚未记录。只在同一 Master、同一 <code>timing_generation</code> 内计算时间差，例如用非零的 <code>covered_us.checked_sub(commit_us)</code> 求提交至完整覆盖的间隔。不要与 <code>completed_at_unix_ms</code> 相减。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>Rust 字段</th>
+<th>类型</th>
+<th>观测事件</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="ManagedUdpStatus.timing_generation">
+<td><a href="#ManagedUdpStatus.timing_generation" title="ManagedUdpStatus.timing_generation"><code>ManagedUdpStatus.timing_generation</code></a></td>
+<td><code>u64</code></td>
+<td>本组记录所属的换代尝试。</td>
+</tr>
+<tr class="m-member" id="ManagedUdpStatus.generation_start_us">
+<td><a href="#ManagedUdpStatus.generation_start_us" title="ManagedUdpStatus.generation_start_us"><code>ManagedUdpStatus.generation_start_us</code></a></td>
+<td><code>u64</code></td>
+<td>开始准备首个候选 Worker。</td>
+</tr>
+<tr class="m-member" id="ManagedUdpStatus.fork_done_us">
+<td><a href="#ManagedUdpStatus.fork_done_us" title="ManagedUdpStatus.fork_done_us"><code>ManagedUdpStatus.fork_done_us</code></a></td>
+<td><code>u64</code></td>
+<td>最后一个候选进程接入，Windows 对应进程创建。</td>
+</tr>
+<tr class="m-member" id="ManagedUdpStatus.pause_us">
+<td><a href="#ManagedUdpStatus.pause_us" title="ManagedUdpStatus.pause_us"><code>ManagedUdpStatus.pause_us</code></a></td>
+<td><code>u64</code></td>
+<td>开始要求旧读者暂停。</td>
+</tr>
+<tr class="m-member" id="ManagedUdpStatus.commit_us">
+<td><a href="#ManagedUdpStatus.commit_us" title="ManagedUdpStatus.commit_us"><code>ManagedUdpStatus.commit_us</code></a></td>
+<td><code>u64</code></td>
+<td>向候选代提交所有权。</td>
+</tr>
+<tr class="m-member" id="ManagedUdpStatus.first_read_us">
+<td><a href="#ManagedUdpStatus.first_read_us" title="ManagedUdpStatus.first_read_us"><code>ManagedUdpStatus.first_read_us</code></a></td>
+<td><code>u64</code></td>
+<td>收到第一个进入读循环的确认。</td>
+</tr>
+<tr class="m-member" id="ManagedUdpStatus.covered_us">
+<td><a href="#ManagedUdpStatus.covered_us" title="ManagedUdpStatus.covered_us"><code>ManagedUdpStatus.covered_us</code></a></td>
+<td><code>u64</code></td>
+<td>全部读者确认完成首次覆盖。</td>
+</tr>
+<tr class="m-member" id="ManagedUdpStatus.retired_us">
+<td><a href="#ManagedUdpStatus.retired_us" title="ManagedUdpStatus.retired_us"><code>ManagedUdpStatus.retired_us</code></a></td>
+<td><code>u64</code></td>
+<td>提交后最近一次观察到旧 Worker 退出。</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="从运行参数定位配置类型">从运行参数定位配置类型</h2>
+<p>下面从 Rust 类型定位 TOML 路径。完整取值范围、默认值和跨字段约束见<a href="../../../docs/config/maia/index.html">主配置</a>。<code>aeg_maia::config</code> 提供 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/config.rs">Core 配置类型</a>，日志类型从 <code>aeg_maia::logging</code> 导入。需要按注册表检查模块或保留变量计划时，使用<a href="../../../docs/core/module-api/index.html#加载配置与运行入口">应用预检入口</a>。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>接口</th>
+<th>返回值</th>
+<th>使用场景</th>
+</tr>
+</thead>
+<tbody>
+<tr id="Config::load">
+<td><a href="#Config::load" title="Config::load"><code>Config::load(path: impl AsRef&lt;Path&gt;)</code></a></td>
+<td><code>Result&lt;Self, String&gt;</code></td>
+<td>展开通用 include 并校验 Core 配置。业务模块仍需通过注册表校验。</td>
+</tr>
+<tr id="Config::validate">
+<td><a href="#Config::validate" title="Config::validate"><code>Config::validate(&amp;self)</code></a></td>
+<td><code>Result&lt;(), String&gt;</code></td>
+<td>校验内存中的 Core 配置值。</td>
+</tr>
+<tr id="ConfigSource::open">
+<td><a href="#ConfigSource::open" title="ConfigSource::open"><code>ConfigSource::open(path: &amp;Path)</code></a></td>
+<td><code>io::Result&lt;(File, Self)&gt;</code></td>
+<td>模块扩展配置时读取普通文件，保留并返回文件身份。</td>
+</tr>
+<tr id="ConfigSource::open_no_follow">
+<td><a href="#ConfigSource::open_no_follow" title="ConfigSource::open_no_follow"><code>ConfigSource::open_no_follow(path: &amp;Path)</code></a></td>
+<td><code>io::Result&lt;(File, Self)&gt;</code></td>
+<td>额外拒绝末级符号链接或重解析点。父目录策略仍由调用方决定。</td>
+</tr>
+</tbody>
+</table></div>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>Rust 字段</th>
+<th>类型</th>
+<th>TOML 入口</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="Config.process">
+<td><a href="#Config.process" title="Config.process"><code>Config.process</code></a></td>
+<td><code>ProcessConfig</code></td>
+<td><code>[process]</code> 管理新代 Worker 规模、生命周期和异常补拉。</td>
+</tr>
+<tr class="m-member" id="Config.memory">
+<td><a href="#Config.memory" title="Config.memory"><code>Config.memory</code></a></td>
+<td><code>MemoryConfig</code></td>
+<td><code>[memory]</code> 区分进程私有缓存与共享映射预算。</td>
+</tr>
+<tr class="m-member" id="Config.timer">
+<td><a href="#Config.timer" title="Config.timer"><code>Config.timer</code></a></td>
+<td><code>TimerConfig</code></td>
+<td><code>[timer]</code> 选择进程私有的定时器后端。</td>
+</tr>
+<tr class="m-member" id="Config.logging">
+<td><a href="#Config.logging" title="Config.logging"><code>Config.logging</code></a></td>
+<td><code>LogConfig</code></td>
+<td><code>[logging]</code> 提供格式、输出、队列和轮转策略。</td>
+</tr>
+<tr class="m-member" id="Config.modules">
+<td><a href="#Config.modules" title="Config.modules"><code>Config.modules</code></a></td>
+<td><code>BTreeMap&lt;String, toml::Value&gt;</code></td>
+<td><code>[modules.&lt;实例名&gt;]</code> 保存各模块自行解析的值，按注册实例名查找。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="进程与重启策略">进程与重启策略</h3>
+<p><code>ProcessConfig</code> 下的字段与 <code>process.&lt;字段名&gt;</code> 对应。以下按开发时常用的类型分组。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>Rust 字段</th>
+<th>类型</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="ProcessConfig.workers">
+<td><a href="#ProcessConfig.workers" title="ProcessConfig.workers"><code>ProcessConfig.workers</code></a></td>
+<td><code>usize</code></td>
+<td>每代目标 Worker 数。</td>
+</tr>
+<tr class="m-member" id="ProcessConfig.pid_file">
+<td><a href="#ProcessConfig.pid_file" title="ProcessConfig.pid_file"><code>ProcessConfig.pid_file</code></a></td>
+<td><code>PathBuf</code></td>
+<td>当前服务工作目录下的相对路径或绝对路径。</td>
+</tr>
+<tr class="m-member" id="ProcessConfig.network_event_batch">
+<td><a href="#ProcessConfig.network_event_batch" title="ProcessConfig.network_event_batch"><code>ProcessConfig.network_event_batch</code></a></td>
+<td><code>usize</code></td>
+<td>每轮网络轮询收取的就绪事件数上限。</td>
+</tr>
+<tr class="m-member" id="ProcessConfig.worker_cpu_affinity">
+<td><a href="#ProcessConfig.worker_cpu_affinity" title="ProcessConfig.worker_cpu_affinity"><code>ProcessConfig.worker_cpu_affinity</code></a></td>
+<td><code>WorkerCpuAffinity</code></td>
+<td>按本代启动顺序分配逻辑 CPU。</td>
+</tr>
+<tr class="m-member" id="ProcessConfig.worker_identity">
+<td><a href="#ProcessConfig.worker_identity" title="ProcessConfig.worker_identity"><code>ProcessConfig.worker_identity</code></a></td>
+<td><code>Option&lt;WorkerCredentials&gt;</code></td>
+<td>Linux 的 <code>uid</code> 和 <code>gid</code> 均为 <code>u32</code>。省略时继承 Master 身份。</td>
+</tr>
+<tr class="m-member" id="ProcessConfig.worker_limits">
+<td><a href="#ProcessConfig.worker_limits" title="ProcessConfig.worker_limits"><code>ProcessConfig.worker_limits</code></a></td>
+<td><code>WorkerLimits</code></td>
+<td>Linux 资源限制。每个值都是 <code>Option&lt;u64&gt;</code>，缺省继承。</td>
+</tr>
+<tr class="m-member" id="ProcessConfig.startup_timeout_ms">
+<td><a href="#ProcessConfig.startup_timeout_ms" title="ProcessConfig.startup_timeout_ms"><code>ProcessConfig.startup_timeout_ms</code></a></td>
+<td><code>u64</code></td>
+<td>限制候选代启动时间。</td>
+</tr>
+<tr class="m-member" id="ProcessConfig.drain_timeout_ms">
+<td><a href="#ProcessConfig.drain_timeout_ms" title="ProcessConfig.drain_timeout_ms"><code>ProcessConfig.drain_timeout_ms</code></a></td>
+<td><code>u64</code></td>
+<td>限制优雅排空时间，0 表示不设期限。</td>
+</tr>
+<tr class="m-member" id="ProcessConfig.kill_timeout_ms">
+<td><a href="#ProcessConfig.kill_timeout_ms" title="ProcessConfig.kill_timeout_ms"><code>ProcessConfig.kill_timeout_ms</code></a></td>
+<td><code>u64</code></td>
+<td>终止后等待强制清理的时限。</td>
+</tr>
+<tr class="m-member" id="ProcessConfig.max_draining_generations">
+<td><a href="#ProcessConfig.max_draining_generations" title="ProcessConfig.max_draining_generations"><code>ProcessConfig.max_draining_generations</code></a></td>
+<td><code>usize</code></td>
+<td>并存的排空代数上限。</td>
+</tr>
+<tr class="m-member" id="ProcessConfig.draining_overflow">
+<td><a href="#ProcessConfig.draining_overflow" title="ProcessConfig.draining_overflow"><code>ProcessConfig.draining_overflow</code></a></td>
+<td><code>DrainingOverflow</code></td>
+<td>达到排空代数上限时的处理策略。</td>
+</tr>
+<tr class="m-member" id="ProcessConfig.restart">
+<td><a href="#ProcessConfig.restart" title="ProcessConfig.restart"><code>ProcessConfig.restart</code></a></td>
+<td><code>RestartConfig</code></td>
+<td>对应 <code>[process.restart]</code>，控制同代补拉。</td>
+</tr>
+</tbody>
+</table></div>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>枚举值</th>
+<th>TOML 值</th>
+<th>使用场景</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="WorkerCpuAffinity::Explicit">
+<td><a href="#WorkerCpuAffinity::Explicit" title="WorkerCpuAffinity::Explicit"><code>WorkerCpuAffinity::Explicit</code></a></td>
+<td><code>[]</code> 或 <code>[0, 1]</code></td>
+<td>载荷为 <code>Vec&lt;usize&gt;</code>。空数组继承掩码，非空数组为每个 Worker 指定一个可用 CPU，允许重复。</td>
+</tr>
+<tr class="m-member" id="WorkerCpuAffinity::Auto">
+<td><a href="#WorkerCpuAffinity::Auto" title="WorkerCpuAffinity::Auto"><code>WorkerCpuAffinity::Auto</code></a></td>
+<td><code>&quot;auto&quot;</code></td>
+<td>按允许的逻辑 CPU 编号升序循环分配。</td>
+</tr>
+<tr class="m-member" id="WorkerCpuAffinity::AutoAvoidRx">
+<td><a href="#WorkerCpuAffinity::AutoAvoidRx" title="WorkerCpuAffinity::AutoAvoidRx"><code>WorkerCpuAffinity::AutoAvoidRx</code></a></td>
+<td><code>&quot;auto_avoid_rx&quot;</code></td>
+<td>Linux 建代时优先选择累计 NET_RX 较少的 CPU。</td>
+</tr>
+<tr class="m-member" id="DrainingOverflow::Reject">
+<td><a href="#DrainingOverflow::Reject" title="DrainingOverflow::Reject"><code>DrainingOverflow::Reject</code></a></td>
+<td><code>&quot;reject&quot;</code></td>
+<td>保留排空代，拒绝新一轮换代。</td>
+</tr>
+<tr class="m-member" id="DrainingOverflow::TerminateOldest">
+<td><a href="#DrainingOverflow::TerminateOldest" title="DrainingOverflow::TerminateOldest"><code>DrainingOverflow::TerminateOldest</code></a></td>
+<td><code>&quot;terminate_oldest&quot;</code></td>
+<td>终止最老的排空代并等待回收，可能中断其连接。</td>
+</tr>
+</tbody>
+</table></div>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>Rust 字段</th>
+<th>类型</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="RestartConfig.max_retries">
+<td><a href="#RestartConfig.max_retries" title="RestartConfig.max_retries"><code>RestartConfig.max_retries</code></a></td>
+<td><code>u32</code></td>
+<td>每个槽位在窗口内最多补拉次数，0 关闭自动补拉。</td>
+</tr>
+<tr class="m-member" id="RestartConfig.window_ms">
+<td><a href="#RestartConfig.window_ms" title="RestartConfig.window_ms"><code>RestartConfig.window_ms</code></a></td>
+<td><code>u64</code></td>
+<td>统计重试次数的时间窗口。</td>
+</tr>
+<tr class="m-member" id="RestartConfig.backoff_ms">
+<td><a href="#RestartConfig.backoff_ms" title="RestartConfig.backoff_ms"><code>RestartConfig.backoff_ms</code></a></td>
+<td><code>u64</code></td>
+<td>初始退避时间，0 允许立即重试。</td>
+</tr>
+<tr class="m-member" id="RestartConfig.max_backoff_ms">
+<td><a href="#RestartConfig.max_backoff_ms" title="RestartConfig.max_backoff_ms"><code>RestartConfig.max_backoff_ms</code></a></td>
+<td><code>u64</code></td>
+<td>退避上限，不得小于初始值。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="linux-worker-身份与资源">Linux Worker 身份与资源</h3>
+<p><code>WorkerCredentials</code> 对应 <code>process.worker_identity</code>，<code>WorkerLimits</code> 对应 <code>process.worker_limits</code>。资源项为 <code>None</code> 时继承 Master 的限制。配置生效时机与核验方法见 <a href="../../../docs/ops/resources/index.html#特权进程的职责">Worker 进程策略</a>。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>Rust 字段</th>
+<th>类型</th>
+<th>系统含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="WorkerCredentials.uid">
+<td><a href="#WorkerCredentials.uid" title="WorkerCredentials.uid"><code>WorkerCredentials.uid</code></a></td>
+<td><code>u32</code></td>
+<td>非 root 用户 ID。</td>
+</tr>
+<tr class="m-member" id="WorkerCredentials.gid">
+<td><a href="#WorkerCredentials.gid" title="WorkerCredentials.gid"><code>WorkerCredentials.gid</code></a></td>
+<td><code>u32</code></td>
+<td>非 root 组 ID。</td>
+</tr>
+<tr class="m-member" id="WorkerLimits.nofile">
+<td><a href="#WorkerLimits.nofile" title="WorkerLimits.nofile"><code>WorkerLimits.nofile</code></a></td>
+<td><code>Option&lt;u64&gt;</code></td>
+<td><code>RLIMIT_NOFILE</code>，允许分配的最高文件描述符编号加一。</td>
+</tr>
+<tr class="m-member" id="WorkerLimits.address_space_bytes">
+<td><a href="#WorkerLimits.address_space_bytes" title="WorkerLimits.address_space_bytes"><code>WorkerLimits.address_space_bytes</code></a></td>
+<td><code>Option&lt;u64&gt;</code></td>
+<td><code>RLIMIT_AS</code>，包含继承映射的虚拟地址空间字节数。</td>
+</tr>
+<tr class="m-member" id="WorkerLimits.cpu_seconds">
+<td><a href="#WorkerLimits.cpu_seconds" title="WorkerLimits.cpu_seconds"><code>WorkerLimits.cpu_seconds</code></a></td>
+<td><code>Option&lt;u64&gt;</code></td>
+<td><code>RLIMIT_CPU</code>，进程累计 CPU 秒数。</td>
+</tr>
+<tr class="m-member" id="WorkerLimits.file_size_bytes">
+<td><a href="#WorkerLimits.file_size_bytes" title="WorkerLimits.file_size_bytes"><code>WorkerLimits.file_size_bytes</code></a></td>
+<td><code>Option&lt;u64&gt;</code></td>
+<td><code>RLIMIT_FSIZE</code>，单文件大小上限。</td>
+</tr>
+<tr class="m-member" id="WorkerLimits.core_bytes">
+<td><a href="#WorkerLimits.core_bytes" title="WorkerLimits.core_bytes"><code>WorkerLimits.core_bytes</code></a></td>
+<td><code>Option&lt;u64&gt;</code></td>
+<td><code>RLIMIT_CORE</code>，普通 core 转储大小上限。</td>
+</tr>
+<tr class="m-member" id="WorkerLimits.nproc">
+<td><a href="#WorkerLimits.nproc" title="WorkerLimits.nproc"><code>WorkerLimits.nproc</code></a></td>
+<td><code>Option&lt;u64&gt;</code></td>
+<td><code>RLIMIT_NPROC</code>，同一实际 UID 下的线程总数上限。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="内存定时器与常量">内存、定时器与常量</h3>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>Rust 字段</th>
+<th>类型</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="MemoryConfig.pool_max_cached_bytes">
+<td><a href="#MemoryConfig.pool_max_cached_bytes" title="MemoryConfig.pool_max_cached_bytes"><code>MemoryConfig.pool_max_cached_bytes</code></a></td>
+<td><code>usize</code></td>
+<td>每个 Worker 的私有内存池缓存上限。</td>
+</tr>
+<tr class="m-member" id="MemoryConfig.pool_idle_ms">
+<td><a href="#MemoryConfig.pool_idle_ms" title="MemoryConfig.pool_idle_ms"><code>MemoryConfig.pool_idle_ms</code></a></td>
+<td><code>u64</code></td>
+<td>私有缓存空闲回收时间。</td>
+</tr>
+<tr class="m-member" id="MemoryConfig.shared_bytes">
+<td><a href="#MemoryConfig.shared_bytes" title="MemoryConfig.shared_bytes"><code>MemoryConfig.shared_bytes</code></a></td>
+<td><code>usize</code></td>
+<td>为共享映射的基础区域预留容量。</td>
+</tr>
+<tr class="m-member" id="MemoryConfig.region_bytes">
+<td><a href="#MemoryConfig.region_bytes" title="MemoryConfig.region_bytes"><code>MemoryConfig.region_bytes</code></a></td>
+<td><code>usize</code></td>
+<td>具名区域、锁和对齐的额外预算。旧键 <code>generation_shared_bytes</code> 也映射到此字段。</td>
+</tr>
+<tr class="m-member" id="TimerConfig.backend">
+<td><a href="#TimerConfig.backend" title="TimerConfig.backend"><code>TimerConfig.backend</code></a></td>
+<td><code>timer::TimerBackend</code></td>
+<td><code>timer.backend</code> 的 <code>&quot;wheel&quot;</code> 对应 <code>TimerBackend::Wheel</code>，<code>&quot;rbtree&quot;</code> 对应 <code>TimerBackend::RbTree</code>。更换后端需要新 Master。</td>
+</tr>
+</tbody>
+</table></div>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>常量</th>
+<th>值</th>
+<th>适用配置</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="config::DEFAULT_NETWORK_EVENT_BATCH">
+<td><a href="#config::DEFAULT_NETWORK_EVENT_BATCH" title="config::DEFAULT_NETWORK_EVENT_BATCH"><code>config::DEFAULT_NETWORK_EVENT_BATCH</code></a></td>
+<td><code>512usize</code></td>
+<td>省略 <code>process.network_event_batch</code> 时使用。</td>
+</tr>
+<tr class="m-member" id="config::MAX_NETWORK_EVENT_BATCH">
+<td><a href="#config::MAX_NETWORK_EVENT_BATCH" title="config::MAX_NETWORK_EVENT_BATCH"><code>config::MAX_NETWORK_EVENT_BATCH</code></a></td>
+<td><code>65536usize</code></td>
+<td><code>process.network_event_batch</code> 的上限。</td>
+</tr>
+<tr class="m-member" id="config::MAX_TIMEOUT_MS">
+<td><a href="#config::MAX_TIMEOUT_MS" title="config::MAX_TIMEOUT_MS"><code>config::MAX_TIMEOUT_MS</code></a></td>
+<td><code>86400000u64</code></td>
+<td>进程启动、排空、终止、重试窗口与退避，以及 <code>memory.pool_idle_ms</code> 的毫秒上限。各项是否允许 0 由对应配置决定。</td>
+</tr>
+<tr class="m-member" id="config::MIN_SHARED_BYTES">
+<td><a href="#config::MIN_SHARED_BYTES" title="config::MIN_SHARED_BYTES"><code>config::MIN_SHARED_BYTES</code></a></td>
+<td><code>4096usize</code></td>
+<td><code>memory.shared_bytes</code> 的下限。实际布局还需通过共享映射检查。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="按日志级别查找输出">按日志级别查找输出</h3>
+<p><code>Config.logging.outputs</code> 的类型为 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/logging.rs"><code>logging::LogOutputs</code></a>。各字段都是 <code>Vec&lt;String&gt;</code>，以 <code>LogOutputs.warn</code> 为例，TOML 路径为 <code>logging.outputs.warn</code>。下面是程序缺省值，调用方式见<a href="../../../docs/core/worker-api/index.html#写入带字段的日志">写入带字段的日志</a>。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>Rust 字段</th>
+<th>日志级别</th>
+<th>默认输出</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="LogOutputs.trace">
+<td><a href="#LogOutputs.trace" title="LogOutputs.trace"><code>LogOutputs.trace</code></a></td>
+<td><code>Level::Trace</code></td>
+<td><code>[&quot;null&quot;]</code></td>
+</tr>
+<tr class="m-member" id="LogOutputs.debug">
+<td><a href="#LogOutputs.debug" title="LogOutputs.debug"><code>LogOutputs.debug</code></a></td>
+<td><code>Level::Debug</code></td>
+<td><code>[&quot;null&quot;]</code></td>
+</tr>
+<tr class="m-member" id="LogOutputs.info">
+<td><a href="#LogOutputs.info" title="LogOutputs.info"><code>LogOutputs.info</code></a></td>
+<td><code>Level::Info</code></td>
+<td><code>[&quot;console&quot;]</code></td>
+</tr>
+<tr class="m-member" id="LogOutputs.warn">
+<td><a href="#LogOutputs.warn" title="LogOutputs.warn"><code>LogOutputs.warn</code></a></td>
+<td><code>Level::Warn</code></td>
+<td><code>[&quot;console&quot;]</code></td>
+</tr>
+<tr class="m-member" id="LogOutputs.error">
+<td><a href="#LogOutputs.error" title="LogOutputs.error"><code>LogOutputs.error</code></a></td>
+<td><code>Level::Error</code></td>
+<td><code>[&quot;console&quot;]</code></td>
+</tr>
+</tbody>
+</table></div>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/docs/core-status-api.md">docs/core-status-api.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/core/worker-api/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>WorkerContext 与运行时服务</a>
+    <a href="../../../docs/core/network-api/index.html">Core 网络接口<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#用-rust-查询正在运行的实例">用 Rust 查询正在运行的实例</a><a href="#runtimestatus-快照">RuntimeStatus 快照</a><a href="#异步重载与完成记录">异步重载与完成记录</a><a href="#托管-udp-的分区覆盖与交接">托管 UDP 的分区覆盖与交接</a><a href="#从运行参数定位配置类型">从运行参数定位配置类型</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/index.html">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

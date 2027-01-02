@@ -1,6 +1,6 @@
 # HTTP 九阶段执行引擎
 
-[返回文档目录](README.md) · [配置](#启用和换代) · [阶段与结果](#阶段与结果) · [旧流排空](#http3-旧流如何完成) · [复测](#如何复测)
+[返回文档目录](README.md) · [配置](#启用和换代) · [阶段与结果](#阶段与结果) · [旧流排空](#http3-旧流如何完成) · [功能回归](#运行功能回归) · [性能复测](#如何复测)
 
 HTTP/1、HTTP/2 和 HTTP/3 共用[注册、编译和执行代码](../modules/http/src/phase.rs)。每个 Worker 从本代配置生成一张只读表。请求的改写结果、待执行位置、异步任务和结束记录都归原连接或原流所有。换代时新 Worker 可以改变处理顺序，旧请求的执行位置始终指向旧表。
 
@@ -166,18 +166,33 @@ Windows 的[管道转发队列](../src/platform/windows/relay.rs)按目标分别
 
 ## 回归覆盖
 
+- [阶段单测](../modules/http/src/phase/tests.rs)验证九阶段顺序、优先级同值时的顺序、启动去重和逆序回滚、路径循环、缓存命中前检查、重复挂起和取消。各协议的测试还覆盖同包正文、兄弟流并行、超时与唤醒竞争、RST 后迟到的唤醒、内存增长与释放。
+- [Linux 进程回归](../tests/http_runtime/phases.rs)在真实 SIGHUP 前后验证 HTTP/1 挂起上传时的 IP 占用和 `100 Continue`、HTTP/2 两步 GOAWAY 后的原流恢复、候选配置回滚和优先级切换。
+- [HTTP/3 互操作](../tools/http-load/reload/h3_linux_test.go)使用 quic-go v0.48.2 的单连接客户端直接发起请求。常规场景在同一连接上阻塞 3 条流，并行上传场景使用 4 个连接、每连接 4 条流。正常换代先验证新连接，再逐代放行原流，逐字节比对每条 128 KiB 响应。无自动重试和 HTTP/1 降级。另测同端口切到 TCP、混合监听移除再添加、上游等待 450 毫秒超过单项 300 毫秒期限、换代后优雅退出。POST 场景在每条旧流的前 4096 字节到达上游后重载，随后完成 140000 字节上传和 FIN。客户端延后 300 毫秒读取响应，以覆盖已确认未读完的情况。
+- 优雅停机也可能恰好发生在旧代撤权与新代获权之间。此时 Master 发送 `QuitAwaitUdp`，已提交的新代立即停止接纳新请求，等待交接完成，只启用旧 QUIC 流的转交。该消息在当前控制协议 v11 中为类型 12。测试暂停旧 Worker，使其无法确认撤权，在新代激活并收到停机指令后恢复旧 Worker，验证其 3 条原流都能完成。
+
+### 运行功能回归
+
+在 Linux 上从仓库根目录执行应用装配和回归。HTTP/3 跨代测试使用独立客户端，要求 Go 1.22 或更新版本。
+
+```sh
+cargo test --locked --lib
+cargo test --locked --manifest-path modules/http/Cargo.toml
+cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default --release
+export AEG_MAIA_TEST_BIN="$PWD/target/assembled/default/target/release/aeg-maia"
+cargo test --locked --features runtime-tests --test http_runtime -- --test-threads=1
+(cd tools/http-load && go test -mod=readonly -count=5 -v ./reload)
+```
+
+在输出中确认 `TestH3Reload` 和 [`TestH3MigrationDrain`](../tools/http-load/reload/h3_migration_linux_test.go) 的子测试实际运行并通过。未设置 `AEG_MAIA_TEST_BIN` 时，Go 会将这些用例标为 `SKIP`。若构建时设置了目标平台或产物目录，请把环境变量改为装配工具打印的可执行文件绝对路径。
+
+## 初次重构性能对比
+
 [优化后的复测](http-phase-tail.md)记录了 HTTP/1 短请求头复用、HTTP/2 原地编码和 HTTP/3 编码及转发优化后的数据。以下回归和性能结果使用初次重构时的构建与配置。各批数据均以 `cd09be6` 为重构前基线，早于 Linux 直接派发就绪事件、静态文件发送及压测客户端的后续更新。对比当前实现时应以相同的客户端重新测量。
 
 **初次重构的 HTTP/3 原流验证结果为 300/300。** 最终调试装配和 release 装配分别执行 6 个场景，每个场景重复 5 次。每种构建各验证 150 条已接纳的旧流，其中各 30 条在重载前后分段上传。测试同时验证响应正文内容和客户端读到流结束。
 
 macOS ARM64 的 core 和 HTTP 单测分别通过 405 和 738 项。Linux ARM64 的 core 和 HTTP 单测分别通过 498 和 766 项，HTTP 进程测试通过 105 项，运行时 35 项、装配 CLI 6 项、HTTPS 15 项以及独立的 HTTP/3 curl 用例通过。另运行了 peer、两套定时器后端、HTTP 负载工具测试和严格 Clippy。常规测试未计入标为忽略的性能专项。Windows ARM64 MSVC 仅做 core 与 HTTP 的库和测试代码交叉检查，未运行原生 Windows 进程。
-
-- [阶段单测](../modules/http/src/phase/tests.rs)验证九阶段顺序、优先级同值时的顺序、启动去重和逆序回滚、路径循环、缓存命中前检查、重复挂起和取消。各协议的测试还覆盖同包正文、兄弟流并行、超时与唤醒竞争、RST 后迟到的唤醒、内存增长与释放。
-- [Linux 进程回归](../tests/http_runtime/phases.rs)在真实 SIGHUP 前后验证 HTTP/1 挂起上传时的 IP 占用和 `100 Continue`、HTTP/2 两步 GOAWAY 后的原流恢复、候选配置回滚和优先级切换。
-- [HTTP/3 互操作](../tools/http-load/reload/h3_linux_test.go)使用 quic-go v0.48.2 的单连接客户端直接发起请求。每个旧代在同一连接上阻塞 3 条流，正常换代先验证新连接，再逐代放行原流，逐字节比对每条 128 KiB 响应。无自动重试和 HTTP/1 降级。另测同端口切到 TCP、混合监听移除再添加、上游等待 450 毫秒超过单项 300 毫秒期限、换代后优雅退出。POST 场景在每条旧流的前 4096 字节到达上游后重载，随后完成 140000 字节上传和 FIN。客户端延后 300 毫秒读取响应，以覆盖已确认未读完的情况。
-- 优雅停机也可能恰好发生在旧代撤权与新代获权之间。此时 Master 发送 `QuitAwaitUdp`，已提交的新代立即停止接纳新请求，等待交接完成，只启用旧 QUIC 流的转交。该消息在当前控制协议 v11 中为类型 12。测试暂停旧 Worker，使其无法确认撤权，在新代激活并收到停机指令后恢复旧 Worker，验证其 3 条原流都能完成。
-
-## 初次重构性能对比
 
 基线为 `cd09be65d9f81dbda103eb6ad8b12eaaa0e44548`。两个版本分别从独立构建目录生成 `builds/https.toml` 装配，Cargo.lock 逐字节一致。Rust 1.95.0，Linux ARM64 musl release，Go 1.22.1。Podman 4 vCPU 虚拟机内无外网的回环环境，1 个 Worker 绑定 CPU 0，客户端绑定 CPU 1、2。关闭内置访问日志和 HTTP/3 小响应合并，H2/H3 的每秒流上限调至 100 万。各版本返回相同的两字节正文，客户端检查状态码与响应内容。
 
@@ -251,17 +266,6 @@ HTTP/3 同步配置在本次环境中吞吐高于默认配置。测试包含加�
 测试在两个版本的临时源码副本中使用同一固定 GET、Host 和请求 ID，克隆请求、建立 HttpContext、执行准入入口、选择内联路由、生成并检查 200 响应、释放上下文。同步扩展包含相同的改写与访问规则。无网络、TLS、QUIC、协议解析、IP 租约、真实 ID 生成或日志 I/O。HTTP/2 和 HTTP/3 共用多路复用内容分派，微小差异反映测量波动。默认路径增加约 2–11 纳秒，开启该同步组合再增加约 239–263 纳秒。该结果不能解释网络测试中的全部尾延迟变化。
 
 ### 如何复测
-
-在 Linux 上从仓库根目录执行应用装配和回归。HTTP/3 跨代测试使用独立客户端，要求 Go 1.22 或更新版本。
-
-```sh
-cargo test --locked --lib
-cargo test --locked --manifest-path modules/http/Cargo.toml
-cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default --release
-export AEG_MAIA_TEST_BIN="$PWD/target/assembled/default/target/release/aeg-maia"
-cargo test --locked --features runtime-tests --test http_runtime -- --test-threads=1
-(cd tools/http-load && go test -mod=readonly -count=5 -v ./reload)
-```
 
 分别在基线和当前工作树生成 `builds/https.toml` 的 release 装配，复制为同一目录下的 `before`、`after`，核对生成的锁文件。用 `(cd tools/http-load && go build -mod=readonly -o /lab/client .)` 构建相同架构的客户端。在仅有回环网卡的独立 Linux 环境内运行以下命令，要求 Python 3.11 以上、OpenSSL 和至少 3 个可用 CPU。`/lab` 还需包含 [phases.py](../tools/http-load/phases.py) 和 [run.py](../tools/http-load/run.py)。
 

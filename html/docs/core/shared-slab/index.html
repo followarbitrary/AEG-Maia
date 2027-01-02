@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Slab 与动态分配接口 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=d8ecd41329eb">
+
+<script defer src="../../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../../docs/_static/search.js?v=17e919bf09dc"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/index.html">快速开始</a><a href="../../../docs/config/index.html">配置参考</a><a href="../../../docs/reports/index.html">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/index.html">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/index.html" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/index.html" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a><div class="m-sub"><a href="../../../docs/core/index.html">架构与启动</a><a href="../../../docs/core/new-module/index.html">从零创建业务模块</a><a href="../../../docs/core/module-api/index.html">Module 与 Registry 接口</a><a href="../../../docs/core/worker-api/index.html">WorkerContext 与运行时服务</a><a href="../../../docs/core/status-api/index.html">进程状态与配置类型</a><a href="../../../docs/core/network-api/index.html">Core 网络接口</a><a href="../../../docs/core/quic-api/index.html">QUIC 应用与客户端接口</a><a href="../../../docs/core/workers/index.html">模块与事件循环</a><a href="../../../docs/core/listeners/index.html">监听、连接与解析</a><a href="../../../docs/core/timer/index.html">定时器接口</a><a href="../../../docs/core/timer-runtime/index.html">定时器调度</a><a href="../../../docs/core/ipc/index.html">IPC 与内存</a><a href="../../../docs/core/ipc-api/index.html">控制消息与 Linux 平台接口</a><a href="../../../docs/core/shared-memory/index.html">跨代共享内存</a><a href="../../../docs/core/shared-api/index.html">共享内存通用接口</a><a href="../../../docs/core/shared-containers/index.html">共享内存容器</a><a href="../../../docs/core/shared-slab/index.html" aria-current="page">Slab 与动态分配接口</a><a href="../../../docs/core/protocols/index.html">Core 与业务协议</a></div>
+<a href="../../../docs/http/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/index.html">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/core/index.html">Core 运行时</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>Slab 与动态分配接口</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/core/index.html">架构与启动</a><a href="../../../docs/core/new-module/index.html">从零创建业务模块</a><a href="../../../docs/core/module-api/index.html">Module 与 Registry 接口</a><a href="../../../docs/core/worker-api/index.html">WorkerContext 与运行时服务</a><a href="../../../docs/core/status-api/index.html">进程状态与配置类型</a><a href="../../../docs/core/network-api/index.html">Core 网络接口</a><a href="../../../docs/core/quic-api/index.html">QUIC 应用与客户端接口</a><a href="../../../docs/core/workers/index.html">模块与事件循环</a><a href="../../../docs/core/listeners/index.html">监听、连接与解析</a><a href="../../../docs/core/timer/index.html">定时器接口</a><a href="../../../docs/core/timer-runtime/index.html">定时器调度</a><a href="../../../docs/core/ipc/index.html">IPC 与内存</a><a href="../../../docs/core/ipc-api/index.html">控制消息与 Linux 平台接口</a><a href="../../../docs/core/shared-memory/index.html">跨代共享内存</a><a href="../../../docs/core/shared-api/index.html">共享内存通用接口</a><a href="../../../docs/core/shared-containers/index.html">共享内存容器</a><a href="../../../docs/core/shared-slab/index.html" aria-current="page">Slab 与动态分配接口</a><a href="../../../docs/core/protocols/index.html">Core 与业务协议</a></details>
+    <article data-page="core" class="m-prose"><h1>Slab 与动态分配接口</h1><details class="m-page-nav"><summary>本页目录</summary><nav aria-label="本页导航"><a href="#声明区域与选择分片">声明区域与选择分片</a><a href="#region-读写入口">Region 读写入口</a><a href="#slab-分配与访问">Slab 分配与访问</a><a href="#竞争恢复与错误处理">竞争、恢复与错误处理</a><a href="#替换一条变长记录">替换一条变长记录</a></nav></details><p>当模块要在共享内存里保存长度可变的记录，并且需要自己组织索引时，可以使用 Slab。每个分片有一段固定长度的根区，用来保存入口句柄或计数，记录则按需分配和释放。如果只需要字典、有序树或队列，可直接使用<a href="../../../docs/core/shared-containers/index.html">共享内存容器</a>。</p>
+<h2 id="声明区域与选择分片">声明区域与选择分片</h2>
+<ol>
+<li>在 <code>Module::shared_zones</code> 返回的计划中加入 <code>ZoneSpec::slab(&quot;latest&quot;, 16 * 1024, 16)</code>。这个声明为单个分片预留 16 KiB，其中前 16 字节是业务根区。剩余空间还要容纳分配器和页目录，容量计算见<a href="../../../docs/core/shared-memory/index.html#分配和释放">分配和释放</a>。</li>
+<li>假设实例名为 <code>catalog</code>，在 Worker 的 <code>start</code> 中调用 <code>ctx.shared.region(&quot;catalog::latest&quot;)</code> 获取 <code>Region</code>，后续操作复用该句柄。区域命名、布局兼容和容量检查见<a href="../../../docs/core/shared-api/index.html">共享内存通用接口</a>。</li>
+<li>单分片填写 <code>shard = 0</code>。如在声明中追加 <code>.sharded(4)</code>，每个分片各有 16 KiB。按键操作时，用 <code>region.shard(key)</code> 选择分片，之后要在同一分片解析和释放该记录。</li>
+</ol>
+<h2 id="region-读写入口">Region 读写入口</h2>
+<p>本文使用 <code>aeg_maia::memory</code> 中的类型。<code>Result&lt;T&gt;</code> 默认使用 <a href="../../../docs/core/shared-api/index.html#错误与处理方式"><code>memory::Error</code></a>。两个入口都尝试取得一个分片的独占锁，读操作之间也会竞争。只有 <code>LayoutKind::Slab</code> 可以使用这两个入口。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>调用</th>
+<th>返回类型</th>
+<th>语义与约束</th>
+</tr>
+</thead>
+<tbody>
+<tr id="Region::read_slab">
+<td><a href="#Region::read_slab" title="Region::read_slab"><code>Region::read_slab&lt;T&gt;(&amp;self, shard: usize, validate: impl FnOnce(&amp;Slab&lt;'_&gt;) -&gt; Result&lt;()&gt;, read: impl FnOnce(&amp;Slab&lt;'_&gt;) -&gt; Result&lt;T&gt;)</code></a></td>
+<td><code>Result&lt;T&gt;</code></td>
+<td>传入只读视图，返回 <code>read</code> 的结果。读取期间不会设置写入标记。</td>
+</tr>
+<tr id="Region::with_slab">
+<td><a href="#Region::with_slab" title="Region::with_slab"><code>Region::with_slab&lt;T&gt;(&amp;self, shard: usize, validate: impl FnOnce(&amp;Slab&lt;'_&gt;) -&gt; Result&lt;()&gt;, operation: impl FnOnce(&amp;mut Slab&lt;'_&gt;) -&gt; Result&lt;T&gt;)</code></a></td>
+<td><code>Result&lt;T&gt;</code></td>
+<td>传入可写视图，返回 <code>operation</code> 的结果。Core 在执行前标记正在写入，结束时按结果提交标记或隔离分片。</td>
+</tr>
+</tbody>
+</table></div>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/memory/zone.rs">两个方法的闭包参数</a>都按值传入，每个闭包最多执行一次。</p>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>参数</th>
+<th>类型</th>
+<th>何时调用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>validate</code></td>
+<td><code>impl FnOnce(&amp;Slab&lt;'_&gt;) -&gt; Result&lt;()&gt;</code></td>
+<td>上一位持锁者异常退出，且 Core 的分配器检查通过时。只读检查业务结构，例如根句柄、链表长度和记录数是否一致。</td>
+</tr>
+<tr>
+<td><code>read</code></td>
+<td><code>impl FnOnce(&amp;Slab&lt;'_&gt;) -&gt; Result&lt;T&gt;</code></td>
+<td>取得锁并确认分片可读后，访问根区和记录。</td>
+</tr>
+<tr>
+<td><code>operation</code></td>
+<td><code>impl FnOnce(&amp;mut Slab&lt;'_&gt;) -&gt; Result&lt;T&gt;</code></td>
+<td>取得锁并确认分片可写后，可修改根区、申请新记录或释放旧记录。</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>正常读写不会自动执行业务校验闭包。</strong> 需要每次检查的条件应在 <code>read</code> 或 <code>operation</code> 内核对。闭包持锁期间只做有界的同步内存操作，避免 I/O、等待、重入、获取其他锁或执行外部回调。返回值可以是数字、句柄或复制出的数据。借用的 <code>Slab</code> 和切片只在闭包内有效。</p>
+<h2 id="slab-分配与访问">Slab 分配与访问</h2>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/memory/slab.rs">Slab</a> 由 Core 在分片锁内打开。根区与动态记录独立，申请和释放记录都不会自动修改根区。方法表保留了接收者类型，标有 <code>&amp;mut self</code> 的方法只能在 <code>with_slab</code> 的写入闭包中使用。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>调用</th>
+<th>返回类型</th>
+<th>语义与约束</th>
+</tr>
+</thead>
+<tbody>
+<tr id="Slab::root">
+<td><a href="#Slab::root" title="Slab::root"><code>Slab::root(&amp;self)</code></a></td>
+<td><code>&amp;[u8]</code></td>
+<td>读取长度为 <code>root_bytes</code> 的业务根区。首次创建时全部为零，不包含对齐填充和分配器元数据。</td>
+</tr>
+<tr id="Slab::root_mut">
+<td><a href="#Slab::root_mut" title="Slab::root_mut"><code>Slab::root_mut(&amp;mut self)</code></a></td>
+<td><code>&amp;mut [u8]</code></td>
+<td>原地更新根区。根长度由区域声明确定，不能在运行中扩展。</td>
+</tr>
+<tr id="Slab::live">
+<td><a href="#Slab::live" title="Slab::live"><code>Slab::live(&amp;self)</code></a></td>
+<td><code>Result&lt;usize&gt;</code></td>
+<td>读取本分片当前已分配且尚未释放的记录数。一个多页对象也只计一条。计数越过理论上限返回 <code>Corrupt</code>。</td>
+</tr>
+<tr id="Slab::alloc">
+<td><a href="#Slab::alloc" title="Slab::alloc"><code>Slab::alloc(&amp;mut self, len: usize)</code></a></td>
+<td><code>Result&lt;Handle&gt;</code></td>
+<td>分配恰好 <code>len</code> 个可用字节，初始内容为零。零长度返回 <code>Invalid</code>。空间不足、碎片导致连续页不足或代次耗尽返回 <code>Full</code>。</td>
+</tr>
+<tr id="Slab::get">
+<td><a href="#Slab::get" title="Slab::get"><code>Slab::get(&amp;self, handle: Handle)</code></a></td>
+<td><code>Result&lt;&amp;[u8]&gt;</code></td>
+<td>核对位置和代次，借用记录的精确有效范围。失效句柄返回 <code>Stale</code>。</td>
+</tr>
+<tr id="Slab::get_mut">
+<td><a href="#Slab::get_mut" title="Slab::get_mut"><code>Slab::get_mut(&amp;mut self, handle: Handle)</code></a></td>
+<td><code>Result&lt;&amp;mut [u8]&gt;</code></td>
+<td>原地修改已有记录。若长度变化，先分配新记录，写好内容后替换入口并释放旧记录。</td>
+</tr>
+<tr id="Slab::free">
+<td><a href="#Slab::free" title="Slab::free"><code>Slab::free(&amp;mut self, handle: Handle)</code></a></td>
+<td><code>Result&lt;()&gt;</code></td>
+<td>释放整条记录，旧句柄随即失效。重复释放返回 <code>Stale</code>。调用者负责更新所有引用该记录的索引。释放时不保证立即清零，<code>alloc</code> 返回的新记录才保证内容全零。</td>
+</tr>
+<tr id="Slab::validate">
+<td><a href="#Slab::validate" title="Slab::validate"><code>Slab::validate(&amp;self)</code></a></td>
+<td><code>Result&lt;()&gt;</code></td>
+<td>扫描分片的页目录、槽、连续页、代次和存活数，损坏返回 <code>Corrupt</code>。此检查只覆盖分配器，业务结构需单独校验。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="handle-的两个字段">Handle 的两个字段</h3>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>字段</th>
+<th>类型</th>
+<th>保存要求</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="Handle.offset">
+<td><a href="#Handle.offset" title="Handle.offset"><code>Handle.offset</code></a></td>
+<td><code>u64</code></td>
+<td>记录起点相对当前分片的字节偏移。应交给 <code>get</code>、<code>get_mut</code> 或 <code>free</code> 解析。</td>
+</tr>
+<tr class="m-member" id="Handle.generation">
+<td><a href="#Handle.generation" title="Handle.generation"><code>Handle.generation</code></a></td>
+<td><code>u64</code></td>
+<td>这次分配的代次，用来识别同一位置复用后的旧句柄。与 Worker 的配置代号相互独立。</td>
+</tr>
+</tbody>
+</table></div>
+<p>在同一把分片锁内成对保存这两个整数。句柄可复制，复制不会延长记录寿命。跨调用保留句柄时同时记住所属区域和分片，跨分片误用并不保证能被检出。编码到根区时明确指定字节序，避免把 Rust 结构体布局或进程指针写入共享内存。</p>
+<h2 id="竞争恢复与错误处理">竞争、恢复与错误处理</h2>
+<ul>
+<li><strong>锁忙</strong>时返回 <code>Busy</code>，两个闭包均未执行。让出事件循环，在后续调度中重试。类型或分片下标错误返回 <code>Invalid</code>。</li>
+<li><strong>容量不足</strong>时，单次 <code>alloc</code> 返回 <code>Full</code> 并保留已有记录。若一次更新需要多次分配，后续分配失败时由模块释放已经取得的临时记录。普通错误不会撤销前面的写入。</li>
+<li><strong>句柄过期</strong>时，访问外部保存的旧句柄会返回 <code>Stale</code>，可重新查找索引。若锁内的业务根指向了本应有效却已失效的记录，应返回 <code>Corrupt</code>，阻止其他进程继续使用损坏的索引。</li>
+<li><strong>持锁者异常退出</strong>后，Core 先校验分配器，再执行传入的业务校验。两项都通过且没有未完成的写入时才恢复。校验失败或上次写入中断会隔离该分片，即使部分数据仍能读取。</li>
+<li>读写闭包返回 <code>Corrupt</code> 也会触发<strong>分片隔离</strong>。后续访问返回 <code>Quarantined</code>，同一分片内的记录均停止使用。其他分片仍可继续工作。详见<a href="../../../docs/core/shared-memory/index.html#锁顺序与恢复">锁顺序与恢复</a>。</li>
+</ul>
+<h2 id="替换一条变长记录">替换一条变长记录</h2>
+<p>下面的独立程序在 16 字节根区保存最新一条记录的句柄。全零表示没有记录。业务约束是空根对应零条记录，有效根对应唯一一条记录。更新时先分配和填充新记录，再发布新句柄并释放旧记录，因此临时需要同时容纳新旧记录。</p>
+<p>将代码保存为依赖 <code>aeg-maia</code> 的 Rust 二进制工程的 <code>src/main.rs</code>，在 Linux 或 Windows 上执行 <code>cargo run</code>。程序直接创建独立映射以验证接口。接入模块时沿用上文的声明和挂接流程，保留 <code>replace</code>、<code>latest</code> 及校验函数即可。</p>
+<pre data-lang="rust"><code><span class="hljs-keyword">use</span> aeg_maia::memory::{Error, Handle, Region, <span class="hljs-type">Result</span>, SharedMemory, Slab, ZoneSpec};
+<span class="hljs-keyword">use</span> std::sync::Arc;
+
+<span class="hljs-keyword">fn</span> <span class="hljs-title function_">current</span>&lt;<span class="hljs-symbol">&#x27;a</span>&gt;(s: &amp;<span class="hljs-symbol">&#x27;a</span> Slab&lt;<span class="hljs-symbol">&#x27;_</span>&gt;) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;<span class="hljs-type">Option</span>&lt;(Handle, &amp;<span class="hljs-symbol">&#x27;a</span> [<span class="hljs-type">u8</span>])&gt;&gt; {
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">root</span> = s.<span class="hljs-title function_ invoke__">root</span>();
+    <span class="hljs-keyword">if</span> root.<span class="hljs-title function_ invoke__">len</span>() != <span class="hljs-number">16</span> {
+        <span class="hljs-keyword">return</span> <span class="hljs-title function_ invoke__">Err</span>(Error::Corrupt);
+    }
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">offset</span> = <span class="hljs-type">u64</span>::<span class="hljs-title function_ invoke__">from_le_bytes</span>(root[..<span class="hljs-number">8</span>].<span class="hljs-title function_ invoke__">try_into</span>().<span class="hljs-title function_ invoke__">map_err</span>(|_| Error::Corrupt)?);
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">generation</span> = <span class="hljs-type">u64</span>::<span class="hljs-title function_ invoke__">from_le_bytes</span>(root[<span class="hljs-number">8</span>..].<span class="hljs-title function_ invoke__">try_into</span>().<span class="hljs-title function_ invoke__">map_err</span>(|_| Error::Corrupt)?);
+    <span class="hljs-keyword">match</span> (s.<span class="hljs-title function_ invoke__">live</span>()?, offset, generation) {
+        (<span class="hljs-number">0</span>, <span class="hljs-number">0</span>, <span class="hljs-number">0</span>) =&gt; <span class="hljs-title function_ invoke__">Ok</span>(<span class="hljs-literal">None</span>),
+        (<span class="hljs-number">1</span>, _, _) =&gt; {
+            <span class="hljs-keyword">let</span> <span class="hljs-variable">h</span> = Handle { offset, generation };
+            <span class="hljs-keyword">let</span> <span class="hljs-variable">bytes</span> = s.<span class="hljs-title function_ invoke__">get</span>(h).<span class="hljs-title function_ invoke__">map_err</span>(|_| Error::Corrupt)?;
+            <span class="hljs-title function_ invoke__">Ok</span>(<span class="hljs-title function_ invoke__">Some</span>((h, bytes)))
+        }
+        _ =&gt; <span class="hljs-title function_ invoke__">Err</span>(Error::Corrupt),
+    }
+}
+
+<span class="hljs-keyword">fn</span> <span class="hljs-title function_">check</span>(s: &amp;Slab&lt;<span class="hljs-symbol">&#x27;_</span>&gt;) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;()&gt; {
+    <span class="hljs-title function_ invoke__">current</span>(s).<span class="hljs-title function_ invoke__">map</span>(|_| ())
+}
+
+<span class="hljs-keyword">fn</span> <span class="hljs-title function_">replace</span>(region: &amp;Region, bytes: &amp;[<span class="hljs-type">u8</span>]) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;()&gt; {
+    region.<span class="hljs-title function_ invoke__">with_slab</span>(<span class="hljs-number">0</span>, check, |s| {
+        <span class="hljs-keyword">let</span> <span class="hljs-variable">old</span> = <span class="hljs-title function_ invoke__">current</span>(s)?.<span class="hljs-title function_ invoke__">map</span>(|(h, _)| h);
+        <span class="hljs-keyword">let</span> <span class="hljs-variable">new</span> = s.<span class="hljs-title function_ invoke__">alloc</span>(bytes.<span class="hljs-title function_ invoke__">len</span>())?;
+        <span class="hljs-keyword">let</span> <span class="hljs-variable">dst</span> = s.<span class="hljs-title function_ invoke__">get_mut</span>(new).<span class="hljs-title function_ invoke__">map_err</span>(|_| Error::Corrupt)?;
+        dst.<span class="hljs-title function_ invoke__">copy_from_slice</span>(bytes);
+        <span class="hljs-keyword">let</span> <span class="hljs-variable">root</span> = s.<span class="hljs-title function_ invoke__">root_mut</span>();
+        root[..<span class="hljs-number">8</span>].<span class="hljs-title function_ invoke__">copy_from_slice</span>(&amp;new.offset.<span class="hljs-title function_ invoke__">to_le_bytes</span>());
+        root[<span class="hljs-number">8</span>..].<span class="hljs-title function_ invoke__">copy_from_slice</span>(&amp;new.generation.<span class="hljs-title function_ invoke__">to_le_bytes</span>());
+        <span class="hljs-keyword">if</span> <span class="hljs-keyword">let</span> <span class="hljs-variable">Some</span>(h) = old {
+            s.<span class="hljs-title function_ invoke__">free</span>(h).<span class="hljs-title function_ invoke__">map_err</span>(|_| Error::Corrupt)?;
+        }
+        <span class="hljs-title function_ invoke__">Ok</span>(())
+    })
+}
+
+<span class="hljs-keyword">fn</span> <span class="hljs-title function_">latest</span>(region: &amp;Region) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;<span class="hljs-type">Option</span>&lt;<span class="hljs-type">Vec</span>&lt;<span class="hljs-type">u8</span>&gt;&gt;&gt; {
+    region.<span class="hljs-title function_ invoke__">read_slab</span>(<span class="hljs-number">0</span>, check, |s| {
+        <span class="hljs-title function_ invoke__">Ok</span>(<span class="hljs-title function_ invoke__">current</span>(s)?.<span class="hljs-title function_ invoke__">map</span>(|(_, bytes)| bytes.<span class="hljs-title function_ invoke__">to_vec</span>()))
+    })
+}
+
+<span class="hljs-keyword">fn</span> <span class="hljs-title function_">main</span>() <span class="hljs-punctuation">-&gt;</span> std::result::<span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">Box</span>&lt;<span class="hljs-keyword">dyn</span> std::error::Error&gt;&gt; {
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">zones</span> = [ZoneSpec::<span class="hljs-title function_ invoke__">slab</span>(<span class="hljs-string">&quot;latest&quot;</span>, <span class="hljs-number">16</span> * <span class="hljs-number">1024</span>, <span class="hljs-number">16</span>)];
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">size</span> = SharedMemory::<span class="hljs-title function_ invoke__">minimum_zone_bytes</span>(&amp;zones)?;
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">memory</span> = Arc::<span class="hljs-title function_ invoke__">new</span>(SharedMemory::<span class="hljs-title function_ invoke__">create_with_zones</span>(size, &amp;zones)?);
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">region</span> = memory.<span class="hljs-title function_ invoke__">region</span>(<span class="hljs-string">&quot;latest&quot;</span>)?;
+    <span class="hljs-built_in">assert_eq!</span>(<span class="hljs-title function_ invoke__">latest</span>(&amp;region)?, <span class="hljs-literal">None</span>);
+    <span class="hljs-title function_ invoke__">replace</span>(&amp;region, <span class="hljs-string">b&quot;first&quot;</span>)?;
+    <span class="hljs-title function_ invoke__">replace</span>(&amp;region, <span class="hljs-string">b&quot;next&quot;</span>)?;
+    <span class="hljs-built_in">assert_eq!</span>(<span class="hljs-title function_ invoke__">replace</span>(&amp;region, &amp;[]), <span class="hljs-title function_ invoke__">Err</span>(Error::Invalid));
+    <span class="hljs-built_in">assert_eq!</span>(<span class="hljs-title function_ invoke__">replace</span>(&amp;region, &amp;[<span class="hljs-number">0</span>; <span class="hljs-number">16</span> * <span class="hljs-number">1024</span>]), <span class="hljs-title function_ invoke__">Err</span>(Error::Full));
+    <span class="hljs-built_in">assert_eq!</span>(<span class="hljs-title function_ invoke__">latest</span>(&amp;region)?.<span class="hljs-title function_ invoke__">as_deref</span>(), <span class="hljs-title function_ invoke__">Some</span>(<span class="hljs-string">b&quot;next&quot;</span>.<span class="hljs-title function_ invoke__">as_slice</span>()));
+    region.<span class="hljs-title function_ invoke__">read_slab</span>(<span class="hljs-number">0</span>, check, |s| s.<span class="hljs-title function_ invoke__">validate</span>())?;
+    <span class="hljs-title function_ invoke__">Ok</span>(())
+}</code></pre>
+<p>正常结束时没有输出。断言依次验证首次读取为空、两次替换后不会遗留旧记录、零长度和超容量请求失败后仍能读取 <code>next</code>，最后显式检查分配器。如果需要维护多条记录，可参考 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/containers/fifo.rs">Queue 的链表检查</a>和 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/containers/dict.rs">Dict 的分片索引</a>。</p>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/docs/core-shared-slab.md">docs/core-shared-slab.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/core/shared-containers/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>共享内存容器</a>
+    <a href="../../../docs/core/protocols/index.html">Core 与业务协议<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#声明区域与选择分片">声明区域与选择分片</a><a href="#region-读写入口">Region 读写入口</a><a href="#slab-分配与访问">Slab 分配与访问</a><a href="#竞争恢复与错误处理">竞争、恢复与错误处理</a><a href="#替换一条变长记录">替换一条变长记录</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/index.html">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

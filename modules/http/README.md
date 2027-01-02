@@ -141,7 +141,7 @@ flowchart TB
 
 ### 跟踪一次路径改写
 
-把这两项加入上面最小配置的 `[modules.http]` 内，放在第一条 `[[modules.http.routes]]` 之前。保存后先 `check`，再启动或[重载](../../README.md#配置与换代)。
+把这两项加入上面最小配置的 `[modules.http]` 内，放在第一条 `[[modules.http.routes]]` 之前。保存后先 `check`，再启动或[重载](../../README.md#按配置变化重载)。
 
 ```toml
 phase_modules = [
@@ -547,7 +547,42 @@ ws.onmessage = event => {
 - 升级后使用 `idle_timeout_ms`（默认 15 秒）。需要长期空闲连接时可调大该值，或让应用定期通信。分片和未收完的帧受 `body_timeout_ms` 和最低读速率约束，写帧沿用 HTTP 的写期限和速率限制。空闲超时或 worker 排空时尝试发送 1001。HTTP/1.1 本地会话等待关闭确认最多 5 秒，其他更短的期限仍生效。HTTP/2 和 HTTP/3 本地会话在此时发送关闭帧并结束该流。HTTP/3 重载交接 UDP 监听时，由原 worker 处理已建立会话的关闭握手，仍受排空期限约束。
 - `websocket = true` 不能与缓存、静态目录或自定义响应混用。可与[反向代理](#websocket-反向代理)组合。目前不协商压缩扩展，不支持通用 CONNECT 隧道。
 
-自定义业务可用 [`Router::with_handler_factory`](src/router.rs) 为目标路由绑定实现了 [`Handler::websocket`](src/types.rs) 的处理器。返回 `Err(Response::empty(403))` 可拒绝握手，返回 `Ok(Upgrade::new(session))` 则创建独立会话。可用 `with_protocol` 选择客户端提供的子协议。[Rust 示例及接口](src/websocket.rs) 展示了按会话保存状态和响应消息的方式。需要主动推送时实现 `Session::poll_outbound`，队列为空时保存唤醒器并返回 `Action::None`。限制队列长度并通过 `buffered_bytes` 报告保留容量，所有回调都应快速返回。
+#### 自定义 WebSocket 会话
+
+通过 [`Router::with_handler_factory`](src/router.rs) 为目标路由绑定实现了 [`Handler::websocket`](src/types.rs) 的处理器。返回 `Err(Response::empty(403))` 可拒绝握手，返回 `Ok(Upgrade::new(session))` 则创建独立会话。可用 `Upgrade::with_protocol` 选择客户端已经提供的子协议。下面的处理器对每个会话独立计数，收到第二条完整消息时返回 `received 2`。
+
+```rust
+use maia_module_http::{Handler, HttpContext, Response};
+use maia_module_http::websocket::{Action, Message, Session, Upgrade};
+
+pub struct Counter;
+struct Client(u64);
+
+impl Handler for Counter {
+    fn websocket(&self, _ctx: &HttpContext) -> Result<Upgrade, Response> {
+        Ok(Upgrade::new(Client(0)))
+    }
+}
+
+impl Session for Client {
+    fn on_message(&mut self, _message: Message) -> Action {
+        self.0 += 1;
+        Action::Send(Message::Text(format!("received {}", self.0)))
+    }
+}
+```
+
+[`Session`](src/websocket.rs) 需要实现 `Send`。每个 WebSocket 会话都有独立状态，即使多个会话共用一条 HTTP/2 或 HTTP/3 连接。回调在 Worker 上运行，应快速返回。
+
+| 接口 | 参数与返回值 | 调用时机和约定 |
+| --- | --- | --- |
+| `Session::on_message` | `(&mut self, Message) -> Action` | 必须实现。收到重组和校验完成的 `Message::Text(String)` 或 `Message::Binary(Vec<u8>)` 后调用一次。 |
+| `Session::poll_outbound` | `(&mut self, &Waker) -> Action` | 可选的主动推送。队列为空时保存最新唤醒器的克隆并返回 `Action::None`，有新数据时唤醒。每次调用都重新检查队列，并限制队列容量。 |
+| `Session::on_pong` | `(&mut self, &[u8])` | 收到 Pong 时读取载荷，可用于匹配之前发出的 Ping。默认不处理。 |
+| `Session::on_close` | `(&mut self, Option<u16>, &str)` | 收到有效关闭帧时触发，包括对本端关闭的确认。参数为可选状态码和原因。传输异常时可能没有关闭帧，需要在所有退出路径释放的资源交给 `Drop` 管理。 |
+| `Session::buffered_bytes` | `(&self) -> usize` | 返回会话持有的应用缓冲容量，计入 `max_buffer_bytes`。默认返回 0。 |
+
+一次回调可返回一个动作。使用 `Action::None` 暂不发送，`Action::Send(message)` 发送完整消息，`Action::Ping(data)` 的载荷最多 125 字节，`Action::Close { code, reason }` 需要协议允许发送的关闭码和最多 123 字节的 UTF-8 原因。当前动作写完后才继续下一次消息或推送回调。
 
 ## 路由、限额与日志
 
@@ -795,6 +830,54 @@ pub fn register_http(registry: &mut Registry) -> Result<(), String> {
 
 上例返回的 `Router` 会在 worker 启动时绑定到实际接入的监听。如果用中间件包装 `Router`，请把原 `HttpContext` 传给内部路由器，保留接入监听和站点匹配信息。独立调用 `Router::new` 得到的默认匹配器只使用模块顶层的 `routes` 和 `sites`。独立构建时，`config.route_handlers()` 和 `Router::new` 使用各自的 Core 上下文管理器，首次绑定上游时需要能读取凭据文件。`route.build_handler()` 仍可单独构建内联响应、静态文件、`fastcgi_pass`、`proxy_pass` 和 `proxy_backends` 路由。遇到 `proxy_upstream` 时，它会因缺少组配置而报错。自定义工厂可用 `config.site_for_route(route)` 查看所属站点。站点代理和命名上游请将工厂收到的原始路由引用传给 `handlers.build(route)`，以便绑定站点的上游和健康状态。使用独立监听路由或站点后，此方法会拒绝克隆、自行构造或来自另一份配置的代理路由，避免误用同名全局上游。如果自定义处理器包装了其他处理器，请转发 `Handler::on_worker_start`，让内部代理绑定 Host 策略和共享状态、注册探测，并让静态文件处理器初始化线程池。未绑定 worker 策略的代理会省略 `X-Forwarded-Host`。`Router` 会为每个不同的处理器实例调用一次该方法。
 
+#### 从 Rust 查询 HTTP 配置
+
+在 Worker 工厂中可直接使用传入的 `&HttpConfig`。在其他模块的配置检查中，可通过 `HttpConfig::parse(config.modules.get("http"))?` 解析同一份配置。以下方法来自 [HTTP 配置](src/config.rs)、[监听配置](src/config/listeners.rs)和[路由器](src/router.rs)。
+
+| 接口 | 参数与返回值 | 使用说明 |
+| --- | --- | --- |
+| `HttpConfig::parse` | `(Option<&toml::Value>) -> Result<Self, String>` | 解析并校验 HTTP 模块表，传 `None` 使用默认配置。此步骤不做文件 I/O。启动前仍需运行装配应用的 `check -c`。 |
+| `HttpConfig::has_listeners` | `(&self) -> bool` | 检查是否声明了任何监听，包括字符串和表形式的监听。 |
+| `HttpConfig::enabled_versions` | `(&self) -> &[String]` | 读取模块默认版本列表。监听可单独覆盖版本。 |
+| `HttpConfig::supports` | `(&self, &str) -> bool` | 检查是否有监听支持指定版本，如 `"v2"`。没有监听时检查模块默认版本。 |
+| `HttpConfig::validate_cleartext_hosts` | `(&self, &str, &[String]) -> Result<(), String>` | 按版本逐一确认主机能通过某个明文监听的 Host 和站点选择。此方法不检查具体业务路由及公网可达性。 |
+| `HttpConfig::connection_limit_for` | `(&self, IpAddr) -> usize` | 把 IPv4 映射地址还原为 IPv4 后查询限额，未命中例外时取 `max_connections_per_ip`，0 表示不限制该 IP。 |
+| `HttpConfig::effective_keep_alive_timeout_ms` | `(&self) -> u64` | 获取持久连接等待下一次请求的毫秒数。未设置时取 `idle_timeout_ms`。 |
+| `HttpConfig::effective_proxy_response_timeout_ms` | `(&self) -> u64` | 获取模块级代理响应等待毫秒数。未设置时取 `idle_timeout_ms`。路由仍可单独覆盖。 |
+
+#### 直接创建处理器
+
+需要独立构建处理器时，可以使用下列公开入口。要复用配置中的命名组、站点和本代 TLS 上下文，请沿用上面的 `handlers.build(route)`。
+
+| 接口 | 参数 | 构造结果与约束 |
+| --- | --- | --- |
+| `StaticFileHandler::open` | `&Path` | 在 Unix 或 Windows 上打开并持有[静态根目录](src/static_files.rs)的句柄。目录无法打开时返回错误。 |
+| `FastCgiHandler::new` | `&str, Option<&str>` | 校验[上游地址与脚本](src/reverse_proxy/fastcgi.rs)，此时不连接上游。地址用 `host:port` 或 Unix 上的 `unix:/绝对路径`，脚本使用应用主机的绝对文件名。 |
+| `ProxyBackend::new` | `impl Into<String>` | 创建[节点配置](src/reverse_proxy/balance.rs)，默认权重 1，节点并发上限 256，继承组的 TLS 策略。 |
+| `ReverseProxyHandler::from_authority` | `&str` | 构建[单节点代理](src/reverse_proxy.rs)，如 `"https://api.example.org"`。HTTPS 默认使用系统信任根。 |
+| `ReverseProxyHandler::from_upstream` | `&str, Option<&ProxyTlsConfig>` | 指定单节点 TLS 策略。裸 `host:port` 传入策略后也会启用 TLS。 |
+| `ReverseProxyHandler::from_backends` | `&[ProxyBackend], Option<&ProxyTlsConfig>, Option<&ProxyHealthConfig>` | 为 1 至 64 个地址互异、传输方式一致的节点建立平滑加权轮询组。节点 TLS 配置可覆盖组策略。健康检查设置 `path` 后启用主动 GET 探测。每 Worker 的整组并发默认上限为 512。 |
+| `ReverseProxyHandler::from_backends_with_limit` | 同上，末尾追加 `max_in_flight: usize` | 显式指定每 Worker 的整组并发上限，取值 1 至 65536。各节点上限仍分别生效。 |
+
+除 `ProxyBackend::new` 直接返回节点配置外，表中的构造函数均返回 `Result<Self, String>`。下面的两台上游在每个 Worker 内合计最多处理 80 个并发请求，任一节点最多处理 50 个。
+
+```rust
+use maia_module_http::{ProxyBackend, ReverseProxyHandler};
+
+pub fn make_proxy() -> Result<ReverseProxyHandler, String> {
+    let mut nodes = [
+        ProxyBackend::new("127.0.0.1:9001"),
+        ProxyBackend::new("127.0.0.1:9002"),
+    ];
+    for node in &mut nodes {
+        node.max_in_flight = 50;
+    }
+    ReverseProxyHandler::from_backends_with_limit(&nodes, None, None, 80)
+}
+```
+
+#### 选择请求和响应的处理方式
+
 | 业务场景 | 接口与行为 |
 | --- | --- |
 | 小请求 | 实现 `Handler::handle(&HttpContext) -> Response`。默认使用 `BodyMode::Buffer`，缓冲请求体最多 1 MiB，缓冲响应体最多 64 KiB。 |
@@ -813,7 +896,16 @@ pub fn register_http(registry: &mut Registry) -> Result<(), String> {
 
 HTTP/2 和 HTTP/3 的未知长度响应在用完流量控制额度时允许有界预读，以便在恰好读完正文时及时结束流。HTTP/3 在定长读取器从上游等待中唤醒时也允许预读，最多在流内暂存一个字节。HTTP/2 发送较短的定长同步响应时，若流控允许且当前批次连同帧头和正文不超过预留的 8 KiB，会在排入响应头的同一轮读取一次正文。HTTP/3 通过 `http3_coalesce_small_responses` 单独控制此行为。这两个版本的异步读取器仍等待单独调度。HTTP/1 在上游响应头之后已经收齐不超过 4 KiB 的定长正文且预算允许时，会合并写出。Linux 和 macOS 上的明文 HTTP/1 可以直接接管超过 4 KiB 的定长预读数据，连同响应头分片写出，之后复用这块空间接收余下正文。对于上游分块响应，解码器每次最多合并 64 段已缓冲的有效载荷，且不超过 8 KiB 或调用方提供的空间。已有数据可交付时，不再等待读取下一块。
 
-HTTP/1 调用 `Exchange::poll_http1`，默认实现转调 `poll`。只转发 `poll` 的自定义包装器仍按 8 KiB 为上游分块响应预留解码缓冲。如需按需扩容，应同时转发 `poll_http1` 和其缓冲提示。
+#### 异步响应体的超时与缓冲提示
+
+包装 [`Exchange`](src/types.rs) 时，除了转发 `poll`，还需保留底层响应体的超时标记和 HTTP/1 缓冲提示。
+
+| 接口 | 参数或类型 | 使用约定 |
+| --- | --- | --- |
+| `Exchange::take_body_timeout` | `(&mut self) -> Option<Arc<AtomicBool>>` | 传输层接收 `ExchangePoll::Ready` 后取一次标记，默认 `None`。需要识别超时时，与读取器共享初值为 `false` 的标记。仅在等待读取器期间响应期限到达时，传输层才在释放读取器前以 `Release` 写入 `true`。客户端写阻塞、取消和停机均保持 `false`。 |
+| `Exchange::poll_http1` | 在 `poll` 的参数后增加 `&mut Option<Http1BodyHint>` | 默认转调 `poll`。包装器要把该参数一并传入底层的 `poll_http1`。只转发 `poll` 时，上游分块响应仍按固定的 8 KiB 预留解码缓冲。 |
+| `Http1BodyHint::Complete` | 无附加值 | 定长正文已全部缓冲。传输层可以在发送响应头前一次读完正文，短读会被视为失败。 |
+| `Http1BodyHint::Grow` | `Arc<AtomicUsize>` | 读取器先写入扩容后需要保留的总容量，再返回 `io::ErrorKind::Interrupted`。传输层预留成功后再次调用读取器，此时才可扩容。预算不足时释放读取器。 |
 
 普通 `BodySink` 在上传完成后返回最终响应。回调和 `Read` 数据源在 worker 上同步执行，应尽快返回。普通流式响应遇到读取错误（含 `WouldBlock`）或定长响应提前结束时，HTTP/1 关闭连接，HTTP/2 和 HTTP/3 重置该流。只有通过 `ExchangePoll::Ready` 交付的非阻塞读取器可以在注册唤醒后返回 `WouldBlock`，等待下一次就绪事件。
 

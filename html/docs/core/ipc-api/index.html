@@ -1,0 +1,394 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>控制消息与 Linux 平台接口 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=d8ecd41329eb">
+
+<script defer src="../../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../../docs/_static/search.js?v=17e919bf09dc"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/index.html">快速开始</a><a href="../../../docs/config/index.html">配置参考</a><a href="../../../docs/reports/index.html">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/index.html">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/index.html" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/index.html" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a><div class="m-sub"><a href="../../../docs/core/index.html">架构与启动</a><a href="../../../docs/core/new-module/index.html">从零创建业务模块</a><a href="../../../docs/core/module-api/index.html">Module 与 Registry 接口</a><a href="../../../docs/core/worker-api/index.html">WorkerContext 与运行时服务</a><a href="../../../docs/core/status-api/index.html">进程状态与配置类型</a><a href="../../../docs/core/network-api/index.html">Core 网络接口</a><a href="../../../docs/core/quic-api/index.html">QUIC 应用与客户端接口</a><a href="../../../docs/core/workers/index.html">模块与事件循环</a><a href="../../../docs/core/listeners/index.html">监听、连接与解析</a><a href="../../../docs/core/timer/index.html">定时器接口</a><a href="../../../docs/core/timer-runtime/index.html">定时器调度</a><a href="../../../docs/core/ipc/index.html">IPC 与内存</a><a href="../../../docs/core/ipc-api/index.html" aria-current="page">控制消息与 Linux 平台接口</a><a href="../../../docs/core/shared-memory/index.html">跨代共享内存</a><a href="../../../docs/core/shared-api/index.html">共享内存通用接口</a><a href="../../../docs/core/shared-containers/index.html">共享内存容器</a><a href="../../../docs/core/shared-slab/index.html">Slab 与动态分配接口</a><a href="../../../docs/core/protocols/index.html">Core 与业务协议</a></div>
+<a href="../../../docs/http/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/index.html">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/core/index.html">Core 运行时</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>控制消息与 Linux 平台接口</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/core/index.html">架构与启动</a><a href="../../../docs/core/new-module/index.html">从零创建业务模块</a><a href="../../../docs/core/module-api/index.html">Module 与 Registry 接口</a><a href="../../../docs/core/worker-api/index.html">WorkerContext 与运行时服务</a><a href="../../../docs/core/status-api/index.html">进程状态与配置类型</a><a href="../../../docs/core/network-api/index.html">Core 网络接口</a><a href="../../../docs/core/quic-api/index.html">QUIC 应用与客户端接口</a><a href="../../../docs/core/workers/index.html">模块与事件循环</a><a href="../../../docs/core/listeners/index.html">监听、连接与解析</a><a href="../../../docs/core/timer/index.html">定时器接口</a><a href="../../../docs/core/timer-runtime/index.html">定时器调度</a><a href="../../../docs/core/ipc/index.html">IPC 与内存</a><a href="../../../docs/core/ipc-api/index.html" aria-current="page">控制消息与 Linux 平台接口</a><a href="../../../docs/core/shared-memory/index.html">跨代共享内存</a><a href="../../../docs/core/shared-api/index.html">共享内存通用接口</a><a href="../../../docs/core/shared-containers/index.html">共享内存容器</a><a href="../../../docs/core/shared-slab/index.html">Slab 与动态分配接口</a><a href="../../../docs/core/protocols/index.html">Core 与业务协议</a></details>
+    <article data-page="core" class="m-prose"><h1>控制消息与 Linux 平台接口</h1><details class="m-page-nav"><summary>本页目录</summary><nav aria-label="本页导航"><a href="#如何读控制帧">如何读控制帧</a><a href="#linux-通道与就绪等待">Linux 通道与就绪等待</a></nav></details><p>需要给另一个 Worker 发送业务数据时，使用 <a href="../../../docs/core/worker-api/index.html#跨-worker-消息与控制-ipc"><code>ctx.peer_transport</code></a>。排查启动、换代和读者恢复时，可按本页核对 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/master.rs">Master</a> 和 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/worker.rs">Worker</a> 交换的控制消息。控制通道由 Core 管理，业务模块没有写入该通道的句柄。</p>
+<h2 id="如何读控制帧">如何读控制帧</h2>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/ipc.rs"><code>aeg_maia::ipc</code></a> 提供 Linux 和 Windows 共用的二进制编解码接口。同一个 Master 和它启动的 Worker 使用相同的协议版本。两个 Master 之间的<a href="../../../docs/ops/upgrade/index.html#二进制热升级">二进制升级</a>使用单独的交接协议。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>接口</th>
+<th>返回值</th>
+<th>使用约定</th>
+</tr>
+</thead>
+<tbody>
+<tr id="Packet::encode">
+<td><a href="#Packet::encode" title="Packet::encode"><code>Packet::encode(&amp;self)</code></a></td>
+<td><code>io::Result&lt;Vec&lt;u8&gt;&gt;</code></td>
+<td>生成完整消息。<code>ControlMessage</code> 的帧头与负载合计最多 <code>MAX_FRAME_SIZE</code>（256 KiB）。</td>
+</tr>
+<tr id="Packet::decode">
+<td><a href="#Packet::decode" title="Packet::decode"><code>Packet::decode(bytes)</code></a></td>
+<td><code>io::Result&lt;Self&gt;</code></td>
+<td>从完整数据报解码。用 <code>ControlMessage::decode</code> 同时检查长度、负载字段与尾随字节。</td>
+</tr>
+<tr id="Packet::descriptor_count">
+<td><a href="#Packet::descriptor_count" title="Packet::descriptor_count"><code>Packet::descriptor_count(&amp;self)</code></a></td>
+<td><code>usize</code></td>
+<td>指明本消息要求附带的文件描述符数。描述符由通道单独传递。</td>
+</tr>
+<tr id="FrameHeader::encode">
+<td><a href="#FrameHeader::encode" title="FrameHeader::encode"><code>FrameHeader::encode(&amp;self)</code></a></td>
+<td><code>io::Result&lt;[u8; HEADER_SIZE]&gt;</code></td>
+<td>按小端序编码帧头。消息编号使用协议中的固定值。</td>
+</tr>
+<tr id="FrameHeader::decode">
+<td><a href="#FrameHeader::decode" title="FrameHeader::decode"><code>FrameHeader::decode(bytes)</code></a></td>
+<td><code>io::Result&lt;FrameHeader&gt;</code></td>
+<td>只接受恰好 <code>HEADER_SIZE</code>（20 字节）的头。核对 <code>FRAME_MAGIC</code>（<code>MAIA</code>）、<code>FRAME_VERSION</code>（11）、类型与描述符数量，并要求 <code>flags</code> 和 <code>reserved</code> 为 0。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="启动成员和退出">启动、成员和退出</h3>
+<p>下表列出 v11 的 <code>kind</code> 编号。就绪、激活和完全退出是不同的时点。排查某个槽位时，还要核对进程实例号 <code>incarnation</code>，避免把补拉前的事件算给新 Worker。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>消息</th>
+<th>编号与方向</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="ControlMessage::Init">
+<td><a href="#ControlMessage::Init" title="ControlMessage::Init"><code>ControlMessage::Init</code></a></td>
+<td>1 · Master → Worker</td>
+<td><code>InitFrame</code> 带展开的配置和 <code>WorkerIdentity</code>。若快照过大，配置预检就会失败。</td>
+</tr>
+<tr class="m-member" id="ControlMessage::Ready">
+<td><a href="#ControlMessage::Ready" title="ControlMessage::Ready"><code>ControlMessage::Ready</code></a></td>
+<td>2 · Worker → Master</td>
+<td>模块启动完成，等待激活。</td>
+</tr>
+<tr class="m-member" id="ControlMessage::Activate">
+<td><a href="#ControlMessage::Activate" title="ControlMessage::Activate"><code>ControlMessage::Activate</code></a></td>
+<td>3 · Master → Worker</td>
+<td>允许接纳新工作。UDP 的读取权还要按监听交接。</td>
+</tr>
+<tr class="m-member" id="ControlMessage::PrepareUpgrade">
+<td><a href="#ControlMessage::PrepareUpgrade" title="ControlMessage::PrepareUpgrade"><code>ControlMessage::PrepareUpgrade</code></a></td>
+<td>22 · Master → Worker</td>
+<td>新 Master 先准备接入资源，暂时保持 <code>accepting = false</code>，等待正式激活。</td>
+</tr>
+<tr class="m-member" id="ControlMessage::Activated">
+<td><a href="#ControlMessage::Activated" title="ControlMessage::Activated"><code>ControlMessage::Activated</code></a></td>
+<td>4 · Worker → Master</td>
+<td>确认激活或升级准备完成。升级准备阶段收到此帧时，新 Worker 仍未获准接入。</td>
+</tr>
+<tr class="m-member" id="ControlMessage::Quit">
+<td><a href="#ControlMessage::Quit" title="ControlMessage::Quit"><code>ControlMessage::Quit</code></a></td>
+<td>5 · Master → Worker</td>
+<td>停止接纳新工作，开始排空。</td>
+</tr>
+<tr class="m-member" id="ControlMessage::Quiesced">
+<td><a href="#ControlMessage::Quiesced" title="ControlMessage::Quiesced"><code>ControlMessage::Quiesced</code></a></td>
+<td>6 · Worker → Master</td>
+<td>确认已停止接纳，存量工作仍可能继续。进程退出需另行确认。</td>
+</tr>
+<tr class="m-member" id="ControlMessage::AddPeer">
+<td><a href="#ControlMessage::AddPeer" title="ControlMessage::AddPeer"><code>ControlMessage::AddPeer</code></a></td>
+<td>7 · Master → Worker</td>
+<td>用 <code>PeerInfo</code> 更新可通信进程的身份。</td>
+</tr>
+<tr class="m-member" id="ControlMessage::RemovePeer">
+<td><a href="#ControlMessage::RemovePeer" title="ControlMessage::RemovePeer"><code>ControlMessage::RemovePeer</code></a></td>
+<td>8 · Master → Worker</td>
+<td>按 <code>PeerKey</code> 中的槽位和实例号删除对应成员。</td>
+</tr>
+<tr class="m-member" id="ControlMessage::Failed">
+<td><a href="#ControlMessage::Failed" title="ControlMessage::Failed"><code>ControlMessage::Failed</code></a></td>
+<td>9 · Worker → Master</td>
+<td>通过 <code>FailureFrame</code> 报告失败原因。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="udp-读取权与托管恢复">UDP 读取权与托管恢复</h3>
+<p>普通 UDP、QUIC 的<a href="../../../docs/http/quic/index.html#接收队列与换代">队列换代</a>和托管 UDP 的<a href="../../../docs/stream/recovery/index.html#故障恢复">会话恢复</a>有不同的确认条件。判断托管恢复是否完成时，还要核对访问期 <code>access</code> 和登记通道的 <code>epoch</code>。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>消息</th>
+<th>编号与方向</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="ControlMessage::UdpOwnership">
+<td><a href="#ControlMessage::UdpOwnership" title="ControlMessage::UdpOwnership"><code>ControlMessage::UdpOwnership</code></a></td>
+<td>10 · Master → Worker</td>
+<td>用布尔值授予或撤销整组 UDP 读取权。</td>
+</tr>
+<tr class="m-member" id="ControlMessage::UdpRelease">
+<td><a href="#ControlMessage::UdpRelease" title="ControlMessage::UdpRelease"><code>ControlMessage::UdpRelease</code></a></td>
+<td>11 · 双向</td>
+<td>Master 指定需释放的监听索引，Worker 停止相应读取后回送同一组严格递增的索引。</td>
+</tr>
+<tr class="m-member" id="ControlMessage::QuitAwaitUdp">
+<td><a href="#ControlMessage::QuitAwaitUdp" title="ControlMessage::QuitAwaitUdp"><code>ControlMessage::QuitAwaitUdp</code></a></td>
+<td>12 · Master → Worker</td>
+<td>立即停止新接入，等待已提交的 UDP 交接完成后退出。</td>
+</tr>
+<tr class="m-member" id="ControlMessage::UdpGrant">
+<td><a href="#ControlMessage::UdpGrant" title="ControlMessage::UdpGrant"><code>ControlMessage::UdpGrant</code></a></td>
+<td>13 · Master → Worker</td>
+<td>先启用已完成交接的一部分队列。</td>
+</tr>
+<tr class="m-member" id="ControlMessage::StopManagedUdp">
+<td><a href="#ControlMessage::StopManagedUdp" title="ControlMessage::StopManagedUdp"><code>ControlMessage::StopManagedUdp</code></a></td>
+<td>17 · Master → Worker</td>
+<td>仅暂停指定访问期的托管 UDP 运行时，其他业务可继续。</td>
+</tr>
+<tr class="m-member" id="ControlMessage::ManagedUdpStopped">
+<td><a href="#ControlMessage::ManagedUdpStopped" title="ControlMessage::ManagedUdpStopped"><code>ControlMessage::ManagedUdpStopped</code></a></td>
+<td>18 · Worker → Master</td>
+<td>通过独立控制通道确认已停止相应访问期的托管处理。</td>
+</tr>
+<tr class="m-member" id="ControlMessage::RestoreManagedUdp">
+<td><a href="#ControlMessage::RestoreManagedUdp" title="ControlMessage::RestoreManagedUdp"><code>ControlMessage::RestoreManagedUdp</code></a></td>
+<td>19 · Master → Worker</td>
+<td>旧访问期必须匹配，且新访问期必须递增。交付新的登记通道，在原 Worker 内重建托管运行时。</td>
+</tr>
+<tr class="m-member" id="ControlMessage::RegistryLost">
+<td><a href="#ControlMessage::RegistryLost" title="ControlMessage::RegistryLost"><code>ControlMessage::RegistryLost</code></a></td>
+<td>20 · Worker → Master</td>
+<td>报告登记通道中断，携带原访问期和通道代号。</td>
+</tr>
+<tr class="m-member" id="ControlMessage::RegistryResume">
+<td><a href="#ControlMessage::RegistryResume" title="ControlMessage::RegistryResume"><code>ControlMessage::RegistryResume</code></a></td>
+<td>21 · Master → Worker</td>
+<td>在相同访问期内<a href="../../../docs/stream/recovery/index.html#更换登记通道">更换登记通道</a>。<code>through</code> 表示已有终态的连续前缀，只需继续处理尚未确认的后缀。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="日志文件重开">日志文件重开</h3>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>消息</th>
+<th>编号与方向</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="ControlMessage::ReopenLog">
+<td><a href="#ControlMessage::ReopenLog" title="ControlMessage::ReopenLog"><code>ControlMessage::ReopenLog</code></a></td>
+<td>14 · Master → Worker</td>
+<td>Linux 按日志文件首次出现的顺序指定索引，附带新文件描述符。</td>
+</tr>
+<tr class="m-member" id="ControlMessage::ReopenHandle">
+<td><a href="#ControlMessage::ReopenHandle" title="ControlMessage::ReopenHandle"><code>ControlMessage::ReopenHandle</code></a></td>
+<td>15 · Master → Worker</td>
+<td>Windows 由 Worker 复制 Master 的句柄并核对文件身份。</td>
+</tr>
+<tr class="m-member" id="ControlMessage::LogReopened">
+<td><a href="#ControlMessage::LogReopened" title="ControlMessage::LogReopened"><code>ControlMessage::LogReopened</code></a></td>
+<td>16 · Worker → Master</td>
+<td>返回索引和结果。替换失败时保留旧文件。</td>
+</tr>
+</tbody>
+</table></div>
+<p>Linux 的 14、19 和 21 号控制帧各带一个文件描述符。Windows 通过句柄复制或经验证的命名管道完成对应操作。运行中可按<a href="../../../docs/ops/rotation/index.html#日志轮转与-reopen">日志轮转与重开</a>检查实际输出。</p>
+<h2 id="linux-通道与就绪等待">Linux 通道与就绪等待</h2>
+<p>以下 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/platform/linux.rs"><code>aeg_maia::platform</code> 接口</a> 仅在 Linux 公开。Windows 进程机制见 <a href="../../../docs/ops/windows/index.html#windows-运行方式">Windows 运行方式</a>。业务连接的就绪事件通过 <a href="../../../docs/core/network-api/index.html">Core 网络接口</a> 订阅。</p>
+<p>下面的独立程序创建一对本地端点，发送一个不带描述符的就绪帧。它只在本进程内测试编解码和事件等待，无需启动 Master。</p>
+<pre data-lang="rust"><code><span class="hljs-keyword">use</span> aeg_maia::ipc::ControlMessage;
+<span class="hljs-keyword">use</span> aeg_maia::platform::{Channel, Poller};
+<span class="hljs-keyword">use</span> std::{io, os::fd::AsRawFd};
+
+<span class="hljs-keyword">fn</span> <span class="hljs-title function_">main</span>() <span class="hljs-punctuation">-&gt;</span> io::<span class="hljs-type">Result</span>&lt;()&gt; {
+    <span class="hljs-keyword">let</span> (tx, rx) = Channel::<span class="hljs-title function_ invoke__">pair</span>()?;
+    <span class="hljs-keyword">let</span> <span class="hljs-keyword">mut </span><span class="hljs-variable">poller</span> = Poller::<span class="hljs-title function_ invoke__">new</span>()?;
+    poller.<span class="hljs-title function_ invoke__">add</span>(rx.<span class="hljs-title function_ invoke__">as_raw_fd</span>(), <span class="hljs-number">42</span>)?;
+    tx.<span class="hljs-title function_ invoke__">send</span>(&amp;ControlMessage::Ready, <span class="hljs-literal">None</span>)?;
+    <span class="hljs-built_in">assert!</span>(poller.<span class="hljs-title function_ invoke__">wait</span>(<span class="hljs-number">1000</span>)?.<span class="hljs-title function_ invoke__">contains</span>(&amp;<span class="hljs-number">42</span>));
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">frame</span> = rx.recv::&lt;ControlMessage&gt;()?.<span class="hljs-title function_ invoke__">expect</span>(<span class="hljs-string">&quot;ready frame&quot;</span>);
+    <span class="hljs-built_in">assert!</span>(matches!(frame.message, ControlMessage::Ready));
+    <span class="hljs-built_in">assert!</span>(frame.fd.<span class="hljs-title function_ invoke__">is_none</span>());
+    poller.<span class="hljs-title function_ invoke__">delete</span>(rx.<span class="hljs-title function_ invoke__">as_raw_fd</span>())
+}</code></pre>
+<h3 id="消息与描述符所有权">消息与描述符所有权</h3>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>接口</th>
+<th>返回值或字段类型</th>
+<th>使用约定</th>
+</tr>
+</thead>
+<tbody>
+<tr id="Channel::pair">
+<td><a href="#Channel::pair" title="Channel::pair"><code>Channel::pair()</code></a></td>
+<td><code>io::Result&lt;(Channel, Channel)&gt;</code></td>
+<td>创建非阻塞的 Unix <code>SOCK_SEQPACKET</code> 端点对，设置 close-on-exec。每个数据报保留消息边界。</td>
+</tr>
+<tr id="Channel::from_owned">
+<td><a href="#Channel::from_owned" title="Channel::from_owned"><code>Channel::from_owned(fd)</code></a></td>
+<td><code>Channel</code></td>
+<td>接管已有 Unix 顺序包套接字的 <code>OwnedFd</code>，不复制、不修改标志。收发仍按非阻塞方式执行。</td>
+</tr>
+<tr id="Channel::send">
+<td><a href="#Channel::send" title="Channel::send"><code>Channel::send(msg, fd)</code></a></td>
+<td><code>io::Result&lt;()&gt;</code></td>
+<td>传入 <code>&amp;T</code>（<code>T: Packet</code>）和 <code>Option&lt;RawFd&gt;</code>。数量不符报 <code>InvalidInput</code>，发送不会接管原描述符。遇到 <code>WouldBlock</code> 时保留消息及描述符，待可写后再试。</td>
+</tr>
+<tr id="Channel::recv">
+<td><a href="#Channel::recv" title="Channel::recv"><code>Channel::recv&lt;T&gt;()</code></a></td>
+<td><code>io::Result&lt;Option&lt;Received&lt;T&gt;&gt;&gt;</code></td>
+<td>一次解码一帧。<code>Ok(None)</code> 表示暂时无数据，对端关闭会返回 <code>UnexpectedEof</code>。完整帧上限 <code>MAX_PACKET</code> 等于 <code>MAX_FRAME_SIZE</code>。</td>
+</tr>
+<tr class="m-member" id="Received.message">
+<td><a href="#Received.message" title="Received.message"><code>Received.message</code></a></td>
+<td><code>T</code></td>
+<td>已解码的消息。</td>
+</tr>
+<tr class="m-member" id="Received.fd">
+<td><a href="#Received.fd" title="Received.fd"><code>Received.fd</code></a></td>
+<td><code>Option&lt;OwnedFd&gt;</code></td>
+<td>由接收方持有，设置了 close-on-exec。未转移所有权时随对象释放。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="事件与信号">事件与信号</h3>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>接口</th>
+<th>返回值</th>
+<th>使用约定</th>
+</tr>
+</thead>
+<tbody>
+<tr id="Poller::new">
+<td><a href="#Poller::new" title="Poller::new"><code>Poller::new()</code></a></td>
+<td><code>io::Result&lt;Poller&gt;</code></td>
+<td>创建 epoll 实例，独立实例初始每批最多 128 个事件。</td>
+</tr>
+<tr id="Poller::add">
+<td><a href="#Poller::add" title="Poller::add"><code>Poller::add(fd, token)</code></a></td>
+<td><code>io::Result&lt;()&gt;</code></td>
+<td>登记可读事件。传入借用的 <code>RawFd</code> 和调用方分配的 <code>u64</code> 标识。</td>
+</tr>
+<tr id="Poller::wait">
+<td><a href="#Poller::wait" title="Poller::wait"><code>Poller::wait(timeout_ms)</code></a></td>
+<td><code>io::Result&lt;Vec&lt;u64&gt;&gt;</code></td>
+<td>返回就绪标识。0 表示立即检查，-1 表示无限等待。超时或被中断时可返回空列表，事件循环应继续检查定时任务。</td>
+</tr>
+<tr id="Poller::delete">
+<td><a href="#Poller::delete" title="Poller::delete"><code>Poller::delete(fd)</code></a></td>
+<td><code>io::Result&lt;()&gt;</code></td>
+<td>从 epoll 删除监听，不关闭调用方持有的描述符。</td>
+</tr>
+<tr id="Signals::new">
+<td><a href="#Signals::new" title="Signals::new"><code>Signals::new()</code></a></td>
+<td><code>io::Result&lt;Signals&gt;</code></td>
+<td>Master 在启动线程和派生子进程前调用。在当前线程屏蔽所管理的信号，创建非阻塞 signalfd。销毁对象只关闭描述符，保留线程的信号掩码。</td>
+</tr>
+<tr id="Signals::drain">
+<td><a href="#Signals::drain" title="Signals::drain"><code>Signals::drain()</code></a></td>
+<td><code>io::Result&lt;Vec&lt;i32&gt;&gt;</code></td>
+<td>读完当前可用的信号编号。管理范围为 HUP、TERM、INT、QUIT、CHLD、USR1、USR2。</td>
+</tr>
+<tr id="platform::reset_worker_signals">
+<td><a href="#platform::reset_worker_signals" title="platform::reset_worker_signals"><code>platform::reset_worker_signals()</code></a></td>
+<td><code>io::Result&lt;()&gt;</code></td>
+<td>Linux 子进程关闭继承的 signalfd 后，由 Core 恢复 TERM 和 INT 的默认处理、忽略 PIPE，并解除受管信号的屏蔽。</td>
+</tr>
+<tr id="platform::send_signal">
+<td><a href="#platform::send_signal" title="platform::send_signal"><code>platform::send_signal(pid, signal)</code></a></td>
+<td><code>io::Result&lt;()&gt;</code></td>
+<td>把两个 <code>i32</code> 参数传给系统的 <code>kill</code>，失败返回系统错误。管理 Maia 服务时使用<a href="../../../docs/ops/index.html#进程控制与-pid-文件">进程控制命令</a>核对目标。</td>
+</tr>
+</tbody>
+</table></div>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/docs/core-ipc-api.md">docs/core-ipc-api.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/core/ipc/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>IPC 与内存</a>
+    <a href="../../../docs/core/shared-memory/index.html">跨代共享内存<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#如何读控制帧">如何读控制帧</a><a href="#linux-通道与就绪等待">Linux 通道与就绪等待</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/index.html">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

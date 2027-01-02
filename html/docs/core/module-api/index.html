@@ -1,0 +1,511 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Module 与 Registry 接口 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=d8ecd41329eb">
+
+<script defer src="../../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../../docs/_static/search.js?v=17e919bf09dc"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/index.html">快速开始</a><a href="../../../docs/config/index.html">配置参考</a><a href="../../../docs/reports/index.html">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/index.html">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/index.html" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/index.html" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a><div class="m-sub"><a href="../../../docs/core/index.html">架构与启动</a><a href="../../../docs/core/new-module/index.html">从零创建业务模块</a><a href="../../../docs/core/module-api/index.html" aria-current="page">Module 与 Registry 接口</a><a href="../../../docs/core/worker-api/index.html">WorkerContext 与运行时服务</a><a href="../../../docs/core/status-api/index.html">进程状态与配置类型</a><a href="../../../docs/core/network-api/index.html">Core 网络接口</a><a href="../../../docs/core/quic-api/index.html">QUIC 应用与客户端接口</a><a href="../../../docs/core/workers/index.html">模块与事件循环</a><a href="../../../docs/core/listeners/index.html">监听、连接与解析</a><a href="../../../docs/core/timer/index.html">定时器接口</a><a href="../../../docs/core/timer-runtime/index.html">定时器调度</a><a href="../../../docs/core/ipc/index.html">IPC 与内存</a><a href="../../../docs/core/ipc-api/index.html">控制消息与 Linux 平台接口</a><a href="../../../docs/core/shared-memory/index.html">跨代共享内存</a><a href="../../../docs/core/shared-api/index.html">共享内存通用接口</a><a href="../../../docs/core/shared-containers/index.html">共享内存容器</a><a href="../../../docs/core/shared-slab/index.html">Slab 与动态分配接口</a><a href="../../../docs/core/protocols/index.html">Core 与业务协议</a></div>
+<a href="../../../docs/http/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/index.html">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/core/index.html">Core 运行时</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>Module 与 Registry 接口</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/core/index.html">架构与启动</a><a href="../../../docs/core/new-module/index.html">从零创建业务模块</a><a href="../../../docs/core/module-api/index.html" aria-current="page">Module 与 Registry 接口</a><a href="../../../docs/core/worker-api/index.html">WorkerContext 与运行时服务</a><a href="../../../docs/core/status-api/index.html">进程状态与配置类型</a><a href="../../../docs/core/network-api/index.html">Core 网络接口</a><a href="../../../docs/core/quic-api/index.html">QUIC 应用与客户端接口</a><a href="../../../docs/core/workers/index.html">模块与事件循环</a><a href="../../../docs/core/listeners/index.html">监听、连接与解析</a><a href="../../../docs/core/timer/index.html">定时器接口</a><a href="../../../docs/core/timer-runtime/index.html">定时器调度</a><a href="../../../docs/core/ipc/index.html">IPC 与内存</a><a href="../../../docs/core/ipc-api/index.html">控制消息与 Linux 平台接口</a><a href="../../../docs/core/shared-memory/index.html">跨代共享内存</a><a href="../../../docs/core/shared-api/index.html">共享内存通用接口</a><a href="../../../docs/core/shared-containers/index.html">共享内存容器</a><a href="../../../docs/core/shared-slab/index.html">Slab 与动态分配接口</a><a href="../../../docs/core/protocols/index.html">Core 与业务协议</a></details>
+    <article data-page="core" class="m-prose"><h1>Module 与 Registry 接口</h1><details class="m-page-nav"><summary>本页目录</summary><nav aria-label="本页导航"><a href="#注册模块实例">注册模块实例</a><a href="#加载配置与运行入口">加载配置与运行入口</a><a href="#校验顺序与检查结果">校验顺序与检查结果</a><a href="#配置展开与-tls">配置展开与 TLS</a><a href="#tcpudp-与-quic-监听">TCP、UDP 与 QUIC 监听</a><a href="#共享区与变量">共享区与变量</a><a href="#启动与提交">启动与提交</a><a href="#连接与事件循环">连接与事件循环</a><a href="#排空与停止">排空与停止</a><a href="#控制命令与重载边界">控制命令与重载边界</a><a href="#查阅完整的-rust-类型定义">查阅完整的 Rust 类型定义</a></nav></details><p>最小模块只需实现 <code>Module::name</code>，其余方法都有默认实现。第一次接入可以先完成<a href="../../../docs/core/new-module/index.html">从零创建业务模块</a>，再按下表跳转到所需方法的签名和调用约定。</p>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>要做的事</th>
+<th>从哪些方法开始</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>注册并校验实例</td>
+<td><a href="#modulename"><code>name</code></a>、<a href="#registryregister"><code>Registry::register</code></a>、<a href="#modulevalidate"><code>validate</code></a>，有模块专用文件时加 <a href="#moduleexpand_config"><code>expand_config</code></a></td>
+</tr>
+<tr>
+<td>接收 TCP 连接</td>
+<td><a href="#modulelisteners"><code>listeners</code></a>、<a href="#moduleon_connection"><code>on_connection</code></a>、<a href="#moduletick"><code>tick</code></a></td>
+</tr>
+<tr>
+<td>接收普通 UDP 数据</td>
+<td><a href="#moduleudp_listeners"><code>udp_listeners</code></a>、<a href="#moduleudp_policy"><code>udp_policy</code></a>，托管会话还需 <a href="#moduleudp_handler"><code>udp_handler</code></a></td>
+</tr>
+<tr>
+<td>提供 QUIC 服务</td>
+<td><a href="#moduleudp_listeners"><code>udp_listeners</code></a>、<a href="#moduleis_quic_listener"><code>is_quic_listener</code></a>、<a href="#modulevalidate_and_declare_tls"><code>validate_and_declare_tls</code></a></td>
+</tr>
+<tr>
+<td>共享数据或注册变量</td>
+<td><a href="#moduleshared_zones"><code>shared_zones</code></a>、<a href="#moduleregister_variables"><code>register_variables</code></a>、<a href="#modulevalidate_variables"><code>validate_variables</code></a></td>
+</tr>
+<tr>
+<td>在 Worker 中持有状态</td>
+<td><a href="#modulestart"><code>start</code></a>、<a href="#modulequiesce"><code>quiesce</code></a>、<a href="#moduleis_drained"><code>is_drained</code></a>、<a href="#modulestop"><code>stop</code></a></td>
+</tr>
+</tbody>
+</table></div>
+<p>下文按实际调用阶段说明 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/module.rs">Module 和 Registry</a>。代码块只列签名，省略实现体和默认实现中未使用参数的前导下划线。<code>Registry</code> 指业务模块注册表，<code>variables::Registry</code> 指变量注册表。类型可从以下路径导入，按需保留。</p>
+<pre data-lang="rust"><code><span class="hljs-keyword">use</span> aeg_maia::{
+    config::{Config, ConfigSource},
+    memory::{RegionSpec, SharedMemory, ZoneSpec},
+    module::{
+        Module, QuicReceiveQueues, Registry,
+        UdpPolicy, WorkerContext,
+    },
+    net::{
+        <span class="hljs-keyword">self</span>, AcceptedConnection, ListenerBinding,
+        ListenerSpec,
+        tls::{
+            CertificateDeclaration, ClientTlsDeclaration,
+            TlsContextManager, TlsContextSpec,
+        },
+    },
+    peer, variables,
+};
+<span class="hljs-keyword">use</span> std::{path::Path, sync::Arc};</code></pre>
+<p>接口中的 <code>ctx</code> 参数见 <a href="../../../docs/core/worker-api/index.html#workercontext-字段速查">WorkerContext 字段速查</a>。监听、就绪订阅和非阻塞读写的配合方式见 <a href="../../../docs/core/network-api/index.html">Core 网络接口</a>。</p>
+<h2 id="注册模块实例">注册模块实例</h2>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/module.rs">Module</a> 要求 <code>Send + Sync</code>。Linux 的单线程 Master 直接 <code>fork</code>，Windows 的 Worker 重新运行同一个程序并构造等价的注册表。构造器、注册函数、校验和规划回调不得启动线程、初始化异步运行时、创建套接字或持锁跨越 <code>fork</code>。同一配置可能被多次规划，实例名、声明内容和顺序都要稳定。</p>
+<h3 id="registrynew"><code>Registry::new</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">new</span>() <span class="hljs-punctuation">-&gt;</span> <span class="hljs-keyword">Self</span>;</code></pre>
+<p>创建空注册表，等价于 <code>Registry::default()</code>。Core 提供日志服务，只有业务模块需要注册。空注册表也可以配合仅包含 Core 配置的程序运行。</p>
+<h3 id="modulename"><code>Module::name</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">name</span>(&amp;<span class="hljs-keyword">self</span>) <span class="hljs-punctuation">-&gt;</span> &amp;<span class="hljs-type">str</span>;</code></pre>
+<p><strong>唯一必须实现的方法。</strong> 返回在整个实例生命周期内保持不变的名字。例如返回 <code>&quot;hello&quot;</code> 时，Core 在 <code>[modules.hello]</code> 中查找配置。一个类型可创建多个实例，给每个实例不同的名字。此方法没有错误返回，名字不合法会在注册时被拒绝。</p>
+<h3 id="registryregister"><code>Registry::register</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">register</span>(
+    &amp;<span class="hljs-keyword">mut</span> <span class="hljs-keyword">self</span>,
+    module: Arc&lt;<span class="hljs-keyword">dyn</span> Module&gt;,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>按调用顺序保存实例。实例名区分大小写，空名、重名、包含 <code>::</code> 或恰为 <code>logging</code>、<code>include</code> 的名字均返回 <code>Err</code>，失败的实例不会加入表中。装配入口声明的实例列表须与实际注册结果和顺序一致。</p>
+<h3 id="registrymodules"><code>Registry::modules</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">modules</span>(&amp;<span class="hljs-keyword">self</span>) <span class="hljs-punctuation">-&gt;</span> &amp;[Arc&lt;<span class="hljs-keyword">dyn</span> Module&gt;];</code></pre>
+<p>借用按注册顺序排列的实例切片。可用 <code>registry.modules().iter().map(|m| m.name())</code> 核对实例顺序。Worker 正序启动，逆序停止。例如 B 启动时需要 A 已完成初始化，就先注册 A，再注册 B。</p>
+<h2 id="加载配置与运行入口">加载配置与运行入口</h2>
+<h3 id="configload-和-configvalidate"><code>Config::load</code> 和 <code>Config::validate</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">load</span>(path: <span class="hljs-keyword">impl</span> <span class="hljs-title class_">AsRef</span>&lt;Path&gt;) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;<span class="hljs-keyword">Self</span>, <span class="hljs-type">String</span>&gt;;
+<span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">validate</span>(&amp;<span class="hljs-keyword">self</span>) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">String</span>&gt;;</code></pre>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/config.rs">Config::load</a> 接收入口 TOML 文件路径，展开通用 <code>include</code>，再调用 <code>Config::validate</code> 检查进程、内存、日志及模块值中的非有限浮点数等约束。已有内存配置可直接调用 <code>validate</code>。两者都不需要业务注册表。</p>
+<p><code>Config.modules</code> 的类型是 <code>BTreeMap&lt;String, toml::Value&gt;</code>。Core 保留模块值，由各模块解析字段、应用默认值、拒绝非法组合。验证整个应用请使用下面的 <code>check</code>。</p>
+<h3 id="aeg_maiacheck"><code>aeg_maia::check</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">check</span>(
+    path: <span class="hljs-keyword">impl</span> <span class="hljs-title class_">AsRef</span>&lt;Path&gt;,
+    registry: &amp;Registry,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;Config, <span class="hljs-type">String</span>&gt;;</code></pre>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/lib.rs">检查入口</a> 借用业务注册表，返回完成模块扩展和校验的配置。错误通过 <code>Err(String)</code> 返回。检查会读取所需的 TLS 文件，但不启动 Worker、不绑定监听，也不创建 PID 和日志输出文件。运行时仍可能因端口占用或文件权限失败。</p>
+<h3 id="aeg_maiacheck_with_variables"><code>aeg_maia::check_with_variables</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">check_with_variables</span>(
+    path: <span class="hljs-keyword">impl</span> <span class="hljs-title class_">AsRef</span>&lt;Path&gt;,
+    registry: &amp;Registry,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(Config, variables::Registry), <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>执行与 <code>check</code> 相同的检查，额外返回本次校验使用的不可变变量表。适合在测试或嵌入程序中核对模块间的变量引用，无需再注册一遍。</p>
+<h3 id="aeg_maiarun"><code>aeg_maia::run</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">run</span>(
+    path: <span class="hljs-keyword">impl</span> <span class="hljs-title class_">AsRef</span>&lt;Path&gt;,
+    registry: Registry,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>接收入口路径并取得业务注册表的所有权，在前台运行 Master，正常停机后返回 <code>Ok(())</code>。启动失败或进程后端不可用时返回 <code>Err</code>。即使刚做过 <code>check</code>，运行时也会重新加载。Linux 要求 Master 在每次 <code>fork</code> 前保持单线程。Windows 的自定义入口须允许 Worker 用等价注册表重入，保留 <code>AEG_MAIA_WORKER_BOOTSTRAP</code> 环境变量。</p>
+<h3 id="aeg_maiaclimain"><code>aeg_maia::cli::main</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">main</span>(
+    make_registry: <span class="hljs-title function_ invoke__">fn</span>() <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;Registry, <span class="hljs-type">String</span>&gt;,
+) <span class="hljs-punctuation">-&gt;</span> std::process::ExitCode;</code></pre>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/cli.rs">统一命令行入口</a> 接收一个能构造新注册表的函数指针。程序可直接从自己的 <code>main</code> 返回该退出码。帮助、状态查询、停止、重新打开日志和两种重载都跳过注册表工厂。<code>check</code>、<code>run</code>、升级和重启新 Master 时需要注册表。命令失败时打印错误并返回失败退出码。</p>
+<h2 id="校验顺序与检查结果">校验顺序与检查结果</h2>
+<p>从文件执行 <code>check</code>、启动和实际进行的重载共用<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/lib.rs">加载流程</a>。定位失败时，按以下次序检查。</p>
+<ol>
+<li>Core 展开入口及包含文件，校验 Core 字段。Linux 和 Windows 再核对 CPU 掩码。</li>
+<li>按注册顺序，只为配置节存在的实例调用 <code>expand_config</code>。然后尝试<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/ipc.rs">编码完整 Init 快照</a>，过大或无法编码的配置在这里失败。</li>
+<li>Registry 拒绝 <code>[modules.logging]</code> 和未知实例。先收集<strong>所有</strong>模块的证书提供者，再逐个模块执行 <code>validate_and_declare_tls</code>、准备入站 TLS、调用 <code>client_tls_policies</code> 并准备出站 TLS。完成后核对提供者是否均被引用。</li>
+<li>检查 TCP 监听、UDP 接收策略和资源约束，再生成共享区计划。托管 UDP 的处理器也会在规划时构造和检查。</li>
+<li>注册 Core 内置日志变量和全部业务变量，冻结变量表，先校验日志模板，再校验各业务消费者。</li>
+<li>Linux 和 Windows 另按目标平台的<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/ownership.rs">原生布局</a>核对共享区、对齐开销与容量预算。</li>
+</ol>
+<p>第 3 至 5 步是下面三种 Registry 校验方法共用的范围。它们直接接收 <code>&amp;Config</code>，不会替调用方展开文件、运行 <code>expand_config</code>、检查完整 IPC 快照或核算目标平台映射大小。任一步返回 <code>Err</code> 都会中止本次校验。</p>
+<h3 id="registryvalidate"><code>Registry::validate</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">validate</span>(&amp;<span class="hljs-keyword">self</span>, config: &amp;Config) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>只需要判断业务配置能否通过校验时使用。成功返回 <code>Ok(())</code>，不保留变量表或 TLS 上下文。</p>
+<h3 id="registryvalidate_with_variables"><code>Registry::validate_with_variables</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">validate_with_variables</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    config: &amp;Config,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;variables::Registry, <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>成功后取得本次校验时冻结的变量表。即使只取变量表，仍会检查 TLS、监听和共享区声明。</p>
+<h3 id="registryvalidate_with_contexts"><code>Registry::validate_with_contexts</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">validate_with_contexts</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    config: &amp;Config,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(variables::Registry, TlsContextManager), <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>同时返回变量表和准备好的 TLS 上下文管理器，供调用方持有。结果只对应本次配置，不会安装到全局或业务注册表。</p>
+<h2 id="配置展开与-tls">配置展开与 TLS</h2>
+<p>这里的 <code>Option&lt;&amp;toml::Value&gt;</code> 只表示当前实例的配置节。未配置的已注册实例也会收到 <code>None</code>，模块需明确选择禁用、使用默认值或报错。接收 <code>&amp;Config</code> 的方法可读取整份配置。声明回调中的 <code>Err</code> 会使检查或建代失败，错误信息应写明字段和原因，不要包含密钥内容。</p>
+<h3 id="moduleexpand_config"><code>Module::expand_config</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">expand_config</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    config: &amp;<span class="hljs-keyword">mut</span> toml::Value,
+    directory: &amp;Path,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;<span class="hljs-type">Vec</span>&lt;ConfigSource&gt;, <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>Core 合并通用 <code>include</code> 后传入可修改的模块值和<strong>入口文件所在目录</strong>。默认不改值，返回空列表。只有需导入模块专用文件时才覆盖。Worker 不会对收到的快照再次执行此回调。</p>
+<p>通过 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/config.rs">ConfigSource::open</a> 打开普通文件，从返回的 <code>File</code> 直接读取数据并写回 <code>config</code>。需要拒绝末级符号链接或重解析点时用 <code>open_no_follow</code>。释放文件句柄，返回所有输入的 <code>ConfigSource</code>，供 Master 按文件身份排查 PID 和日志冲突。读取或解析失败时返回 <code>Err</code>。</p>
+<h3 id="modulecertificate_providers"><code>Module::certificate_providers</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">certificate_providers</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    config: <span class="hljs-type">Option</span>&lt;&amp;toml::Value&gt;,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;<span class="hljs-type">Vec</span>&lt;CertificateDeclaration&gt;, <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>在任何入站上下文准备前声明动态证书，默认返回空列表。每条<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/tls/provider.rs">声明</a>包含本地绑定名、非空且互异的 DNS 名称和稳定的配置标识。证书与私钥字段都要引用同一个 <code>provider://模块名/绑定名</code>。重复声明、缺失引用或未使用的提供者都会使校验失败。证书发布操作留到 Worker 阶段。</p>
+<h3 id="modulevalidate_and_declare_tls"><code>Module::validate_and_declare_tls</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">validate_and_declare_tls</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    config: <span class="hljs-type">Option</span>&lt;&amp;toml::Value&gt;,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;<span class="hljs-type">Vec</span>&lt;TlsContextSpec&gt;, <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>Registry 调用此方法校验实例并收集<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/tls/context.rs">入站 TLS 策略</a>。默认先调用 <code>self.validate(config)?</code>，再返回空列表。<strong>覆盖后须自行完成业务校验</strong>，Registry 不会再单独调用 <code>validate</code>。每个上下文用模块内唯一名称，声明证书路径或提供者引用，禁用的传输将对应 ALPN 设为 <code>None</code>。</p>
+<h3 id="modulevalidate"><code>Module::validate</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">validate</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    config: <span class="hljs-type">Option</span>&lt;&amp;toml::Value&gt;,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>默认返回 <code>Ok(())</code>。无需入站 TLS 的模块通常只覆盖此方法，解析本实例的配置并校验字段。对不支持的字段、越界值或缺失的必填项返回 <code>Err</code>。不要把解析结果写进正在服务的实例。</p>
+<h3 id="moduleclient_tls_policies"><code>Module::client_tls_policies</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">client_tls_policies</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    config: <span class="hljs-type">Option</span>&lt;&amp;toml::Value&gt;,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;<span class="hljs-type">Vec</span>&lt;ClientTlsDeclaration&gt;, <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>本实例的入站 TLS 准备完成后，列出<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/tls/client.rs">出站策略</a>的位置、有效策略及 TCP 或 QUIC 的 ALPN 组合，默认返回空列表。使用系统信任根的隐式默认策略也要声明。空的 <code>protocols</code> 仅用于校验显式文件，不会创建可连接的协议上下文。</p>
+<h2 id="tcpudp-与-quic-监听">TCP、UDP 与 QUIC 监听</h2>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net.rs">监听声明</a>的 <code>name</code> 必须非空、不含 <code>::</code>，在本模块同一传输内唯一。<code>address</code> 用数字 IP 和非零端口。同一种传输、同一地址族和端口下，重复 IP 或通配 IP 与具体 IP 冲突。TCP 和 UDP 可以使用相同端口。声明阶段只返回数据，由 Master 管理套接字。</p>
+<h3 id="modulelisteners"><code>Module::listeners</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">listeners</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    config: &amp;Config,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;<span class="hljs-type">Vec</span>&lt;ListenerSpec&gt;, <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>根据配置列出本实例需要的 TCP 监听。默认返回空列表。每个本地名都应能由 <code>on_connection</code> 识别，非法地址应在解析或规划时返回错误。</p>
+<h3 id="registrylistener_plan"><code>Registry::listener_plan</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">listener_plan</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    config: &amp;Config,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;<span class="hljs-type">Vec</span>&lt;ListenerBinding&gt;, <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>按模块注册顺序调用 <code>listeners</code>，再按各模块声明顺序生成带实例名、本地名和地址的绑定列表。声明错误或地址冲突返回 <code>Err</code>。可在单元测试中核对路由归属，无需占用端口。</p>
+<h3 id="moduleudp_listeners"><code>Module::udp_listeners</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">udp_listeners</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    config: &amp;Config,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;<span class="hljs-type">Vec</span>&lt;ListenerSpec&gt;, <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>一次列出本实例所有普通 UDP 和 QUIC 地址，默认返回空列表。实际分配到某个 Worker 的接收队列可能只覆盖部分地址，不能假设每个 Worker 都持有全部监听。</p>
+<h3 id="registryudp_listener_plan"><code>Registry::udp_listener_plan</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">udp_listener_plan</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    config: &amp;Config,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;<span class="hljs-type">Vec</span>&lt;ListenerBinding&gt;, <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>调用 <code>udp_listeners</code>，检查 UDP 名称和地址并按声明顺序返回绑定列表。此方法不检查接收策略。测试队列数量、平台限制或托管源地址冲突时，改用 <code>Registry::validate</code> 或 <code>aeg_maia::check</code>。</p>
+<h3 id="moduleudp_policy"><code>Module::udp_policy</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">udp_policy</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    config: &amp;Config,
+    name: &amp;<span class="hljs-type">str</span>,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;UdpPolicy, <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>完整规划时按监听本地名选择接收方式。默认返回 <code>Ok(UdpPolicy::PlainSingle)</code>。不符合目标平台或与 QUIC 策略冲突时校验失败。</p>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>策略</th>
+<th>接收方式</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>PlainSingle</code></td>
+<td>每个地址一个接收方。QUIC 监听也须保留这个返回值，实际队列另选。</td>
+</tr>
+<tr>
+<td><code>PlainGroup(n)</code></td>
+<td>Linux 的固定队列组，<code>n</code> 为 1 至 256。模块需处理分给本 Worker 的每个队列。</td>
+</tr>
+<tr>
+<td><code>SharedConcurrent</code></td>
+<td>Windows 多个 Worker 并发读取同一个独占绑定的套接字。</td>
+</tr>
+<tr>
+<td><code>Managed(plan)</code></td>
+<td>Core 管理会话、源地址池和交接。还要实现 <code>udp_handler</code>。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="moduleis_quic_listener"><code>Module::is_quic_listener</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">is_quic_listener</span>(&amp;<span class="hljs-keyword">self</span>, name: &amp;<span class="hljs-type">str</span>) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">bool</span>;</code></pre>
+<p>收到本地监听名后标记其协议用途。默认 <code>false</code>。只有通过 Core QUIC 服务端处理的地址才返回 <code>true</code>。该判断会影响接收队列和跨代转发，同名监听的用途必须稳定。</p>
+<h3 id="modulequic_receive_queues"><code>Module::quic_receive_queues</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">quic_receive_queues</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    config: &amp;Config,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;QuicReceiveQueues, <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>每次接收规划中，遇到本模块首个 QUIC 地址时调用一次，结果应用于其全部 QUIC 地址。Linux 默认 <code>PerWorker</code> 按初始 Worker 数建组。<code>Auto</code> 允许预留备用队列，<code>AtLeast(n)</code> 至少预留指定数量，范围 1 至 256，Windows 拒绝该显式下限。地址持续绑定时队列组大小不变，超过已有容量的要求会使重载失败。</p>
+<h3 id="moduleudp_handler"><code>Module::udp_handler</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">udp_handler</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    config: &amp;Config,
+    name: &amp;<span class="hljs-type">str</span>,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;<span class="hljs-type">Box</span>&lt;<span class="hljs-keyword">dyn</span> net::udp::Handler&gt;, <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>为指定的托管 UDP 监听构造处理器。默认返回 <code>Err</code>。在<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/udp.rs">预检</a>时 Core 检查请求格式版本和操作容量后丢弃该实例，在<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/udp/runtime.rs">Worker 内</a>于模块启动前重新构造。不要在构造过程中打开资源或依赖 <code>start</code> 已执行。构造失败会阻止规划或 Worker 初始化。</p>
+<h2 id="共享区与变量">共享区与变量</h2>
+<h3 id="moduleshared_regions"><code>Module::shared_regions</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">shared_regions</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    config: &amp;Config,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;<span class="hljs-type">Vec</span>&lt;RegionSpec&gt;, <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>旧接口按本地名称和字节数声明共享区，默认返回空列表。由 <code>shared_zones</code> 的默认实现调用。若覆盖了后者，需要自行决定是否合并这些声明。</p>
+<h3 id="moduleshared_zones"><code>Module::shared_zones</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">shared_zones</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    config: &amp;Config,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;<span class="hljs-type">Vec</span>&lt;ZoneSpec&gt;, <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>默认把 <code>shared_regions</code> 的每一项转换成单分片的原始字节区。需要类型化布局、分片或业务键版本时直接返回<a href="../../../docs/core/shared-api/index.html#声明区域与分片">完整的区域声明</a>。保持区域顺序和布局跨代兼容，提前按容量上限规划。不能把进程内指针、Rust 容器、连接或 <code>WorkerContext</code> 写入共享映射。</p>
+<h3 id="registryzone_plan"><code>Registry::zone_plan</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">zone_plan</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    config: &amp;Config,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;<span class="hljs-type">Vec</span>&lt;ZoneSpec&gt;, <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>调用 <code>shared_zones</code>，将本地名称限定为 <code>实例名::区域名</code>，再追加托管 UDP 所需区域。空名、名称含 <code>::</code>、重名、零字节、零分片或零版本都会失败。结果是声明列表，计算实际共享内存大小时还要计入锁、对齐及其他管理开销。</p>
+<h3 id="registryshared_plan"><code>Registry::shared_plan</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">shared_plan</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    config: &amp;Config,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;<span class="hljs-type">Vec</span>&lt;RegionSpec&gt;, <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>先运行 <code>zone_plan</code>，再返回只保留限定名和每分片字节数的兼容视图。完整布局检查使用 <code>zone_plan</code>，避免丢失分片数、版本和类型信息。</p>
+<h3 id="moduleregister_variables"><code>Module::register_variables</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">register_variables</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    config: &amp;Config,
+    variables: &amp;<span class="hljs-keyword">mut</span> variables::RegistryBuilder,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>在 Core 内置只读变量之后，把变量名和惰性取值函数加入构建器，默认直接成功。遇到重名应向上传递注册错误。注册时不要执行取值函数或捕获活动请求、Worker 资源。</p>
+<h3 id="modulevalidate_variables"><code>Module::validate_variables</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">validate_variables</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    config: &amp;Config,
+    variables: &amp;variables::Registry,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>所有模块完成注册且日志模板通过校验后，使用只读变量表检查本模块消费的变量。允许引用注册顺序靠后的模块提供的名字。默认直接成功，遇到未知变量可返回含字段位置的错误。</p>
+<h3 id="registryvariable_plan"><code>Registry::variable_plan</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">variable_plan</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    config: &amp;Config,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;variables::Registry, <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>单独执行上述变量注册、冻结和校验流程，成功后返回不可变的<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/variables.rs">变量定义</a>。注册冲突、日志模板引用未知名字或模块拒绝配置均返回 <code>Err</code>。取值函数留在进程内，不通过 IPC 传递。</p>
+<h2 id="启动与提交">启动与提交</h2>
+<p>Linux Worker 继承 Master 准备的变量表和 TLS 上下文。<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/windows.rs">Windows Worker</a> 从控制通道接收已展开的配置快照，重新运行 <code>Registry::validate_with_contexts</code>，核对 TLS 材料摘要、托管 UDP 计划并重建共享区布局。Windows 上启动和补拉时，进程仍需能读取这一代声明的证书与信任根。</p>
+<h3 id="modulestart"><code>Module::start</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">start</span>(&amp;<span class="hljs-keyword">self</span>, ctx: &amp;WorkerContext) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>每个 Worker 按注册顺序调用一次。默认直接成功。使用本进程的 <code>ctx</code> 初始化私有状态、取得已准备的服务句柄，必要时创建后台线程。此时还未允许接收新 TCP 连接。所有模块都成功后，Worker 才报告 <code>Ready</code>。</p>
+<p>如果第 3 个模块返回 <code>Err</code>，<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/worker.rs">Worker</a> 会先调用第 3 个模块的 <code>stop</code>，然后按第 2、第 1 个模块的顺序清理，后续模块不启动。这里不经过 <code>quiesce</code>。初始化一半时也必须能安全执行 <code>stop</code>。</p>
+<h3 id="moduleon_generation_committed"><code>Module::on_generation_committed</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">on_generation_committed</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    generation: <span class="hljs-type">u64</span>,
+    shared: &amp;Arc&lt;SharedMemory&gt;,
+);</code></pre>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/master.rs">Master</a> 在首次启动或换代提交后按注册顺序调用，每个成功提交的代只调用一次。默认无操作。同代补拉不会触发此回调。这里没有错误返回，也无法再请求回滚。只执行耗时有界的非阻塞通知，例如向共享区写入原子标记。</p>
+<p><code>generation</code> 为当前 Master 内的代号。跨二进制升级时，如需在同一映射中比较提交顺序，先用 <code>shared.generation_id(generation)</code> 转成映射范围的代号。</p>
+<h2 id="连接与事件循环">连接与事件循环</h2>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/worker.rs">Worker 主循环</a> 先处理控制消息及托管 UDP，随后分派进程间消息、网络就绪和允许接入的新连接，再推进定时器和各模块的 <code>tick</code>。每次回调都要限制工作量，遇到等待条件就交还控制权。单个客户端的协议错误应在连接内部处理，避免结束整个 Worker。</p>
+<h3 id="moduleaccept_budget"><code>Module::accept_budget</code></h3>
+<pre data-lang="rust"><code><span class="hljs-meta">#[cfg(target_os = <span class="hljs-string">&quot;linux&quot;</span>)]</span>
+<span class="hljs-keyword">fn</span> <span class="hljs-title function_">accept_budget</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    ctx: &amp;WorkerContext,
+    budget: <span class="hljs-type">usize</span>,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">usize</span>;</code></pre>
+<p>仅 Linux 多 Worker 模式在取得接入互斥锁前调用。<code>budget</code> 是 Core 给当前监听的批次上限，返回值只能缩小它。返回 <code>0</code> 可暂时让出本轮，当前实现最多连续让出 3 次。默认在上限大于 1 且 <code>prefer_single_accept</code> 为真时返回 1，否则原样返回。不要阻塞或提前占用连接名额。</p>
+<h3 id="moduleprefer_single_accept"><code>Module::prefer_single_accept</code></h3>
+<pre data-lang="rust"><code><span class="hljs-meta">#[cfg(target_os = <span class="hljs-string">&quot;linux&quot;</span>)]</span>
+<span class="hljs-keyword">fn</span> <span class="hljs-title function_">prefer_single_accept</span>(&amp;<span class="hljs-keyword">self</span>, ctx: &amp;WorkerContext) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">bool</span>;</code></pre>
+<p>默认 <code>false</code>。Linux 上可根据当前 Worker 的负载返回 <code>true</code>，让默认的 <code>accept_budget</code> 把本轮缩到一个连接。自定义 <code>accept_budget</code> 后，是否调用这个提示方法由模块决定。</p>
+<h3 id="moduleon_connection"><code>Module::on_connection</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">on_connection</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    listener: &amp;<span class="hljs-type">str</span>,
+    connection: AcceptedConnection,
+    ctx: &amp;WorkerContext,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">String</span>&gt;;</code></pre>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/acceptor.rs">接入器</a> 释放互斥锁后，传入模块本地监听名并移交非阻塞 TCP 连接的所有权。默认返回 <code>Err</code>。返回错误时 Core 记录警告并继续处理其他连接。模块负责释放被拒绝的连接，将仍需处理的连接保存在 Worker 私有状态中。</p>
+<h3 id="moduleon_peer_message"><code>Module::on_peer_message</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">on_peer_message</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    message: peer::PeerMessage,
+    ctx: &amp;WorkerContext,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>接收其他 Worker 直接发送给本实例的消息，传输层已核对发送方身份。默认返回 <code>Err</code>。错误仅拒绝该消息并记录警告。排空期间仍可收到消息，处理时要区分未完成的工作和新请求。</p>
+<h3 id="moduleon_network_ready"><code>Module::on_network_ready</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">on_network_ready</span>(
+    &amp;<span class="hljs-keyword">self</span>,
+    ids: &amp;[<span class="hljs-type">u64</span>],
+    ctx: &amp;WorkerContext,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>Linux 同步套接字唤醒调用 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/direct.rs">net::dispatch_ready</a> 并返回 <code>true</code> 时，Core 按就绪顺序将同一模块连续的一组本地 ID 交给此方法。先核对连接槽位的代号，丢弃已失效的 ID。默认返回 <code>Err</code>，错误会结束当前 Worker 的事件循环。</p>
+<p><code>dispatch_ready</code> 返回 <code>false</code> 时，调用方要自行安排后续处理。Windows、后台线程和定时器回调都走这一分支。Linux 边沿触发下，如果还没读写到 <code>WouldBlock</code> 就用完预算，也要主动安排下一轮继续处理。</p>
+<h3 id="moduletick"><code>Module::tick</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">tick</span>(&amp;<span class="hljs-keyword">self</span>, ctx: &amp;WorkerContext) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">String</span>&gt;;</code></pre>
+<p>每轮按注册顺序处理已有连接、主动连接尝试和待办任务，默认直接成功。激活前和排空期间也会执行，创建新业务前应检查 <code>ctx.accepting</code>。返回 <code>Err</code> 会结束 Worker 循环并进入清理，只用于进程无法继续工作的错误。</p>
+<h3 id="modulehas_pending_work"><code>Module::has_pending_work</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">has_pending_work</span>(&amp;<span class="hljs-keyword">self</span>) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">bool</span>;</code></pre>
+<p>Worker 选择下一次等待时长时查询。默认 <code>false</code>。若本轮预算用尽且有可立即执行的工作，返回 <code>true</code>，让下一轮不休眠，仍检查控制消息、网络和定时器。等待套接字就绪或未来期限时返回 <code>false</code>，避免忙等。检查可以短路，不能依赖此方法推进业务。</p>
+<h2 id="排空与停止">排空与停止</h2>
+<h3 id="modulequiesce"><code>Module::quiesce</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">quiesce</span>(&amp;<span class="hljs-keyword">self</span>, ctx: &amp;WorkerContext);</code></pre>
+<p>Worker 首次收到优雅退出请求时关闭新 TCP 接入并按注册逆序调用，默认无操作。停止创建新业务，取消不再需要的周期任务，保留处理在途请求的资源。<code>Quiesced</code> 只表示已停止接入，现有连接可能还在处理。</p>
+<h3 id="moduleis_drained"><code>Module::is_drained</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">is_drained</span>(&amp;<span class="hljs-keyword">self</span>) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">bool</span>;</code></pre>
+<p>默认 <code>true</code>。排空时，Core 在一轮处理结束后核对 UDP 交接及待发送转发消息等条件，再检查是否所有模块都返回 <code>true</code>。只要仍有需要等待的连接、请求或后台任务，就返回 <code>false</code>，由后续 <code>tick</code> 和回调推进。定时器本身不会阻止退出，这项检查也可能短路。</p>
+<h3 id="modulestop"><code>Module::stop</code></h3>
+<pre data-lang="rust"><code><span class="hljs-keyword">fn</span> <span class="hljs-title function_">stop</span>(&amp;<span class="hljs-keyword">self</span>, ctx: &amp;WorkerContext);</code></pre>
+<p>默认无操作。正常排空完成或事件循环返回错误时，Worker 逆序调用各模块的 <code>stop</code>。启动失败时只清理已经尝试启动的实例。释放进程私有资源，取消定时器，通知并回收本模块创建的线程。强制终止、崩溃或回滚清除候选进程时，不能假设清理回调一定执行。</p>
+<h2 id="控制命令与重载边界">控制命令与重载边界</h2>
+<h3 id="aeg_maiaprocess"><code>aeg_maia::process</code></h3>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/mod.rs">Linux</a> 和 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/windows.rs">Windows</a> 公开以下进程接口。<code>control</code> 和 <code>status</code> 的 <code>path</code> 都指向 PID 文件。<code>run</code> 和 <code>upgrade</code> 的 <code>path</code> 指向配置入口。读取状态的完整示例和结果解释见<a href="../../../docs/core/status-api/index.html">进程状态与配置类型</a>。</p>
+<pre data-lang="rust"><code><span class="hljs-keyword">use</span> aeg_maia::process::{Control, RuntimeStatus};
+
+<span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">control</span>(
+    path: &amp;Path,
+    command: Control,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;<span class="hljs-type">i32</span>, <span class="hljs-type">String</span>&gt;;
+<span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">status</span>(path: &amp;Path) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;RuntimeStatus, <span class="hljs-type">String</span>&gt;;
+<span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">is_master_running</span>(path: &amp;Path) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">bool</span>;
+<span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">is_alive</span>(pid: <span class="hljs-type">i32</span>) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">bool</span>;
+<span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">run</span>(path: &amp;Path, registry: Registry) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">String</span>&gt;;
+<span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">upgrade</span>(
+    path: &amp;Path,
+    pid_file: &amp;Path,
+    registry: Registry,
+) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">String</span>&gt;;</code></pre>
+<ul>
+<li><code>Control::Reload</code> 请求重新加载，<code>ReloadIfChanged</code> 仅在配置输入变化时换代，<code>Reopen</code> 重新打开日志，<code>Stop</code> 请求优雅停机。<code>control</code> 成功表示请求已发送，返回目标 Master 的 PID。要确认结果，请查询 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/status.rs">status</a> 中的 <code>active_generation</code>、<code>reload_in_progress</code> 和 <code>last_reload</code>。</li>
+<li><code>is_master_running</code> 按 PID 文件检查实例。<code>is_alive</code> 只检查指定 PID，不能单凭 PID 判断是否还是同一实例。</li>
+<li><code>process::run</code> 是前台运行的平台入口。<code>upgrade</code> 由新程序调用，传入新配置路径、原 Master 的 PID 文件路径和新注册表，接管兼容监听。成功后新程序继续在前台运行。</li>
+</ul>
+<h3 id="配置变化与回滚">配置变化与回滚</h3>
+<ol>
+<li><strong>比较输入。</strong> <code>reload-if-changed</code> 比较入口及递归包含的文件内容和有序通配匹配列表。没有变化时跳过模块回调。只更换证书或模块专用文件时，用 <code>reload</code> 强制加载。</li>
+<li><strong>准备候选代。</strong> 重载沿用原注册表。更换编入程序的模块需重新装配并启动新 Master。修改 <code>worker_identity</code> 或 <code>timer.backend</code> 也需要新 Master。修改 <code>pid_file</code>、共享内存预算或不兼容的共享区布局需完整重启。校验或资源准备失败时保留活跃代。</li>
+<li><strong>启动和激活。</strong> 普通重载中，Master 等待所有候选 Worker 报告 <code>Ready</code> 后发送 <code>Activate</code>。各 Worker 开始允许 TCP 接入并回复 <code>Activated</code>。候选进程退出、失去控制通道、启动超时或交接准备失败时，Master 可在提交前回滚。首次启动失败时没有旧代可继续服务。</li>
+<li><strong>提交与交接。</strong> Master 确认候选代可提交后才调用 <code>on_generation_committed</code> 并安排旧代排空。普通重载时，候选 Worker 在提交前可能已经处理了 TCP 请求，回滚无法撤销已产生的外部效果。UDP 接收权另行交接，不能将 <code>Activated</code> 当作已获准读取所有队列的通知。二进制升级另有 <code>PrepareUpgrade</code> 阶段，新 Worker 等待提交后的 <code>Activate</code> 才接入新连接。</li>
+<li><strong>退出与恢复。</strong> 活跃代 Worker 异常退出时，Master 按 <code>process.restart</code> 在同代补拉，重新执行 <code>start</code>。主动退役的 Worker 不再补拉。<code>drain_timeout_ms = 0</code> 允许无限排空，非零时按旧 Worker 的配置执行超时终止。若启用 <code>terminate_oldest</code>，排空代数达到上限时可能提前终止最老的排空代，其连接无法靠后续回滚恢复。</li>
+</ol>
+<h2 id="查阅完整的-rust-类型定义">查阅完整的 Rust 类型定义</h2>
+<p>在仓库根目录为本机平台生成 Core 的公开 API 文档。下面的命令同时包含可选的出站 QUIC 接口。默认输出入口是 <code>target/doc/aeg_maia/index.html</code>，可按类型名查找关联函数、字段和 trait 实现。</p>
+<pre data-lang="sh"><code>cargo doc --locked --lib --no-deps --features quic-client</code></pre>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/lib.rs">库入口</a>列出所有公开模块。Rust 文档会按目标平台和构建特性筛选接口。例如，<code>process</code> 只在 Linux 和 Windows 上导出，Linux 专用的接入调度回调不会出现在其他平台的文档中。要检查部署平台的完整类型定义，可在该平台执行上述命令。</p>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>命名空间</th>
+<th>适用场景</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>module</code>、<code>config</code>、<code>variables</code></td>
+<td>声明实例、校验参数、定义和解析变量</td>
+</tr>
+<tr>
+<td><code>logging</code>、<code>event</code>、<code>timer</code></td>
+<td>输出日志、发布进程内事件、安排定时任务</td>
+</tr>
+<tr>
+<td><code>net</code>、<code>peer</code></td>
+<td>管理网络 I/O、建立上游连接、发送 Worker 间的业务消息</td>
+</tr>
+<tr>
+<td><code>memory</code>、<code>containers</code></td>
+<td>借用缓冲、声明共享内存、操作跨进程容器</td>
+</tr>
+<tr>
+<td><code>cli</code>、<code>process</code></td>
+<td>构造应用入口、运行或控制 Master、查询状态</td>
+</tr>
+<tr>
+<td><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/ipc.rs"><code>ipc</code></a>、<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/platform/mod.rs"><code>platform</code></a></td>
+<td>Core 的控制协议与系统相关实现。业务接入使用生命周期回调和 <a href="../../../docs/core/worker-api/index.html">Worker 服务</a>，由 Core 管理进程和控制通道</td>
+</tr>
+</tbody>
+</table></div>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/docs/core-module-api.md">docs/core-module-api.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/core/new-module/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>从零创建业务模块</a>
+    <a href="../../../docs/core/worker-api/index.html">WorkerContext 与运行时服务<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#注册模块实例">注册模块实例</a><a href="#加载配置与运行入口">加载配置与运行入口</a><a href="#校验顺序与检查结果">校验顺序与检查结果</a><a href="#配置展开与-tls">配置展开与 TLS</a><a href="#tcpudp-与-quic-监听">TCP、UDP 与 QUIC 监听</a><a href="#共享区与变量">共享区与变量</a><a href="#启动与提交">启动与提交</a><a href="#连接与事件循环">连接与事件循环</a><a href="#排空与停止">排空与停止</a><a href="#控制命令与重载边界">控制命令与重载边界</a><a href="#查阅完整的-rust-类型定义">查阅完整的 Rust 类型定义</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/index.html">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

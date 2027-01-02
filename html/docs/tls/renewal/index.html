@@ -7,9 +7,9 @@
 <title>证书生效、续期与恢复 · AEG Maia 使用手册</title>
 <link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
 <link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
-<link rel="stylesheet" href="../../../docs/_static/site.css?v=7cdaec05b99b">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=d8ecd41329eb">
 
-<script defer src="../../../docs/_static/site.js?v=2a27a64611d5" data-search-index="../../../docs/_static/search.js?v=be48605d94bb"></script>
+<script defer src="../../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../../docs/_static/search.js?v=17e919bf09dc"></script>
 
 </head>
 <body id="top">
@@ -43,48 +43,98 @@
     <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
     <nav class="m-nav" aria-label="主导航">
     <a href="../../../">文档首页</a>
-    <a href="../../../docs/start/">快速开始</a><a href="../../../docs/config/">配置参考</a><a href="../../../docs/reports/">性能报告</a>
+    <a href="../../../docs/start/index.html">快速开始</a><a href="../../../docs/config/index.html">配置参考</a><a href="../../../docs/reports/index.html">性能报告</a>
     </nav>
     <div class="m-tools">
       <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
       <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
       <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
       <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
-      <noscript><a href="../../../docs/">文档目录</a></noscript>
+      <noscript><a href="../../../docs/index.html">文档目录</a></noscript>
     </div>
   </div>
-  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
-<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
-<a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
-<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
-<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
-<a href="../../../docs/tls/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
-<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
-<a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
-<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/index.html" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
   <div class="m-popsearch" hidden>
     <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
     <div class="m-results" aria-live="polite"></div>
   </div>
 </header>
 <main><div class="m-shell m-reader">
-  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
-<a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
-<h3>架构与模块</h3><a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
-<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
-<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
-<a href="../../../docs/tls/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a><div class="m-sub"><a href="../../../docs/tls/">启用 HTTPS</a><a href="../../../docs/tls/context/">TLS 上下文与动态证书</a><a href="../../../docs/tls/outbound/">出站 TLS</a><a href="../../../docs/tls/inbound/">入站 TCP 与 HTTP/3</a><a href="../../../docs/tls/sni/">会话策略与证书选择</a><a href="../../../docs/tls/mtls/">mTLS 与 SNI 通配符</a><a href="../../../docs/tls/acme/">ACME 自动签发</a><a href="../../../docs/tls/renewal/" aria-current="page">证书生效、续期与恢复</a></div>
-<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
-<h3>运维与验证</h3><a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
-<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/index.html" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a><div class="m-sub"><a href="../../../docs/tls/index.html">启用 HTTPS</a><a href="../../../docs/tls/context/index.html">TLS 上下文与动态证书</a><a href="../../../docs/tls/outbound/index.html">出站 TLS</a><a href="../../../docs/tls/inbound/index.html">入站 TCP 与 HTTP/3</a><a href="../../../docs/tls/sni/index.html">会话策略与证书选择</a><a href="../../../docs/tls/mtls/index.html">mTLS 与 SNI 通配符</a><a href="../../../docs/tls/acme/index.html">ACME 自动签发</a><a href="../../../docs/tls/renewal/index.html" aria-current="page">证书生效、续期与恢复</a></div>
+<a href="../../../docs/dev/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
   <div class="m-article">
-    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/tls/">TLS 与 ACME</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>证书生效、续期与恢复</span></nav>
-    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/tls/">启用 HTTPS</a><a href="../../../docs/tls/context/">TLS 上下文与动态证书</a><a href="../../../docs/tls/outbound/">出站 TLS</a><a href="../../../docs/tls/inbound/">入站 TCP 与 HTTP/3</a><a href="../../../docs/tls/sni/">会话策略与证书选择</a><a href="../../../docs/tls/mtls/">mTLS 与 SNI 通配符</a><a href="../../../docs/tls/acme/">ACME 自动签发</a><a href="../../../docs/tls/renewal/" aria-current="page">证书生效、续期与恢复</a></details>
-    <article data-page="tls" class="m-prose"><h1>证书生效、续期与恢复</h1><h2 id="代码装配与生效流程">代码装配与生效流程</h2>
-<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/acme/module.toml">ACME 模块清单</a> 使用同一个 Cargo 包中的 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/acme/src/http01.rs"><code>register_http</code></a> 入口。它先通过 <code>HttpModule::with_early_handler</code> 注入验证处理器并注册 HTTP，再注册 ACME。<a href="../../../docs/config/plans/#buildsacmetoml">构建计划</a> 只需引用这份清单，无需另列 HTTP 模块，也无需在运行配置中添加 <code>phase_modules</code>、验证路由或新监听。</p>
-<p>自定义 Rust 装配可直接调用 <code>maia_module_acme::register_http</code>。若已有自己的 HTTP 接入层，可设置 <code>default-features = false</code> 去掉对 Maia HTTP 的依赖，调用 <code>maia_module_acme::register</code> 单独注册证书提供方，并在自己的处理器中调用 <code>maia_module_acme::http_01</code>。</p>
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/index.html">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/tls/index.html">TLS 与 ACME</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>证书生效、续期与恢复</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/tls/index.html">启用 HTTPS</a><a href="../../../docs/tls/context/index.html">TLS 上下文与动态证书</a><a href="../../../docs/tls/outbound/index.html">出站 TLS</a><a href="../../../docs/tls/inbound/index.html">入站 TCP 与 HTTP/3</a><a href="../../../docs/tls/sni/index.html">会话策略与证书选择</a><a href="../../../docs/tls/mtls/index.html">mTLS 与 SNI 通配符</a><a href="../../../docs/tls/acme/index.html">ACME 自动签发</a><a href="../../../docs/tls/renewal/index.html" aria-current="page">证书生效、续期与恢复</a></details>
+    <article data-page="tls" class="m-prose"><h1>证书生效、续期与恢复</h1><details class="m-page-nav"><summary>本页目录</summary><nav aria-label="本页导航"><a href="#代码装配与生效流程">代码装配与生效流程</a><a href="#续期与恢复">续期与恢复</a><a href="#本地验证">本地验证</a></nav></details><h2 id="代码装配与生效流程">代码装配与生效流程</h2>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/acme/module.toml">ACME 模块清单</a> 使用同一个 Cargo 包中的 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/acme/src/http01.rs"><code>register_http</code></a> 入口。它先通过 <code>HttpModule::with_early_handler</code> 注入验证处理器并注册 HTTP，再注册 ACME。<a href="../../../docs/config/plans/index.html#buildsacmetoml">构建计划</a> 只需引用这份清单，无需另列 HTTP 模块，也无需在运行配置中添加 <code>phase_modules</code>、验证路由或新监听。</p>
+<h3 id="自定义-http-01-接入">自定义 HTTP-01 接入</h3>
+<p>每个应用从前三个注册入口中选一个。只有 <code>register_http</code> 需要默认的 <code>http</code> 特性。若使用自己的 HTTP 接入层，可在依赖 <code>maia-module-acme</code> 时设置 <code>default-features = false</code>，由自己的处理器调用 <code>http_01</code>。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>接口</th>
+<th>参数</th>
+<th>行为</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="maia_module_acme::register_http">
+<td><a href="#maia_module_acme::register_http" title="maia_module_acme::register_http"><code>maia_module_acme::register_http</code></a></td>
+<td><code>&amp;mut Registry</code></td>
+<td>注册 Maia HTTP 和 ACME，安装挑战处理器，并检查每个域名能否通过明文 HTTP/1 监听的 Host 与站点选择。</td>
+</tr>
+<tr class="m-member" id="maia_module_acme::register">
+<td><a href="#maia_module_acme::register" title="maia_module_acme::register"><code>maia_module_acme::register</code></a></td>
+<td><code>&amp;mut Registry</code></td>
+<td>只注册证书提供方。适用于入口已有独立校验的应用，ACME 不会额外检查明文监听。</td>
+</tr>
+<tr class="m-member" id="maia_module_acme::register_with_http01">
+<td><a href="#maia_module_acme::register_with_http01" title="maia_module_acme::register_with_http01"><code>maia_module_acme::register_with_http01</code></a></td>
+<td><code>&amp;mut Registry, Http01Check</code></td>
+<td>注册证书提供方和自定义配置检查。配置了 ACME 时，Core 在规划共享区时调用检查函数，出错会拒绝该配置。</td>
+</tr>
+<tr class="m-member" id="maia_module_acme::http_01">
+<td><a href="#maia_module_acme::http_01" title="maia_module_acme::http_01"><code>maia_module_acme::http_01</code></a></td>
+<td><code>&amp;Arc&lt;SharedMemory&gt;, &amp;str, &amp;str</code></td>
+<td>传入 Worker 共享映射、去掉端口的 DNS 主机名和原始 token，返回 <code>Result&lt;Option&lt;String&gt;, String&gt;</code>。</td>
+</tr>
+</tbody>
+</table></div>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/acme/src/lib.rs"><code>Http01Check</code></a> 的类型是 <code>fn(&amp;Config, &amp;[String]) -&gt; Result&lt;(), String&gt;</code>。第二个参数汇集所有证书规范化后的域名。回调应检查本地入口配置，返回 <code>Err</code> 时指出未覆盖的域名。该检查无法确认公网可达性。</p>
+<p>下面的例子适用于已自行注册 Maia HTTP 并安装挑战处理器的应用。它复用 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/acme/src/http01.rs">Maia HTTP 的入口检查</a>。使用其他 HTTP 实现时，把 <code>check_hosts</code> 中的逻辑换成对该实现监听和域名规则的检查。</p>
+<pre data-lang="rust"><code><span class="hljs-keyword">use</span> aeg_maia::{config::Config, module::Registry};
+<span class="hljs-keyword">use</span> maia_module_acme::{Http01Check, register_with_http01};
+<span class="hljs-keyword">use</span> maia_module_http::HttpConfig;
+
+<span class="hljs-keyword">fn</span> <span class="hljs-title function_">check_hosts</span>(config: &amp;Config, domains: &amp;[<span class="hljs-type">String</span>]) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">String</span>&gt; {
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">http</span> = HttpConfig::<span class="hljs-title function_ invoke__">parse</span>(config.modules.<span class="hljs-title function_ invoke__">get</span>(<span class="hljs-string">&quot;http&quot;</span>))?;
+    http.<span class="hljs-title function_ invoke__">validate_cleartext_hosts</span>(<span class="hljs-string">&quot;v1&quot;</span>, domains)
+        .<span class="hljs-title function_ invoke__">map_err</span>(|err| <span class="hljs-built_in">format!</span>(<span class="hljs-string">&quot;HTTP-01: {err}&quot;</span>))
+}
+
+<span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">register_provider</span>(registry: &amp;<span class="hljs-keyword">mut</span> Registry) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">String</span>&gt; {
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">check</span>: Http01Check = check_hosts;
+    <span class="hljs-title function_ invoke__">register_with_http01</span>(registry, check)
+}</code></pre>
+<p>运行时，在重写、代理和缓存之前识别明文 GET 请求 <code>/.well-known/acme-challenge/&lt;token&gt;</code>。将原始 URI 去掉该前缀后的内容直接交给 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/acme/src/challenge.rs"><code>http_01(&amp;ctx.shared, host, token)</code></a>，其中 <code>ctx</code> 是 <code>WorkerContext</code>。不要对 token 做 URL 解码。token 长度为 22 至 256 字节，仅允许 ASCII 字母、数字、<code>-</code> 和 <code>_</code>。按内置处理器的约定，<code>Ok(Some(proof))</code> 返回 200 和原样的验证正文，<code>Ok(None)</code> 返回 404，读取共享状态失败返回 503。验证响应均设置 <code>Cache-Control: no-store</code>。</p>
+<h3 id="跨-worker-签发与证书生效">跨 Worker 签发与证书生效</h3>
 <p>下面以签发和验证落在不同 Worker 的情况为例。首次签发和续期走同一条发布路径。</p>
-<figure class="m-diagram"><a href="../../../docs/_static/diagram-a04dfc9b85fa.svg" target="_blank" rel="noopener" aria-label="放大代码装配与生效流程 · 时序图"><img loading="lazy" src="../../../docs/_static/diagram-a04dfc9b85fa.svg" alt="代码装配与生效流程 · 时序图"></a>
+<figure class="m-diagram"><a href="../../../docs/_static/diagram-a04dfc9b85fa.svg" target="_blank" rel="noopener" aria-label="放大跨 Worker 签发与证书生效 · 时序图"><img loading="lazy" src="../../../docs/_static/diagram-a04dfc9b85fa.svg" alt="跨 Worker 签发与证书生效 · 时序图"></a>
 <figcaption><details><summary>查看 Mermaid 源码</summary><pre><code>sequenceDiagram
     participant M as Master
     participant W as 持锁 Worker
@@ -123,7 +173,7 @@
 <ol>
 <li>master 校验声明，为证书和验证记录分配共享空间。Worker 启动时从磁盘恢复仍有效的证书。没有可用证书的身份暂时拒绝握手，明文 HTTP 继续服务。</li>
 <li>整代提交后，一个 Worker 同时持有 master 共享区的健壮互斥锁和状态目录的 <code>issuer.lock</code> 文件锁，负责签发。前者确保即使锁文件被替换也只有一个共享内存写入者。两把锁均由后台线程管理，普通请求和 TLS 握手不获取它们。任一正常 Worker 都能接手，避免依赖进程编号。外连使用 Core 的解析器、Connector 和预建的客户端 TLS 策略。单线程 Tokio 执行器在每个启用模块的 Worker 的后台线程中运行。</li>
-<li>签发者先将域名与 token 的联合摘要及账户公钥指纹写入共享区，再通知 CA 开始验证。任一 Worker 可在 <a href="../../../docs/http/phases/">PostRead</a> 阶段按原始请求中的 Host 和 token 查找记录。命中即通过 <code>EarlyRespond</code> 返回 200 和 key authorization，响应带 <code>Cache-Control: no-store</code>。常规准入、请求校验和日志仍然生效。完成、出错或取消时清除本次记录。换代时立即拒绝旧代的挑战，异常退出遗留的记录在新签发者接管时清除，最长保留 300 秒。</li>
+<li>签发者先将域名与 token 的联合摘要及账户公钥指纹写入共享区，再通知 CA 开始验证。任一 Worker 可在 <a href="../../../docs/http/phases/index.html">PostRead</a> 阶段按原始请求中的 Host 和 token 查找记录。命中即通过 <code>EarlyRespond</code> 返回 200 和 key authorization，响应带 <code>Cache-Control: no-store</code>。常规准入、请求校验和日志仍然生效。完成、出错或取消时清除本次记录。换代时立即拒绝旧代的挑战，异常退出遗留的记录在新签发者接管时清除，最长保留 300 秒。</li>
 <li>每次申请均生成新的 ECDSA 密钥。发布前检查整条链的有效期交集、DNS 名称、服务端用途、相邻证书签名和私钥匹配关系。若声明了 Key Usage，叶证书必须允许数字签名，签发证书必须允许证书签名。CA 通过受信的 ACME HTTPS 端点提供链，客户端仍须使用自己的信任库验证证书。</li>
 <li>签发者先保存版本化 PEM 文件并原子替换 <code>.current</code> 指针，再写入共享内存的备用槽并切换版本号。进程间消息只提示版本更新。各 Worker 收到提示后更新本地证书，另有每秒一次的版本检查补偿丢失的通知。若本地激活失败，保留有效的旧快照，60 秒后重试。更新的版本无需等待这次重试。握手只读取本地快照，不访问磁盘、CA 或共享内存。已建立的连接可继续使用，轮换会清除关联 TLS 上下文的恢复缓存。</li>
 <li>成功签发不会切换 Worker 代，也不会意外载入正在编辑的配置。显式重载沿用正常的配置校验和换代流程。签发者崩溃后，新持锁者会重新读取持久化版本并补发通知。重复发布同一版本时，只复用内容逐字节一致的不可变文件。</li>
@@ -142,12 +192,12 @@ AEG_MAIA_ACME_TEST_BIN=<span class="hljs-string">&quot;<span class="hljs-variabl
 <p>最后一条命令需要 Linux、Go 1.22+ 和上述装配产物。<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/acme/tests/acme_test.go">测试 CA</a> 只监听回环地址，校验请求签名、nonce、两个域名的并发 HTTP-01 验证和 CSR。测试覆盖三 Worker 下首次签发、ARI 提前续期、本地期限与失败退避、挑战清理、HTTP/1–3 续期期间并发新握手与证书切换、旧连接保持、显式重载、重启复用、强制终止签发者后的接管及状态文件权限。</p>
 </article>
     <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/acme/README.md">modules/acme/README.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
-    <a href="../../../docs/tls/acme/"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>ACME 自动签发</a>
-    <a href="../../../docs/dev/">编译与装配<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+    <a href="../../../docs/tls/acme/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>ACME 自动签发</a>
+    <a href="../../../docs/dev/index.html">编译与装配<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
   </div>
   <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#代码装配与生效流程">代码装配与生效流程</a><a href="#续期与恢复">续期与恢复</a><a href="#本地验证">本地验证</a></nav>
 </div></main>
-<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/">MITNC-1.0</a></span>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/index.html">MITNC-1.0</a></span>
 <a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
 </div>
 </body>

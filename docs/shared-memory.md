@@ -4,6 +4,8 @@
 
 ## 生命周期
 
+要在新模块中共享数据，可从[共享内存通用接口](core-shared-api.md)选择布局和挂接方式。常用数据结构见[共享内存容器](core-shared-containers.md)，自定义变长记录见 [Slab 与动态分配接口](core-shared-slab.md)。
+
 | 时机 | 所有权和动作 |
 | --- | --- |
 | 配置检查 | `Module::shared_zones` 纯声明。Registry 按注册和声明顺序加上 `module::` 前缀，拒绝重复名字。计划还保留模块名的字节长度，`ZoneSpec::owner()` 可取回所属模块。Linux 和 Windows 计算原生对齐、锁和容量。macOS 可检查模块声明，原生映射 API 返回 Unsupported。 |

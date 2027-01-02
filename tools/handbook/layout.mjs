@@ -71,6 +71,8 @@ function reader(chapters, page) {
   const toc = (sections.length > 1 ? sections : outline.filter(h => h.level <= 3))
     .map(h => link('#' + h.id, e(h.title))).join('');
   const aside = toc ? `<nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3>${toc}</nav>` : '';
+  const pageNav = toc
+    ? `<details class="m-page-nav"><summary>${page.settings ? '按章节查找配置项' : '本页目录'}</summary><nav aria-label="本页导航">${toc}</nav></details>` : '';
   const items = chapter?.pages.length > 1
     ? `<details class="m-sections"><summary>本章目录</summary>${chapter.pages.map(p => link(p.url, e(p.title), p === page)).join('')}</details>` : '';
   const list = chapters.flatMap(c => c.pages);
@@ -89,7 +91,7 @@ function reader(chapters, page) {
   <div class="m-article">
     <nav class="m-crumb" aria-label="当前位置">${crumb}</nav>
     ${items}
-    <article data-page="${id}"${report ? '' : ' class="m-prose"'}>${heading}${intro}${body}</article>
+    <article data-page="${id}"${report ? '' : ' class="m-prose"'}>${heading}${intro}${pageNav}${body}</article>
     ${byline}${adjacent}
   </div>
   ${aside}
@@ -112,7 +114,7 @@ export function layout(chapters, page, version, assets) {
 <title>${isHome ? '' : e(page.title)+' · '}AEG Maia 使用手册</title>
 <link rel="icon" href="/docs/_static/maia.ico" sizes="any">
 <link rel="icon" href="/docs/_static/maia.svg" type="image/svg+xml">
-<link rel="stylesheet" href="${asset('site.css')}">
+<link rel="stylesheet" href="${asset('site.css')}">${page.settings ? `\n<link rel="stylesheet" href="${asset('settings.css')}">` : ''}
 ${report ? `<link rel="stylesheet" href="${asset('report.css')}">` : ''}
 <script defer src="${asset('site.js')}" data-search-index="${asset('search.js')}"></script>
 ${report ? `<script defer src="${asset('report.js')}"></script>` : ''}
@@ -128,7 +130,9 @@ ${header(chapters, page)}
 </body>
 </html>
 `;
-  // Keep both HTTP directory URLs and the on-disk distribution relocatable.
-  return doc.replace(/^[ \t]+$/gm, '').replace(/\b(href|src|data-search-index)="\/(?!\/)/g, (_, attr) =>
-    attr + '="' + prefix);
+  // Local files need an explicit index even without JS. The HTTP homepage
+  // is served at / only, so retain the existing root link.
+  return doc.replace(/^[ \t]+$/gm, '')
+    .replace(/href="(\/docs\/(?:[^"#]*\/)?)(?=[#"])/g, 'href="$1index.html')
+    .replace(/\b(href|src|data-search-index)="\/(?!\/)/g, (_, attr) => attr + '="' + prefix);
 }

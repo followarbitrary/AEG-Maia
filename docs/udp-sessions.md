@@ -242,6 +242,25 @@ Linux 先向私有子 epoll 安装继承会话，再依次向父 epoll 挂入这
 | `lease_min_per_pool` | 自动 | 每个候选分区在每个源 IP 的最低可用端点数。端点总量扣除 `max_sessions` 还能覆盖每个分区、每个池各一项时自动取 1，否则为 0。显式 0 关闭该下限 |
 | `max_unused_leases_per_worker` | 1024，允许 1 至 4096 | 单个 Worker 下所有监听、所有池的未用端点总上限。多个监听取最小限制，待确认的预发也占额度 |
 
+### 配置预检时的预留配额
+
+执行 `aeg-maia check -c examples/stream.toml` 时，[Core](../src/net/udp.rs)先按单个 Worker 可能分到的最多分区数核算。每个托管监听都要单独向上取整，再按代求和。
+
+1. 每监听计算 `R = ceil(owner_partitions / process.workers) × source_ips.len()`。其中 `ceil` 表示向上取整。
+2. 旧代合计为各监听的 `R × lease_tail_burst_per_partition` 之和。候选代合计为各监听的 `R × lease_min_per_pool` 之和，未设置下限时使用上表中的自动值。
+3. 两个合计各自都不能超过所有托管监听中最小的 `max_unused_leases_per_worker`。每个源 IP 还要有足够的端口，同时容纳两代在全部分区上的预留。旧代每分区的额外突发数不得超过 `floor(max_sessions / owner_partitions)`。
+
+例如，3 个 Worker 分担两个使用独立端口池的监听，二者的旧代突发数都为 1，候选下限均显式设为 1。
+
+| 监听 | 分区数 | 源 IP 数 | 每个 Worker 的 R | 旧代预留 | 候选预留 |
+| --- | --- | --- | --- | --- | --- |
+| A | 8 | 2 | `ceil(8 / 3) × 2 = 6` | 6 | 6 |
+| B | 4 | 1 | `ceil(4 / 3) × 1 = 2` | 2 | 2 |
+
+各代都需 8 个名额。若 A 的配额为 8、B 为 7，单个监听各自都够用，合计却超过两者中的较小值 7，预检会报 `aggregate managed UDP lease quota exceeded across listeners`。把 B 提至 8 可满足这项检查。运行时还需为待处理数据报留出余量。
+
+### 换代时的实际占用
+
 用从**首轮采样至实际停读**的观测时长估算突发，不要把整个快照复制时间或总交接超时用作采样窗口。举例说，最热分区每秒新建 2 万条，窗口为 3 毫秒，先取 60，再加入短突发余量。默认值只适用于轻量交接，无法保证任意峰值。
 
 设单监听有 `P` 个源 IP，旧分区 `q` 的未决数据报保守计数为 `D[q]`，额外突发为 `B`，候选下限为 `M`。

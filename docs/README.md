@@ -9,17 +9,21 @@
 | 文档 | 从这里开始 |
 |---|---|
 | [Core 运行时](../README.md#core-架构) | [装配与启动](../README.md#从装配到启动) · [事件循环](../README.md#worker-事件循环) · [用 include 拆分配置](../README.md#用-include-拆分配置) · [重载时序](../README.md#重载时序) · [IPC 与内存](../README.md#ipc-与内存) |
+| [从零创建业务模块](core-new-module.md) | [Module 与 Registry 接口](core-module-api.md) · [WorkerContext 与运行时服务](core-worker-api.md) · [Core 网络接口](core-network-api.md) · [QUIC 应用与客户端接口](core-quic-api.md) |
+| [进程状态与配置类型](core-status-api.md) | [控制命令与重载边界](core-module-api.md#控制命令与重载边界) · [控制消息与 Linux 平台接口](core-ipc-api.md) · [独立校验和初始化日志](core-worker-api.md#独立校验和初始化日志) |
 | [模块开发与编译装配](module-assembly.md) | [选择模块](module-assembly.md#2-显式选择业务与顺序) · [离线构建](module-assembly.md#锁文件和离线构建) · [生命周期](module-assembly.md#必须遵守的-fork--生命周期契约) · [验证与交付](module-assembly.md#验证与交付) |
 | [HTTP 模块](../modules/http/README.md) | [协议入口](../modules/http/README.md#模块架构) · [请求流程](../modules/http/README.md#请求处理流程) · [换代与排空](../modules/http/README.md#换代与排空) · [缓存和上游](../modules/http/README.md#缓存和上游请求时序) |
-| [HTTP 配置](../modules/http/README.md#最小配置) | [多协议共存与 ALPN](../modules/http/README.md#多协议共存与-alpn) · [虚拟主机与独立站点](../modules/http/README.md#虚拟主机与独立站点) · [分监听配置示例](config-examples.md) · [配置与换代](../README.md#配置与换代) |
+| [HTTP Rust 接口速查](http-rust-api.md) | [处理器与流式传输](../modules/http/README.md#自定义-handler-和流式传输) · [自定义 WebSocket 会话](../modules/http/README.md#自定义-websocket-会话) · [自定义 HTTP-01 接入](../modules/acme/README.md#自定义-http-01-接入) |
+| [HTTP 配置](../modules/http/README.md#最小配置) | [多协议共存与 ALPN](../modules/http/README.md#多协议共存与-alpn) · [虚拟主机与独立站点](../modules/http/README.md#虚拟主机与独立站点) · [分监听配置示例](config-examples.md) · [重载限制与退出策略](../README.md#重载限制与退出策略) |
 | [PROXY protocol](proxy-protocol.md) | TCP 入站自动识别 v1 和 v2 · 地址替换与 HTTP 授信 · 上游版本与连接复用 |
-| [HTTP 九阶段执行引擎](http-phase-engine.md) | [启用和换代](http-phase-engine.md#启用和换代) · [模块初始化](http-phase-engine.md#初始化和资源所有权) · [阶段与结果](http-phase-engine.md#阶段与结果) · [HTTP/3 原流排空](http-phase-engine.md#http3-旧流如何完成) |
+| [HTTP 九阶段执行引擎](http-phase-engine.md) | [启用和换代](http-phase-engine.md#启用和换代) · [模块初始化](http-phase-engine.md#初始化和资源所有权) · [阶段与结果](http-phase-engine.md#阶段与结果) · [HTTP/3 原流排空](http-phase-engine.md#http3-旧流如何完成) · [运行功能回归](http-phase-engine.md#运行功能回归) |
 | [Stream 四层代理](../modules/stream/README.md) | TCP 转发与负载均衡、UDP 会话固定和重载 · [配置示例](../examples/stream.toml) |
-| [普通 UDP 会话交接](udp-sessions.md) | 接收策略、请求关联、预发租约和故障恢复 · [R4 设计与复审](udp/maia-udp-review.md#实现复审) · [Windows 直收验收](udp/windows-udp-feasibility.md) |
+| [普通 UDP 会话交接](udp-sessions.md) | 接收策略、请求关联、预发租约和故障恢复 · [计算预留配额](udp-sessions.md#配置预检时的预留配额) · [R4 设计与复审](udp/maia-udp-review.md#实现复审) · [Windows 直收验收](udp/windows-udp-feasibility.md) |
 | [Worker 进程配置](worker-process.md) | CPU 亲和性、Linux 降权和资源硬限制 · [HTTP/3 多 Worker 分流](quic-workers.md) |
 | [TLS 与协议适配](tls.md) | [生成测试证书](tls.md#装配与运行) · [出站 TLS](tls.md#出站-tls) · [入站 mTLS 与 SNI](inbound-tls.md) · [HTTP/3 入站](tls.md#http3-入站-tls) |
 | [WebSocket 服务端](../modules/http/README.md#websocket-服务端) | [反向代理与连接复用](../modules/http/README.md#websocket-反向代理) · [出站 TLS](tls.md#出站-tls) · [并发流与容量](../modules/http/README.md#http-容量规划) |
 | [跨代共享内存](shared-memory.md) | [布局和分配](shared-memory.md#布局与偏移) · [恢复](shared-memory.md#锁顺序与恢复) · [模块示例](shared-memory.md#模块接入) · [迁移与回滚](shared-memory.md#迁移与回滚) |
+| [共享内存通用接口](core-shared-api.md) | [声明区域与分片](core-shared-api.md#声明区域与分片) · [原子槽](core-shared-api.md#原子区与公共槽) · [原始区读写](core-shared-api.md#原始区的加锁与读写) · [共享容器](core-shared-containers.md) · [Slab 动态分配](core-shared-slab.md) |
 | [定时器运行时与性能](timer-runtime.md) | [公共接口](timer-runtime.md#1-配置与公共接口) · [换代约束](timer-runtime.md#6-reload-与控制协议) · [队列维护](timer-runtime.md#timer-queues) · [热点续期](timer-runtime.md#timer-hot-reset) |
 
 ## 按问题查性能报告

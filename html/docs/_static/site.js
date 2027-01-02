@@ -5,6 +5,7 @@
   const all = selector => [...root.querySelectorAll(selector)];
   const searchIndex = document.currentScript.dataset.searchIndex;
   const base = new URL(root.dataset.root, location.href);
+  const currentPath = location.pathname.replace(/index\.html$/, '');
   const local = location.protocol === 'file:';
   const svg = name => {
     const icon = query('.m-search svg').cloneNode(true);
@@ -16,8 +17,14 @@
     if (local && url.protocol === 'file:' && url.pathname.endsWith('/')) url.pathname += 'index.html';
     return url.href;
   }
-  if (local) {
-    for (const a of all('a[href]')) a.href = pageLink(a.href);
+  // Keep short directory URLs when served by Maia. Local chapter links are
+  // already explicit. Only the site root needs an index on the filesystem.
+  for (const a of all('a[href]')) {
+    const href = a.getAttribute('href');
+    if (local && href === root.dataset.root) a.href = pageLink(a.href);
+    if (!local && href.startsWith(root.dataset.root + 'docs/')) {
+      a.setAttribute('href', href.replace(/index\.html(?=#|$)/, ''));
+    }
   }
   const theme = query('.m-theme');
   const system = matchMedia('(prefers-color-scheme: dark)');
@@ -72,21 +79,26 @@
   }
   function renderMatches() {
     if (!window.maiaIndex) return;
-    const words = field.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const term = field.value.trim().toLowerCase();
+    const words = term.split(/\s+/).filter(Boolean);
     const matches = [];
     for (const row of window.maiaIndex) {
       const title = (row.title + ' ' + row.heading).toLowerCase();
       const text = row.text.toLowerCase();
       if (!words.every(w => title.includes(w) || text.includes(w))) continue;
       if (!words.length && row.url.includes('#')) continue;
-      // Prefer the section explaining a setting over long configuration dumps.
+      // Prefer a full path, then a matching key. When examples share a key,
+      // show its explanation in the open example before the other pages.
+      const heading = row.heading.toLowerCase();
+      const exact = heading === term ? 2 : heading.endsWith('.' + term) || heading.endsWith('::' + term) ? 1 : 0;
+      const here = exact && new URL(row.url.slice(1),base).pathname === currentPath;
       const score = words.reduce((sum,w) => sum + (title.includes(w) ? 10 : 0)
         + Math.min(6, text.split(w, 7).length - 1), 0) - (row.heading.endsWith('.toml') ? 2 : 0);
-      matches.push({row,score});
+      matches.push({row,exact,here,score});
     }
     results.replaceChildren();
     if (!matches.length) results.textContent = '没有匹配的章节，请尝试配置项或命令。';
-    for (const {row} of matches.sort((a,b) => b.score - a.score).slice(0, 12)) {
+    for (const {row} of matches.sort((a,b) => b.exact - a.exact || b.here - a.here || b.score - a.score).slice(0, 12)) {
       const a = document.createElement('a');
       a.href = pageLink(row.url.slice(1));
       const body = document.createElement('span');
@@ -177,7 +189,7 @@
     select('linux');
     reveal();
     window.addEventListener('hashchange',reveal);
-    for (const a of all('.m-aside a')) a.addEventListener('click', () => {
+    for (const a of all('.m-aside a, .m-page-nav a')) a.addEventListener('click', () => {
       const section = document.getElementById(decodeURIComponent(a.hash.slice(1)))?.closest('[data-os]');
       if (section) select(section.dataset.os);
     });

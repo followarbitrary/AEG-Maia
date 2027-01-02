@@ -1,0 +1,800 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Core 网络接口 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=d8ecd41329eb">
+
+<script defer src="../../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../../docs/_static/search.js?v=17e919bf09dc"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/index.html">快速开始</a><a href="../../../docs/config/index.html">配置参考</a><a href="../../../docs/reports/index.html">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/index.html">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/index.html" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/index.html" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a><div class="m-sub"><a href="../../../docs/core/index.html">架构与启动</a><a href="../../../docs/core/new-module/index.html">从零创建业务模块</a><a href="../../../docs/core/module-api/index.html">Module 与 Registry 接口</a><a href="../../../docs/core/worker-api/index.html">WorkerContext 与运行时服务</a><a href="../../../docs/core/status-api/index.html">进程状态与配置类型</a><a href="../../../docs/core/network-api/index.html" aria-current="page">Core 网络接口</a><a href="../../../docs/core/quic-api/index.html">QUIC 应用与客户端接口</a><a href="../../../docs/core/workers/index.html">模块与事件循环</a><a href="../../../docs/core/listeners/index.html">监听、连接与解析</a><a href="../../../docs/core/timer/index.html">定时器接口</a><a href="../../../docs/core/timer-runtime/index.html">定时器调度</a><a href="../../../docs/core/ipc/index.html">IPC 与内存</a><a href="../../../docs/core/ipc-api/index.html">控制消息与 Linux 平台接口</a><a href="../../../docs/core/shared-memory/index.html">跨代共享内存</a><a href="../../../docs/core/shared-api/index.html">共享内存通用接口</a><a href="../../../docs/core/shared-containers/index.html">共享内存容器</a><a href="../../../docs/core/shared-slab/index.html">Slab 与动态分配接口</a><a href="../../../docs/core/protocols/index.html">Core 与业务协议</a></div>
+<a href="../../../docs/http/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/index.html">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/core/index.html">Core 运行时</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>Core 网络接口</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/core/index.html">架构与启动</a><a href="../../../docs/core/new-module/index.html">从零创建业务模块</a><a href="../../../docs/core/module-api/index.html">Module 与 Registry 接口</a><a href="../../../docs/core/worker-api/index.html">WorkerContext 与运行时服务</a><a href="../../../docs/core/status-api/index.html">进程状态与配置类型</a><a href="../../../docs/core/network-api/index.html" aria-current="page">Core 网络接口</a><a href="../../../docs/core/quic-api/index.html">QUIC 应用与客户端接口</a><a href="../../../docs/core/workers/index.html">模块与事件循环</a><a href="../../../docs/core/listeners/index.html">监听、连接与解析</a><a href="../../../docs/core/timer/index.html">定时器接口</a><a href="../../../docs/core/timer-runtime/index.html">定时器调度</a><a href="../../../docs/core/ipc/index.html">IPC 与内存</a><a href="../../../docs/core/ipc-api/index.html">控制消息与 Linux 平台接口</a><a href="../../../docs/core/shared-memory/index.html">跨代共享内存</a><a href="../../../docs/core/shared-api/index.html">共享内存通用接口</a><a href="../../../docs/core/shared-containers/index.html">共享内存容器</a><a href="../../../docs/core/shared-slab/index.html">Slab 与动态分配接口</a><a href="../../../docs/core/protocols/index.html">Core 与业务协议</a></details>
+    <article data-page="core" class="m-prose"><h1>Core 网络接口</h1><details class="m-page-nav"><summary>本页目录</summary><nav aria-label="本页导航"><a href="#声明监听与接收-tcp">声明监听与接收 TCP</a><a href="#非阻塞读写与续跑">非阻塞读写与续跑</a><a href="#主动连接与域名解析">主动连接与域名解析</a><a href="#tls-上下文与握手">TLS 上下文与握手</a><a href="#udp-接收与会话托管">UDP 接收与会话托管</a><a href="#quic-服务与客户端">QUIC 服务与客户端</a><a href="#撤销注册与排空">撤销注册与排空</a></nav></details><p>业务模块用 <a href="../../../docs/core/module-api/index.html#tcpudp-与-quic-监听"><code>Module</code> 的监听接口</a> 声明网络需求，具体签名见 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/module.rs"><code>src/module.rs</code></a>。Master 校验配置、准备证书、绑定监听并在换代时交接。Worker 在 <code>start</code> 里创建私有状态，用 <code>ctx.connector</code>、<code>ctx.tls</code> 和 <code>ctx.timers</code> 驱动连接。配置回调中不要打开套接字、启动解析线程或访问上游。</p>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>需要实现的功能</th>
+<th>从哪里开始</th>
+<th>现有实现</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>接收 TCP 连接</td>
+<td><code>listeners</code> → <code>on_connection</code> → <code>watch_io</code> → <code>tick</code></td>
+<td><a href="../../../docs/dev/echo/index.html">Echo 的连接表和就绪队列</a></td>
+</tr>
+<tr>
+<td>主动连接上游</td>
+<td><code>Resolver</code> → <code>ConnectRequest</code> → <code>Connecting::poll</code></td>
+<td><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/reverse_proxy/dial.rs">HTTP 上游建连</a></td>
+</tr>
+<tr>
+<td>双向转发和半关闭</td>
+<td>两端分别订阅读写就绪，缓冲区满时暂停来源端</td>
+<td><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/stream/src/tcp.rs">Stream 的 TCP 转发</a></td>
+</tr>
+<tr>
+<td>托管 UDP 会话</td>
+<td><code>udp_listeners</code> → <code>udp_policy</code> → <code>udp_handler</code></td>
+<td><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/stream/src/balance.rs">Stream 的 UDP 选路</a></td>
+</tr>
+<tr>
+<td>TCP 上的 TLS 或 QUIC</td>
+<td>先声明上下文，在 Worker 中按传输类型取句柄</td>
+<td><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/lib.rs">HTTP 的监听与协议初始化</a></td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="声明监听与接收-tcp">声明监听与接收 TCP</h2>
+<p><code>Module::listeners(&amp;self, config: &amp;Config) -&gt; Result&lt;Vec&lt;ListenerSpec&gt;, String&gt;</code> 声明 TCP，<code>udp_listeners</code> 用相同签名声明 UDP。一个 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net.rs"><code>ListenerSpec</code></a> 包含 <code>name: String</code> 和 <code>address: SocketAddr</code>。没有监听需求时返回空数组。</p>
+<ul>
+<li>名称非空、不含 <code>::</code>，在本模块同一传输协议内唯一。回调收到的就是这个局部名称。</li>
+<li>地址使用数字 IP 和非零端口。同一协议下，同 IP 族的通配地址与同端口的具体地址冲突。TCP 与 UDP 可用相同地址。</li>
+<li><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/acceptor.rs">接收循环</a> 在 Worker 获准接入后执行 <code>accept</code>，释放接收锁后将连接所有权交给 <code>on_connection(&amp;self, listener: &amp;str, connection: AcceptedConnection, ctx: &amp;WorkerContext) -&gt; Result&lt;(), String&gt;</code>。</li>
+</ul>
+<h3 id="把连接放入就绪队列">把连接放入就绪队列</h3>
+<ol>
+<li>根据 <code>listener</code> 找到策略，检查容量，分配 Worker 私有连接 ID。可用单调递增的 ID，或把槽位号和复用代数组合到 <code>u64</code>。拒绝连接时直接释放传入的对象。</li>
+<li>调用 <code>ctx.connector.register_connection(&amp;connection)?</code>。同一个 Connector 重复注册是幂等的，另一个仍存活的网络事件循环已持有此连接时返回 <code>AlreadyExists</code>。在返回 <code>String</code> 错误的模块回调里，可用 <code>.map_err(|e| e.to_string())?</code> 转换 I/O 错误。</li>
+<li>调用 <code>connection.watch_io(waker)</code>。明文连接从订阅读事件开始。把连接、读写偏移、唤醒器和定时器 ID 保存到连接表。若协议要求服务端先发数据，立即安排一次执行。</li>
+<li>唤醒时只把连接 ID 放进就绪队列，重复通知合并。每轮 <code>tick</code> 取有限个 ID，校验代数并清除相应的排队标记，再执行该连接的读写。唤醒器只需持有 ID 和队列，避免把连接自身留在引用环里。</li>
+</ol>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net.rs"><code>AcceptedConnection</code> 和 <code>ConnectedConnection</code></a> 都是 <code>Connection</code> 的别名。<code>origin()</code> 返回 <code>ConnectionOrigin::Accepted</code> 或 <code>Connected</code>。TCP 可用 <code>peer_addr()</code>、<code>local_addr()</code> 查询地址，按需调用 <code>set_tcp_nodelay(true)</code>。Unix 流对这些接口返回 <code>Unsupported</code>。</p>
+<h2 id="非阻塞读写与续跑">非阻塞读写与续跑</h2>
+<p><code>Connection</code> 实现 <code>std::io::Read</code> 和 <code>Write</code>。收到唤醒后再次尝试 I/O，按实际结果推进状态。Linux 使用边沿触发，已读写了一部分数据时，不能假定还会有下一次通知。</p>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>本轮结果</th>
+<th>下一步</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>非空缓冲区读到 <code>Ok(0)</code></td>
+<td>对端写方向已结束。完成已接收的请求和待发数据，再按协议收尾。</td>
+</tr>
+<tr>
+<td>读写返回 <code>Ok(n)</code>，<code>n &gt; 0</code></td>
+<td>只推进 <code>n</code> 字节。短写时保留剩余内容和偏移。非空写入返回零时按 <code>WriteZero</code> 处理。</td>
+</tr>
+<tr>
+<td><code>Interrupted</code></td>
+<td>在本轮预算内重试。</td>
+</tr>
+<tr>
+<td><code>WouldBlock</code></td>
+<td>等待对应的就绪通知或超时。明文写受阻时打开写兴趣，写完后关闭写兴趣。</td>
+</tr>
+<tr>
+<td>已用完本轮预算，仍能立即推进</td>
+<td>自行将 ID 排入下一轮，令 <code>has_pending_work()</code> 返回 <code>true</code>。只在等待 I/O 或未来期限时应返回 <code>false</code>。</td>
+</tr>
+<tr>
+<td>连接重置、读写超时等终止错误</td>
+<td>释放这一条连接的资源，继续服务其他连接。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="分批发送明文响应">分批发送明文响应</h3>
+<p>下面的函数适用于先写完响应再读下一条请求的明文协议。调用者把 <code>sent</code> 保存在连接状态里。返回 <code>Resume</code> 时主动排队，<code>Wait</code> 时等写通知，<code>Done</code> 时立即检查已缓冲的输入并尝试读取下一条请求。</p>
+<pre data-lang="rust"><code><span class="hljs-keyword">use</span> aeg_maia::net::Connection;
+<span class="hljs-keyword">use</span> std::io::{<span class="hljs-keyword">self</span>, ErrorKind, Write};
+
+<span class="hljs-keyword">enum</span> <span class="hljs-title class_">Turn</span> {
+    Done,
+    Wait,
+    Resume,
+}
+
+<span class="hljs-keyword">fn</span> <span class="hljs-title function_">write_turn</span>(c: &amp;<span class="hljs-keyword">mut</span> Connection, data: &amp;[<span class="hljs-type">u8</span>], sent: &amp;<span class="hljs-keyword">mut</span> <span class="hljs-type">usize</span>) <span class="hljs-punctuation">-&gt;</span> io::<span class="hljs-type">Result</span>&lt;Turn&gt; {
+    <span class="hljs-keyword">for</span> <span class="hljs-variable">_</span> <span class="hljs-keyword">in</span> <span class="hljs-number">0</span>..<span class="hljs-number">8</span> {
+        <span class="hljs-keyword">if</span> *sent == data.<span class="hljs-title function_ invoke__">len</span>() {
+            c.<span class="hljs-title function_ invoke__">set_interest</span>(<span class="hljs-literal">true</span>, <span class="hljs-literal">false</span>);
+            <span class="hljs-keyword">return</span> <span class="hljs-title function_ invoke__">Ok</span>(Turn::Done);
+        }
+        <span class="hljs-keyword">let</span> <span class="hljs-variable">end</span> = data.<span class="hljs-title function_ invoke__">len</span>().<span class="hljs-title function_ invoke__">min</span>(sent.<span class="hljs-title function_ invoke__">saturating_add</span>(<span class="hljs-number">8192</span>));
+        <span class="hljs-keyword">match</span> c.<span class="hljs-title function_ invoke__">write</span>(&amp;data[*sent..end]) {
+            <span class="hljs-title function_ invoke__">Ok</span>(<span class="hljs-number">0</span>) =&gt; <span class="hljs-keyword">return</span> <span class="hljs-title function_ invoke__">Err</span>(ErrorKind::WriteZero.<span class="hljs-title function_ invoke__">into</span>()),
+            <span class="hljs-title function_ invoke__">Ok</span>(n) =&gt; *sent += n,
+            <span class="hljs-title function_ invoke__">Err</span>(e) <span class="hljs-keyword">if</span> e.<span class="hljs-title function_ invoke__">kind</span>() == ErrorKind::Interrupted =&gt; <span class="hljs-keyword">continue</span>,
+            <span class="hljs-title function_ invoke__">Err</span>(e) <span class="hljs-keyword">if</span> e.<span class="hljs-title function_ invoke__">kind</span>() == ErrorKind::WouldBlock =&gt; {
+                c.<span class="hljs-title function_ invoke__">set_interest</span>(<span class="hljs-literal">false</span>, <span class="hljs-literal">true</span>);
+                <span class="hljs-keyword">return</span> <span class="hljs-title function_ invoke__">Ok</span>(Turn::Wait);
+            }
+            <span class="hljs-title function_ invoke__">Err</span>(e) =&gt; <span class="hljs-keyword">return</span> <span class="hljs-title function_ invoke__">Err</span>(e),
+        }
+    }
+    <span class="hljs-title function_ invoke__">Ok</span>(Turn::Resume)
+}</code></pre>
+<p><code>set_interest(readable, writable)</code> 持续订阅指定方向。<code>set_interest_once(readable, writable)</code> 在第一次就绪通知后解除明文订阅，适合双向代理因另一端背压而暂停读取。恢复时先试读写，再按阻塞方向重新订阅。Linux 明文流短读后，<code>can_park_read()</code> 为真时可等待下次读事件。TLS 由 Core 根据握手和密文队列管理兴趣。</p>
+<h3 id="明文错误与文件发送">明文错误与文件发送</h3>
+<p>要在读取应用层数据前检查传输错误，调用 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net.rs"><code>Connection::check_plain_error() -&gt; io::Result&lt;()&gt;</code></a>。检查不会取走数据。对端正常结束写方向仍可返回成功，发现的传输错误则保留给后续读写。TLS 连接不能使用此接口。</p>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/sendfile.rs">文件发送接口</a>仅用于明文 TCP。文件缺页可能使系统调用阻塞，通常将文件发送交给专用线程，仍由拥有连接的 Worker 订阅写就绪并串行安排各次写入。TLS 需要将文件内容读出后通过 TLS 流写入。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>调用</th>
+<th>返回值</th>
+<th>使用约束</th>
+</tr>
+</thead>
+<tbody>
+<tr id="Connection::file_sender">
+<td><a href="#Connection::file_sender" title="Connection::file_sender"><code>Connection::file_sender()</code></a></td>
+<td><code>io::Result&lt;FileSender&gt;</code></td>
+<td>Linux 和 macOS 可取得一个文件发送句柄。持有期间不能再创建第二个句柄、半关闭写方向或升级 TLS。</td>
+</tr>
+<tr id="FileSender::send_at">
+<td><a href="#FileSender::send_at" title="FileSender::send_at"><code>FileSender::send_at(file, offset, len)</code></a></td>
+<td><code>io::Result&lt;usize&gt;</code></td>
+<td><code>file</code> 为 <code>&amp;File</code>，从 <code>u64</code> 偏移尝试发送至多 <code>len</code> 字节，不改变文件游标。连接释放后再发送会失败。</td>
+</tr>
+<tr id="Connection::write_before_file">
+<td><a href="#Connection::write_before_file" title="Connection::write_before_file"><code>Connection::write_before_file(bytes)</code></a></td>
+<td><code>io::Result&lt;usize&gt;</code></td>
+<td>Linux 专用。写出紧接本轮文件内容的前缀。发送提示只作用于这次写入，短写时先补全前缀。</td>
+</tr>
+<tr id="Connection::send_file_at">
+<td><a href="#Connection::send_file_at" title="Connection::send_file_at"><code>Connection::send_file_at(file, offset, len)</code></a></td>
+<td><code>io::Result&lt;usize&gt;</code></td>
+<td>Linux 专用。在本轮直接尝试发送，适合已预热且可接受文件缺页风险的路径。不得同时持有 <code>FileSender</code>。</td>
+</tr>
+</tbody>
+</table></div>
+<p>每次成功只按返回值推进偏移和剩余长度。仍有待发数据却返回 0 时检查文件是否提前结束。<code>WouldBlock</code> 时等待写就绪，<code>Unsupported</code> 时可从当前偏移改用普通分块读写。发送内容在客户端消费完成前应保持不变。</p>
+<h3 id="linux-直接派发和跨线程唤醒">Linux 直接派发和跨线程唤醒</h3>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/direct.rs"><code>net::dispatch_ready(module: &amp;'static str, id: u64) -&gt; bool</code></a> 是可选的快速路径。在连接的 <code>Waker</code> 中传入注册模块名和私有 ID。</p>
+<ul>
+<li>返回 <code>true</code> 时，Core 将本批连续属于同一模块的 ID 交给 <code>on_network_ready(&amp;self, ids: &amp;[u64], ctx: &amp;WorkerContext) -&gt; Result&lt;(), String&gt;</code>。检查过期 ID，去重并限制每条连接的工作量。剩余任务转到 <code>tick</code>。</li>
+<li>返回 <code>false</code> 时，调用方自行排队。Windows、定时器、后台线程、独立 Connector 轮询均需走这条路径。参见 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/scheduler.rs">HTTP 调度器</a>。</li>
+<li>Linux 和 Windows 的后台任务可预先取得 <code>ctx.connector.worker_waker()?</code>。先把结果和 ID 放入模块队列，再调用 <code>wake()</code>。该句柄只唤醒 Worker 的等待循环，具体任务由模块调度。</li>
+</ul>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/worker.rs">Worker 循环</a> 已负责网络事件派发与连接维护。模块通常无需调用 <code>dispatch_network_events()</code> 或 <code>service_connections()</code>。独立测试使用 <code>Connector::new()</code> 时，前者非阻塞派发一批事件，后者维护订阅和握手期限。</p>
+<h2 id="主动连接与域名解析">主动连接与域名解析</h2>
+<h3 id="解析上游地址">解析上游地址</h3>
+<p>数字 IP 可直接构造 <code>RemoteEndpoint::new(addr)?</code>，地址必须具体且端口非零。域名交给 Worker 内共享的 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/resolver.rs"><code>Resolver</code></a>。<code>Resolver::new()</code> 延迟到首次查询才启动后台线程。</p>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>调用或返回值</th>
+<th>如何处理</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>lookup(host, port)</code></td>
+<td>返回 <code>io::Result&lt;Option&lt;Arc&lt;[RemoteEndpoint]&gt;&gt;&gt;</code>。由模块安排下次查询和总截止时间。</td>
+</tr>
+<tr>
+<td><code>lookup_watched(host, port, &amp;ctx.connector, &amp;waker, &amp;mut watch)</code></td>
+<td>返回类型相同。将 <code>watch: Option&lt;ResolveWatch&gt;</code> 留在任务状态中。解析完成时先通知任务，再唤醒 Worker，随后用同一接口取结果。</td>
+</tr>
+<tr>
+<td><code>Ok(None)</code></td>
+<td>已经排队或正在解析，等待完成。</td>
+</tr>
+<tr>
+<td><code>Ok(Some(peers))</code></td>
+<td>最多 8 个去重地址。由模块安排候选顺序、剩余预算和失败切换。</td>
+</tr>
+<tr>
+<td><code>Err(WouldBlock)</code></td>
+<td>新查询未能入队。应退避后重试或拒绝当前请求。其他错误按解析失败处理。</td>
+</tr>
+</tbody>
+</table></div>
+<p>丢弃 <code>ResolveWatch</code> 只取消本次订阅。丢弃 Resolver 会取消排队任务并回收线程，已进入系统解析器的调用可能延迟退出。不要在持有完成回调需要的锁时等待线程退出。</p>
+<h3 id="建立上游连接">建立上游连接</h3>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/connector.rs"><code>Connector</code></a> 每次发起一次非阻塞建连。默认超时 5 秒，显式超时须为正且能转换为单调时钟期限。下面的函数在每次被调度时推进一次建连。返回等待状态时，调用者保留 <code>Connecting</code>，并用 <a href="../../../docs/core/worker-api/index.html#注册和取消定时器"><code>ctx.timers.schedule_at(deadline, ...)</code></a> 安排超时唤醒。</p>
+<pre data-lang="rust"><code><span class="hljs-keyword">use</span> aeg_maia::module::WorkerContext;
+<span class="hljs-keyword">use</span> aeg_maia::net::{
+    ConnectOptions, ConnectRequest, ConnectedConnection, Connecting, RemoteEndpoint,
+};
+<span class="hljs-keyword">use</span> std::{
+    io,
+    task::Waker,
+    time::{Duration, Instant},
+};
+
+<span class="hljs-keyword">fn</span> <span class="hljs-title function_">begin</span>(ctx: &amp;WorkerContext, peer: RemoteEndpoint, remaining: Duration) <span class="hljs-punctuation">-&gt;</span> io::<span class="hljs-type">Result</span>&lt;Connecting&gt; {
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">options</span> = ConnectOptions::<span class="hljs-title function_ invoke__">new</span>(remaining)?.<span class="hljs-title function_ invoke__">with_tcp_nodelay</span>(<span class="hljs-literal">true</span>);
+    ctx.connector.<span class="hljs-title function_ invoke__">connect</span>(ConnectRequest::<span class="hljs-title function_ invoke__">new</span>(peer, options))
+}
+
+<span class="hljs-keyword">enum</span> <span class="hljs-title class_">Dial</span> {
+    <span class="hljs-title function_ invoke__">Waiting</span>(Instant),
+    <span class="hljs-title function_ invoke__">Connected</span>(ConnectedConnection),
+}
+
+<span class="hljs-keyword">fn</span> <span class="hljs-title function_">advance</span>(attempt: &amp;<span class="hljs-keyword">mut</span> Connecting, waker: &amp;Waker) <span class="hljs-punctuation">-&gt;</span> io::<span class="hljs-type">Result</span>&lt;Dial&gt; {
+    <span class="hljs-keyword">match</span> attempt.<span class="hljs-title function_ invoke__">poll</span>()? {
+        <span class="hljs-literal">None</span> =&gt; <span class="hljs-title function_ invoke__">Ok</span>(Dial::<span class="hljs-title function_ invoke__">Waiting</span>(attempt.<span class="hljs-title function_ invoke__">watch_io</span>(waker.<span class="hljs-title function_ invoke__">clone</span>())?)),
+        <span class="hljs-title function_ invoke__">Some</span>(<span class="hljs-keyword">mut</span> stream) =&gt; {
+            stream.<span class="hljs-title function_ invoke__">watch_io</span>(waker.<span class="hljs-title function_ invoke__">clone</span>());
+            <span class="hljs-title function_ invoke__">Ok</span>(Dial::<span class="hljs-title function_ invoke__">Connected</span>(stream))
+        }
+    }
+}</code></pre>
+<ul>
+<li><code>Connecting::watch_io</code> 是一次性订阅。就绪或到期后再次执行 <code>advance</code>。仍在等待时重新订阅，复用已有的超时定时器。建立成功后取消建连定时器，新连接已在同一 Connector 上注册，可以立即发送请求或启动 TLS。</li>
+<li><code>poll()</code> 可能返回 <code>TimedOut</code> 或底层连接错误。成功交付、轮询失败或调用 <code>cancel()</code> 后，本次尝试结束，再次轮询返回 <code>NotConnected</code>。放弃未完成的尝试时调用 <code>cancel()</code> 或直接释放它。</li>
+<li>Unix 流使用 <code>&quot;unix:/run/app.sock&quot;.parse::&lt;UnixEndpoint&gt;()?</code> 和 <code>ctx.connector.connect_unix(&amp;endpoint, options)?</code>，同样得到 <code>Connecting</code>。非 Unix 平台返回 <code>Unsupported</code>。套接字文件由上游维护。</li>
+</ul>
+<h2 id="tls-上下文与握手">TLS 上下文与握手</h2>
+<h3 id="配置阶段声明worker-启动时取用">配置阶段声明，Worker 启动时取用</h3>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>用途</th>
+<th>配置回调</th>
+<th>Worker 侧接口</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>入站证书和协议</td>
+<td><code>validate_and_declare_tls</code> 返回 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/tls/context.rs"><code>Vec&lt;TlsContextSpec&gt;</code></a>。覆盖该方法后要在其中完成校验。</td>
+<td><code>ctx.tls.tcp(module, name)?</code> 或 <code>ctx.tls.quic(module, name)?</code> 返回对应上下文的引用。可克隆句柄后保存。</td>
+</tr>
+<tr>
+<td>出站身份与信任根</td>
+<td><code>client_tls_policies</code> 返回 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/tls/client.rs"><code>Vec&lt;ClientTlsDeclaration&gt;</code></a>。声明策略及所需的每种 <code>ClientTlsProtocol::Tcp(alpn)</code>、<code>Quic(alpn)</code> 组合。</td>
+<td><code>ctx.tls.client_tcp(&amp;policy, host, alpn)?</code> 或 <code>ctx.tls.client_quic(&amp;policy, host, alpn)?</code> 返回客户端上下文。</td>
+</tr>
+<tr>
+<td>动态证书</td>
+<td><code>certificate_providers</code> 返回 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/tls/provider.rs"><code>Vec&lt;CertificateDeclaration&gt;</code></a>。使用方通过 <code>provider://模块名/绑定名</code> 引用。</td>
+<td><code>ctx.tls.publisher(module, name)?</code> 取得 <code>CertificatePublisher</code>。版本号从 1 开始，发布与撤回共用递增序列。用新版本调用 <code>publish(version, chain, key)</code> 或 <code>withdraw(version)</code>。发布失败保留上个快照。</td>
+</tr>
+</tbody>
+</table></div>
+<p>入站上下文名在模块内唯一。对应传输的 ALPN 列表为 <code>None</code> 时禁用该传输。TCP 可用 <code>Some(vec![])</code> 表示不协商 ALPN，QUIC 至少声明一个标识。出站也要声明使用系统信任根的默认策略。缺少声明或传输类型不匹配会导致 Worker 查找失败。证书发布器作用于本 Worker，多进程分发可参考 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/acme/src/distribution.rs">ACME</a>。</p>
+<p>动态证书提供方可先用 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/tls/provider.rs"><code>tls::validate_certificate(chain, key, server_names)</code></a> 核对 PEM、密钥配对、名称覆盖和有效期。证书来源的信任策略由提供方负责。<code>tls::normalize_server_name(name)</code> 校验精确 ASCII DNS 名并转为小写，不接受通配符、IP 字面量、端口或末尾的点。</p>
+<h3 id="入站策略预检">入站策略预检</h3>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/tls/context.rs"><code>TlsContextSpec</code></a> 声明一个模块局部身份。<code>tcp_alpn</code>、<code>quic_alpn</code> 内每个标识 1 至 255 字节，每份列表含长度前缀共不超过 65535 字节。启用 <code>quic_zero_rtt</code> 还需要 QUIC ALPN、开启会话恢复并签发 TLS 1.3 票据。<code>SniCertificateConfig</code> 声明按域名选择的证书，<code>SniPolicy</code> 为 <code>Fallback</code> 或 <code>Reject</code>。<code>ClientAuth</code> 可选 <code>Off</code>、<code>Optional</code> 或 <code>Required</code>，后两种都要设置客户端 CA。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>调用</th>
+<th>返回值</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody>
+<tr id="TlsContextSpec::validate_structure">
+<td><a href="#TlsContextSpec::validate_structure" title="TlsContextSpec::validate_structure"><code>TlsContextSpec::validate_structure()</code></a></td>
+<td><code>Result&lt;(), String&gt;</code></td>
+<td>检查名称、路径格式、协议、超时、SNI 与会话约束，不打开文件。</td>
+</tr>
+<tr id="TlsContextSpec::validate">
+<td><a href="#TlsContextSpec::validate" title="TlsContextSpec::validate"><code>TlsContextSpec::validate()</code></a></td>
+<td><code>Result&lt;(), String&gt;</code></td>
+<td>独立预检配置的身份和材料，完成后释放上下文。使用动态证书时应在完整注册表中预检。</td>
+</tr>
+<tr id="TlsContextSpec::load_tcp">
+<td><a href="#TlsContextSpec::load_tcp" title="TlsContextSpec::load_tcp"><code>TlsContextSpec::load_tcp()</code></a></td>
+<td><code>Result&lt;Arc&lt;rustls::ServerConfig&gt;, String&gt;</code></td>
+<td>在运行时注册表之外构造独立 TCP 配置。未启用 TCP 时失败。</td>
+</tr>
+</tbody>
+</table></div>
+<p>独立工具可使用 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/tls.rs"><code>tls::load_server_config(cert_path, key_path)</code></a> 读取无 ALPN 的 TCP 服务端配置。<code>tls::load_certified_key(cert_path, key_path)</code> 校验证书和私钥是否匹配并返回签名材料。<code>tls::parse_certificates(bytes)</code> 只解析证书 PEM，拒绝混入其他内容。仅有空白时返回空证书链，要求证书的调用方须额外检查非空。</p>
+<h3 id="出站策略与客户端句柄">出站策略与客户端句柄</h3>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/tls/client.rs"><code>ClientTlsPolicy</code></a> 默认验证对端，使用系统信任根，握手期限 <code>handshake_timeout_ms</code> 默认 5000，范围 1 至 300000。显式设置 <code>ca_file</code> 替换系统根。<code>client_cert</code> 和 <code>client_key</code> 必须成对出现。可用 <code>server_name</code> 指定精确 DNS 名，同时用于校验证书和发送 SNI。</p>
+<p>模块在 <code>client_tls_policies</code> 中为每个策略返回一项 <code>ClientTlsDeclaration</code>。例如同一组上游既使用 TCP 的 HTTP/2，又使用 QUIC 的 HTTP/3，声明如下。</p>
+<pre data-lang="rust"><code><span class="hljs-keyword">use</span> aeg_maia::net::tls::{ClientTlsDeclaration, ClientTlsPolicy, ClientTlsProtocol};
+
+<span class="hljs-keyword">fn</span> <span class="hljs-title function_">upstream_tls</span>(policy: ClientTlsPolicy) <span class="hljs-punctuation">-&gt;</span> ClientTlsDeclaration {
+    ClientTlsDeclaration {
+        location: <span class="hljs-string">&quot;gateway.upstream&quot;</span>.<span class="hljs-title function_ invoke__">into</span>(),
+        policy,
+        protocols: <span class="hljs-built_in">vec!</span>[
+            ClientTlsProtocol::<span class="hljs-title function_ invoke__">Tcp</span>(<span class="hljs-string">b&quot;h2&quot;</span>.<span class="hljs-title function_ invoke__">to_vec</span>()),
+            ClientTlsProtocol::<span class="hljs-title function_ invoke__">Quic</span>(<span class="hljs-string">b&quot;h3&quot;</span>.<span class="hljs-title function_ invoke__">to_vec</span>()),
+        ],
+    }
+}</code></pre>
+<p>每个协议条目只带一个 1 至 255 字节的 ALPN 标识。<code>protocols</code> 为空时仅预检策略及显式文件，适用于被其他策略完全覆盖的声明。规划和校验在配置阶段完成，Worker 可重复使用已准备的句柄，每条新连接独立握手。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>调用</th>
+<th>返回值</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody>
+<tr id="ClientTlsPolicy::validate_structure">
+<td><a href="#ClientTlsPolicy::validate_structure" title="ClientTlsPolicy::validate_structure"><code>ClientTlsPolicy::validate_structure()</code></a></td>
+<td><code>Result&lt;(), String&gt;</code></td>
+<td>检查超时、路径、名称与证书配对，不读文件或解析 DNS。</td>
+</tr>
+<tr id="ClientTlsPolicy::validate_files">
+<td><a href="#ClientTlsPolicy::validate_files" title="ClientTlsPolicy::validate_files"><code>ClientTlsPolicy::validate_files()</code></a></td>
+<td><code>Result&lt;(), String&gt;</code></td>
+<td>检查显式 CA、客户证书和私钥，无需加载系统信任根。</td>
+</tr>
+<tr id="ClientTlsPolicy::identity">
+<td><a href="#ClientTlsPolicy::identity" title="ClientTlsPolicy::identity"><code>ClientTlsPolicy::identity(host)</code></a></td>
+<td><code>Result&lt;ServerName&lt;'static&gt;, String&gt;</code></td>
+<td>指定名称优先，否则从主机名或 IP 推导。使用 IP 身份时校验证书 IP SAN，不发送 DNS SNI。</td>
+</tr>
+<tr id="ClientTlsDeclaration::validate">
+<td><a href="#ClientTlsDeclaration::validate" title="ClientTlsDeclaration::validate"><code>ClientTlsDeclaration::validate()</code></a></td>
+<td><code>Result&lt;(), String&gt;</code></td>
+<td>对单项声明执行客户端模板预检。</td>
+</tr>
+<tr id="TlsContextManager::validate_clients">
+<td><a href="#TlsContextManager::validate_clients" title="TlsContextManager::validate_clients"><code>TlsContextManager::validate_clients(policies)</code></a></td>
+<td><code>Result&lt;(), String&gt;</code></td>
+<td>对整组声明预检，不保留模板。错误中包含 <code>location</code> 以便定位。</td>
+</tr>
+<tr id="TlsContextManager::client_tcp">
+<td><a href="#TlsContextManager::client_tcp" title="TlsContextManager::client_tcp"><code>TlsContextManager::client_tcp(policy, host, alpn)</code></a></td>
+<td><code>Result&lt;TcpClientTlsContext, String&gt;</code></td>
+<td>从 <code>ctx.tls</code> 绑定目标主机和已声明的 TCP 协议，如 <code>b&quot;h2&quot;</code>。</td>
+</tr>
+<tr id="TlsContextManager::client_quic">
+<td><a href="#TlsContextManager::client_quic" title="TlsContextManager::client_quic"><code>TlsContextManager::client_quic(policy, host, alpn)</code></a></td>
+<td><code>Result&lt;QuicClientTlsContext, String&gt;</code></td>
+<td>取得 QUIC 专用的 TLS 1.3 句柄，如 <code>b&quot;h3&quot;</code>。</td>
+</tr>
+<tr id="ClientTlsContext::key">
+<td><a href="#ClientTlsContext::key" title="ClientTlsContext::key"><code>ClientTlsContext::key()</code></a></td>
+<td><code>&amp;ClientTlsKey</code></td>
+<td>两种句柄共有。池键中的 TLS 身份部分，还须结合端点、传输、协议和业务隔离要求。</td>
+</tr>
+<tr id="ClientTlsContext::client_config">
+<td><a href="#ClientTlsContext::client_config" title="ClientTlsContext::client_config"><code>ClientTlsContext::client_config()</code></a></td>
+<td><code>&amp;Arc&lt;rustls::ClientConfig&gt;</code></td>
+<td>访问可复用的客户端配置。</td>
+</tr>
+<tr id="ClientTlsContext::server_name">
+<td><a href="#ClientTlsContext::server_name" title="ClientTlsContext::server_name"><code>ClientTlsContext::server_name()</code></a></td>
+<td><code>&amp;ServerName&lt;'static&gt;</code></td>
+<td>访问当前目标的认证身份。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="在同一条-tcp-连接上启动-tls">在同一条 TCP 连接上启动 TLS</h3>
+<ol>
+<li>如需 <a href="../../../docs/http/proxy-protocol/index.html#core-接口">PROXY protocol</a>，在已注册并设置唤醒器的明文连接上先调用 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/proxy_protocol.rs"><code>Receiver::poll</code> 或 <code>Sender::poll</code></a>。<code>Progress::Pending</code> 等待就绪，<code>Yield</code> 主动续跑，<code>Ready</code> 后立刻进入下一阶段。模块自行设置头部超时。</li>
+<li>在应用层读写前调用入站 <code>connection.start_tls_context(&amp;server)?</code> 或出站 <code>connection.start_tls_client_context(&amp;client, timeout)?</code>。出站时取握手限时与剩余建连时间的较小值。入站连接也可先升级再注册。握手失败时关闭连接。</li>
+<li>由 Core 驱动握手，调用 <code>tls_ready()</code> 查询状态。<code>Ok(false)</code> 表示仍在等待，<code>Ok(true)</code> 表示成功，<code>Err</code> 表示失败。也可在升级后调用一次 <code>on_tls_handshake(callback)</code>，接收 <code>Result&lt;TlsHandshakeInfo, TlsFailure&gt;</code>。回调在锁外执行，连接释放会取消尚未开始的回调。</li>
+<li>用 <code>tls_info()</code> 读取协商的 ALPN、SNI、协议版本及客户端证书摘要等信息。<code>has_tls_plaintext()</code> 可检查可读明文，<code>tls_write_progress()</code> 统计写到套接字的密文字节。明文写入成功后仍可能有密文待发。关闭前调用 <code>send_close_notify()</code>，保留连接直到 <code>flush()</code> 成功或超时。</li>
+</ol>
+<p>若使用 PROXY 头，<code>proxy_protocol::MAX_V1_BYTES</code> 为 107 字节，含 CRLF。<code>MAX_V2_BYTES</code> 为 4096 字节，含 16 字节前缀。<code>ProxyInfo.command</code> 为 <code>Command::Proxy</code> 时，先检查 <code>endpoints: Option&lt;ProxyEndpoints&gt;</code>，再读取其中的 <code>source</code> 和 <code>destination</code>。v1 UNKNOWN 和 v2 UNSPEC 可没有地址。v2 LOCAL 对应 <code>Command::Local</code>，忽略固定前缀后的内容。仅对已限制来源的监听信任代理提供的地址。</p>
+<h3 id="直接使用-tls-配置">直接使用 TLS 配置</h3>
+<p>已有 rustls 配置时可用 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net.rs"><code>Connection</code> 的底层入口</a>。它们均在明文连接上原地升级，应在应用数据读写前调用。已升级或已关闭写方向时返回 <code>AlreadyExists</code>，超时必须为正且可转换为单调时钟期限。升级失败应释放连接。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>调用</th>
+<th>返回值</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody>
+<tr id="Connection::start_tls_server">
+<td><a href="#Connection::start_tls_server" title="Connection::start_tls_server"><code>Connection::start_tls_server(config, timeout)</code></a></td>
+<td><code>io::Result&lt;()&gt;</code></td>
+<td>入站，传入 <code>Arc&lt;rustls::ServerConfig&gt;</code> 和 <code>Duration</code>。</td>
+</tr>
+<tr id="Connection::start_tls_client">
+<td><a href="#Connection::start_tls_client" title="Connection::start_tls_client"><code>Connection::start_tls_client(config, server_name, timeout)</code></a></td>
+<td><code>io::Result&lt;()&gt;</code></td>
+<td>出站，传入 <code>Arc&lt;rustls::ClientConfig&gt;</code>、<code>ServerName&lt;'static&gt;</code> 和 <code>Duration</code>。</td>
+</tr>
+<tr id="Connection::is_tls">
+<td><a href="#Connection::is_tls" title="Connection::is_tls"><code>Connection::is_tls()</code></a></td>
+<td><code>bool</code></td>
+<td>当前传输是否已切换到 TLS。</td>
+</tr>
+<tr id="Connection::is_handshaking">
+<td><a href="#Connection::is_handshaking" title="Connection::is_handshaking"><code>Connection::is_handshaking()</code></a></td>
+<td><code>bool</code></td>
+<td>握手仍在进行时为真。成功、失败和明文连接都会返回假。</td>
+</tr>
+<tr id="Connection::tls_ready">
+<td><a href="#Connection::tls_ready" title="Connection::tls_ready"><code>Connection::tls_ready()</code></a></td>
+<td><code>io::Result&lt;bool&gt;</code></td>
+<td>用此方法区分握手成功、等待和已记录的错误。会检查超时，不驱动网络 I/O。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="理解底层-tlsstream">理解底层 TlsStream</h3>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/tls.rs"><code>TlsStream&lt;S: Read + Write&gt;</code></a> 把非阻塞传输和 TLS 状态机组合起来。业务模块通过 <code>Connection</code> 工作，以下接口用于理解 Core 就绪处理和编写独立测试。<code>Read</code>、<code>Write</code> 和 <code>flush</code> 不驱动网络。握手中写明文返回 <code>WouldBlock</code>，应用写缓冲上限为 64 KiB。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>调用</th>
+<th>返回值</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr id="TlsStream::new">
+<td><a href="#TlsStream::new" title="TlsStream::new"><code>TlsStream::new(io, config, timeout)</code></a></td>
+<td><code>io::Result&lt;TlsStream&lt;S&gt;&gt;</code></td>
+<td>构造入站流并捕获首个 ClientHello。出站连接使用上面的客户端升级入口。</td>
+</tr>
+<tr id="TlsStream::poll_io">
+<td><a href="#TlsStream::poll_io" title="TlsStream::poll_io"><code>TlsStream::poll_io()</code></a></td>
+<td><code>io::Result&lt;()&gt;</code></td>
+<td>由 Core 的就绪处理驱动，每次最多 16 轮，读写各最多 64 KiB。暂时无法推进也可返回成功。</td>
+</tr>
+<tr id="TlsStream::check_timeout">
+<td><a href="#TlsStream::check_timeout" title="TlsStream::check_timeout"><code>TlsStream::check_timeout()</code></a></td>
+<td><code>io::Result&lt;()&gt;</code></td>
+<td>检查已有错误和握手时限。超时返回 <code>TimedOut</code>，后续调用会再次返回已记录的错误。</td>
+</tr>
+<tr id="TlsStream::is_handshaking">
+<td><a href="#TlsStream::is_handshaking" title="TlsStream::is_handshaking"><code>TlsStream::is_handshaking()</code></a></td>
+<td><code>bool</code></td>
+<td>读取 TLS 状态机的握手状态，另需处理驱动结果。</td>
+</tr>
+<tr id="TlsStream::wants_read">
+<td><a href="#TlsStream::wants_read" title="TlsStream::wants_read"><code>TlsStream::wants_read()</code></a></td>
+<td><code>bool</code></td>
+<td>是否需要继续监听可读事件。</td>
+</tr>
+<tr id="TlsStream::wants_write">
+<td><a href="#TlsStream::wants_write" title="TlsStream::wants_write"><code>TlsStream::wants_write()</code></a></td>
+<td><code>bool</code></td>
+<td>是否有待写出的密文。</td>
+</tr>
+<tr id="TlsStream::io_progress">
+<td><a href="#TlsStream::io_progress" title="TlsStream::io_progress"><code>TlsStream::io_progress()</code></a></td>
+<td><code>u64</code></td>
+<td>成功接收和发出的密文字节总和，包括握手流量。</td>
+</tr>
+<tr id="TlsStream::write_progress">
+<td><a href="#TlsStream::write_progress" title="TlsStream::write_progress"><code>TlsStream::write_progress()</code></a></td>
+<td><code>u64</code></td>
+<td>仅计传输层已接受的密文字节。两种计数都可能回绕，比较快照时应考虑溢出。</td>
+</tr>
+<tr id="TlsStream::client_hello">
+<td><a href="#TlsStream::client_hello" title="TlsStream::client_hello"><code>TlsStream::client_hello()</code></a></td>
+<td><code>Option&lt;&amp;hello::ClientHello&gt;</code></td>
+<td>捕获的首个入站 ClientHello。即使握手随后失败也可能存在。</td>
+</tr>
+<tr id="TlsStream::negotiated_alpn">
+<td><a href="#TlsStream::negotiated_alpn" title="TlsStream::negotiated_alpn"><code>TlsStream::negotiated_alpn()</code></a></td>
+<td><code>Option&lt;&amp;[u8]&gt;</code></td>
+<td>协商得到的应用协议。</td>
+</tr>
+<tr id="TlsStream::server_name">
+<td><a href="#TlsStream::server_name" title="TlsStream::server_name"><code>TlsStream::server_name()</code></a></td>
+<td><code>Option&lt;&amp;str&gt;</code></td>
+<td>入站 SNI 或出站 DNS 身份。</td>
+</tr>
+<tr id="TlsStream::client_cert_sha256">
+<td><a href="#TlsStream::client_cert_sha256" title="TlsStream::client_cert_sha256"><code>TlsStream::client_cert_sha256()</code></a></td>
+<td><code>Option&lt;[u8; 32]&gt;</code></td>
+<td>成功完成入站双向认证后客户端叶证书的 SHA-256。</td>
+</tr>
+<tr id="TlsStream::protocol_version">
+<td><a href="#TlsStream::protocol_version" title="TlsStream::protocol_version"><code>TlsStream::protocol_version()</code></a></td>
+<td><code>Option&lt;u16&gt;</code></td>
+<td>协商的 TLS 版本编号。</td>
+</tr>
+<tr id="TlsStream::cipher_suite">
+<td><a href="#TlsStream::cipher_suite" title="TlsStream::cipher_suite"><code>TlsStream::cipher_suite()</code></a></td>
+<td><code>Option&lt;u16&gt;</code></td>
+<td>协商的密码套件编号。</td>
+</tr>
+<tr id="TlsStream::resumed">
+<td><a href="#TlsStream::resumed" title="TlsStream::resumed"><code>TlsStream::resumed()</code></a></td>
+<td><code>bool</code></td>
+<td>握手是否恢复了已有会话。</td>
+</tr>
+<tr id="TlsStream::send_close_notify">
+<td><a href="#TlsStream::send_close_notify" title="TlsStream::send_close_notify"><code>TlsStream::send_close_notify()</code></a></td>
+<td><code>()</code></td>
+<td>排入关闭通知。仍需继续驱动发送，重复调用安全。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="读取首个-clienthello">读取首个 ClientHello</h3>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/tls/hello.rs"><code>tls::hello::ClientHello</code></a> 保留客户端提供的原始顺序和 GREASE 值。<code>raw_handshake</code> 含握手头与消息体，不含 TLS 记录头。可读取 <code>legacy_version</code>、<code>cipher_suites</code> 和 <code>compression_methods</code>。协商结果从 <code>tls_info()</code> 取得。解析扩展时，<code>Ok(None)</code> 表示没有该值，格式错误应单独处理。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>调用</th>
+<th>返回值</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody>
+<tr id="ClientHelloCapture::new">
+<td><a href="#ClientHelloCapture::new" title="ClientHelloCapture::new"><code>ClientHelloCapture::new()</code></a></td>
+<td><code>ClientHelloCapture</code></td>
+<td>为分段到达的 TLS 记录创建采集器，调用方管理超时和 EOF。</td>
+</tr>
+<tr id="ClientHelloCapture::feed">
+<td><a href="#ClientHelloCapture::feed" title="ClientHelloCapture::feed"><code>ClientHelloCapture::feed(input)</code></a></td>
+<td><code>io::Result&lt;()&gt;</code></td>
+<td>分次送入字节，首条消息完成前含记录头最多处理 <code>MAX_CAPTURE_BYTES</code>，即 128 KiB。失败后不再接受输入，完成后忽略后续数据。</td>
+</tr>
+<tr id="ClientHelloCapture::client_hello">
+<td><a href="#ClientHelloCapture::client_hello" title="ClientHelloCapture::client_hello"><code>ClientHelloCapture::client_hello()</code></a></td>
+<td><code>Option&lt;&amp;ClientHello&gt;</code></td>
+<td>得到已完整捕获的第一条 ClientHello。</td>
+</tr>
+<tr id="ClientHello::from_handshake">
+<td><a href="#ClientHello::from_handshake" title="ClientHello::from_handshake"><code>ClientHello::from_handshake(raw)</code></a></td>
+<td><code>io::Result&lt;ClientHello&gt;</code></td>
+<td>已持有不含记录头的完整握手消息时直接解析，适用于 QUIC。</td>
+</tr>
+<tr id="ClientHello::iter_extensions">
+<td><a href="#ClientHello::iter_extensions" title="ClientHello::iter_extensions"><code>ClientHello::iter_extensions()</code></a></td>
+<td>迭代 <code>(u16, &amp;[u8])</code></td>
+<td>保留重复和未知扩展。Windows 直接访问 <code>extensions</code> 才按需创建 <code>OwnedExtensions</code>，迭代可避免额外副本。</td>
+</tr>
+<tr id="ClientHello::extension">
+<td><a href="#ClientHello::extension" title="ClientHello::extension"><code>ClientHello::extension(id)</code></a></td>
+<td><code>Option&lt;&amp;[u8]&gt;</code></td>
+<td>返回指定 ID 的第一个扩展负载。</td>
+</tr>
+<tr id="ClientHello::server_name">
+<td><a href="#ClientHello::server_name" title="ClientHello::server_name"><code>ClientHello::server_name()</code></a></td>
+<td><code>io::Result&lt;Option&lt;&amp;[u8]&gt;&gt;</code></td>
+<td>获取首个原始主机名字节，仍需做名称校验。</td>
+</tr>
+<tr id="ClientHello::alpn">
+<td><a href="#ClientHello::alpn" title="ClientHello::alpn"><code>ClientHello::alpn()</code></a></td>
+<td><code>io::Result&lt;Option&lt;Vec&lt;&amp;[u8]&gt;&gt;&gt;</code></td>
+<td>按客户端提供的顺序读取协议列表。</td>
+</tr>
+<tr id="ClientHello::supported_versions">
+<td><a href="#ClientHello::supported_versions" title="ClientHello::supported_versions"><code>ClientHello::supported_versions()</code></a></td>
+<td><code>io::Result&lt;Option&lt;Vec&lt;u16&gt;&gt;&gt;</code></td>
+<td>读取支持的协议版本。</td>
+</tr>
+<tr id="ClientHello::supported_groups">
+<td><a href="#ClientHello::supported_groups" title="ClientHello::supported_groups"><code>ClientHello::supported_groups()</code></a></td>
+<td><code>io::Result&lt;Option&lt;Vec&lt;u16&gt;&gt;&gt;</code></td>
+<td>读取命名组列表。</td>
+</tr>
+<tr id="ClientHello::signature_algorithms">
+<td><a href="#ClientHello::signature_algorithms" title="ClientHello::signature_algorithms"><code>ClientHello::signature_algorithms()</code></a></td>
+<td><code>io::Result&lt;Option&lt;Vec&lt;u16&gt;&gt;&gt;</code></td>
+<td>读取签名算法列表。</td>
+</tr>
+<tr id="ClientHello::ec_point_formats">
+<td><a href="#ClientHello::ec_point_formats" title="ClientHello::ec_point_formats"><code>ClientHello::ec_point_formats()</code></a></td>
+<td><code>io::Result&lt;Option&lt;&amp;[u8]&gt;&gt;</code></td>
+<td>读取点格式列表。</td>
+</tr>
+</tbody>
+</table></div>
+<p>更多配置约束见 <a href="../../../docs/tls/context/index.html#入站上下文的生命周期">TLS 上下文</a> 与 <a href="../../../docs/tls/outbound/index.html#出站-tls">出站 TLS</a>。</p>
+<h2 id="udp-接收与会话托管">UDP 接收与会话托管</h2>
+<p>对每个 <code>udp_listeners</code> 声明的普通监听，<code>udp_policy(&amp;self, config: &amp;Config, name: &amp;str) -&gt; Result&lt;UdpPolicy, String&gt;</code> 选择接收方式。Core 在配置阶段检查平台、地址和池容量。普通套接字在 <code>start</code> 中查找，在 <code>tick</code> 中限量收发。</p>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>策略</th>
+<th>可用平台与资源</th>
+<th>模块如何接入</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>PlainSingle</code>，默认</td>
+<td>每个地址交给一个 Worker</td>
+<td><code>ctx.connector.udp_listener(self.name(), name)</code> 返回 <code>Option&lt;DatagramSocket&gt;</code>，未分配给当前 Worker 时为 <code>None</code>。</td>
+</tr>
+<tr>
+<td><code>PlainGroup(n)</code></td>
+<td>Linux 固定 1 至 256 个接收队列</td>
+<td>遍历 <code>ctx.connector.udp_listeners(self.name(), name)</code> 并保存所有本地队列。缩容后一个 Worker 可能负责多个队列。</td>
+</tr>
+<tr>
+<td><code>SharedConcurrent</code></td>
+<td>Windows 多个 Worker 并发读取同一个独占绑定的套接字</td>
+<td>各 Worker 通过 Connector 取用分配到的监听，模块处理会话亲和性。</td>
+</tr>
+<tr>
+<td><code>Managed(plan)</code></td>
+<td>Core 管理分区、会话和上游套接字</td>
+<td>实现 <code>udp_handler</code>，由 Core 调用处理器。Connector 不向模块提供这些套接字。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="普通数据报">普通数据报</h3>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/datagram.rs"><code>DatagramSocket</code></a> 的 <code>recv_from(&amp;mut buf)</code> 返回 <code>io::Result&lt;(usize, SocketAddr)&gt;</code>。零长度是有效数据报。当前没有数据或本代尚未取得接收权时返回 <code>WouldBlock</code>，可用 <code>is_receiving()</code> 查看接收权。每轮限量读取，达到上限时安排续跑。</p>
+<p>普通回复用 <code>send_to(bytes, peer)</code>。通配监听可用 <code>recv_from_local(&amp;mut buf)</code> 取得 <code>(len, peer, local_ip)</code>，再用 <code>send_from_to(bytes, local_ip, peer)</code> 从同一目的 IP 回包。<code>local_ip</code> 为 <code>None</code> 时由系统选择源地址。交出接收权后，仍可用保留的套接字发出最后的回复。</p>
+<h3 id="托管会话">托管会话</h3>
+<p><code>udp_handler(&amp;self, config: &amp;Config, name: &amp;str) -&gt; Result&lt;Box&lt;dyn udp::Handler&gt;, String&gt;</code> 在预检时会被构造并丢弃，分配到监听的 Worker 在模块启动前另行构造实例。创建处理器时不要依赖 <code>start</code> 初始化的资源。</p>
+<ul>
+<li><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/udp.rs"><code>Handler::upstream(client, local) -&gt; Option&lt;SocketAddr&gt;</code></a> 只为新流选后端。<code>None</code> 拒绝建流。兼容换代保留已托管且未过期会话的原后端和源端点。</li>
+<li><code>Granularity::Datagram</code> 使用 <code>on_client</code> 和 <code>on_upstream</code>。读取 <code>packet[..len]</code>，将结果写回同一缓冲区。<code>Some(n)</code> 转发前 n 字节，<code>Some(0)</code> 转发空包，<code>None</code> 不发送。默认回调原样转发。</li>
+<li><code>Granularity::Request</code> 要求 1 至 4096 字节的状态扩展、非零 <code>schema</code> 和匹配的 <code>request_schema()</code>。用 <code>on_request</code> 返回 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/udp/request.rs"><code>RequestAction</code></a>。跨代只保留可独立解释的状态字节，异步任务需自行完成或取消。详见<a href="../../../docs/stream/requests/index.html#请求与异步完成">请求与异步完成</a>。<code>Granularity::Session</code> 是预留值，当前校验会拒绝。</li>
+</ul>
+<p>规划时可用 <code>ManagedUdp::conflicts(addr)</code> 判断监听是否占用源端点池中的端口和 IP。同一地址族的通配监听也会匹配池内 IP。<code>ManagedUdp::compatible(next)</code> 要求整个计划相同。</p>
+<h3 id="请求方向发送结果与取消原因">请求方向、发送结果与取消原因</h3>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/udp/request.rs"><code>udp::Request</code></a> 的 <code>direction</code> 表示准备发送的方向。<code>RequestAction::Send</code> 和带发送内容的异步完成会通过 <code>Handler::on_send_result(op, flow, state, result)</code> 报告终态。过期请求不能修改已被复用的槽。具体处理见<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/udp/runtime.rs">发送队列</a>与<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/udp/runtime/operations.rs">异步完成</a>。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>枚举成员</th>
+<th>含义</th>
+<th>模块应做什么</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="Direction::ToUpstream">
+<td><a href="#Direction::ToUpstream" title="Direction::ToUpstream"><code>Direction::ToUpstream</code></a></td>
+<td>收到客户端数据</td>
+<td>处理请求，按会话选择的上游转发。</td>
+</tr>
+<tr class="m-member" id="Direction::ToClient">
+<td><a href="#Direction::ToClient" title="Direction::ToClient"><code>Direction::ToClient</code></a></td>
+<td>收到上游数据</td>
+<td>处理响应并发往原客户端。</td>
+</tr>
+<tr class="m-member" id="SendResult::Sent">
+<td><a href="#SendResult::Sent" title="SendResult::Sent"><code>SendResult::Sent</code></a></td>
+<td>本机内核接受了完整的数据报，含零长度包</td>
+<td>标记本机发送成功。需要端到端确认时仍要等待协议响应。</td>
+</tr>
+<tr class="m-member" id="SendResult::Failed">
+<td><a href="#SendResult::Failed" title="SendResult::Failed"><code>SendResult::Failed</code></a></td>
+<td>发送出错或长度不符</td>
+<td>释放对应预留并记录发送错误。</td>
+</tr>
+<tr class="m-member" id="SendResult::Expired">
+<td><a href="#SendResult::Expired" title="SendResult::Expired"><code>SendResult::Expired</code></a></td>
+<td>已超过请求或发送等待期限，或发送权被撤销</td>
+<td>清理过期预留，沿用原请求期限。</td>
+</tr>
+<tr class="m-member" id="SendResult::QueueFull">
+<td><a href="#SendResult::QueueFull" title="SendResult::QueueFull"><code>SendResult::QueueFull</code></a></td>
+<td>待发队列的包数或字节预算已满</td>
+<td>释放预留并记录容量不足，避免立即循环重试。</td>
+</tr>
+<tr class="m-member" id="CancelReason::Expired">
+<td><a href="#CancelReason::Expired" title="CancelReason::Expired"><code>CancelReason::Expired</code></a></td>
+<td>操作到期，或取消后收到迟到结果</td>
+<td><code>cancel_operation</code> 仅在确认取消终结时返回真。否则等待终态并用 <code>discard_operation</code> 释放结果。</td>
+</tr>
+<tr class="m-member" id="CancelReason::Conflict">
+<td><a href="#CancelReason::Conflict" title="CancelReason::Conflict"><code>CancelReason::Conflict</code></a></td>
+<td>无法按原会话和请求版本重新匹配异步结果</td>
+<td>在 <code>discard_operation</code> 释放旧结果，不重放操作，不写入新请求。</td>
+</tr>
+<tr class="m-member" id="CancelReason::Detached">
+<td><a href="#CancelReason::Detached" title="CancelReason::Detached"><code>CancelReason::Detached</code></a></td>
+<td>处理器失去对未完成任务的管理权</td>
+<td>在最后一次 <code>cancel_operation</code> 中回收本地资源，包括等待取消确认的任务。</td>
+</tr>
+</tbody>
+</table></div>
+<p><code>Request.now_ms</code> 使用同一 Master 下各 Worker 共享的单调毫秒时钟。<code>Request.deadline_ms</code> 给出新操作的最晚期限，继续已有请求时要保留更早的原始期限。异步任务必须用整个 <code>Operation</code> 保存结果并原样交回。仅保存 <code>slot</code> 会在请求槽复用时混淆新旧请求。示例见<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/process/udp/runtime/tests/requests.rs">请求处理器测试</a>。</p>
+<h2 id="quic-服务与客户端">QUIC 服务与客户端</h2>
+<h3 id="服务端接入顺序">服务端接入顺序</h3>
+<ol>
+<li>通过 <code>udp_listeners</code> 声明地址，对相应名称让 <code>is_quic_listener(name)</code> 返回 <code>true</code>。<code>udp_policy</code> 保留默认值。Linux 上 <code>quic_receive_queues</code> 可返回 <code>PerWorker</code>、<code>Auto</code> 或 <code>AtLeast(n)</code>。前两种分别按 Worker 数分配和自动预留，第三种指定队列下限，<code>n</code> 取 1 至 256。Windows 不接受 <code>AtLeast</code>。参见<a href="../../../docs/http/quic/index.html#接收队列与换代">接收队列与换代</a>。</li>
+<li>声明 QUIC TLS 上下文，使用 TLS 1.3 和应用所需的 ALPN。若模块所有本地 UDP 队列都属于同一个 QUIC 服务，调用 <code>ctx.connector.quic_server_with_context(self.name(), config, tls, app, ctx.timers.clone())</code>。该方法用上下文的握手时限覆盖 <code>quic::Config</code> 中的同名值。</li>
+<li>混合普通 UDP、多个应用或证书时，按监听名收集全部对应队列，分别调用 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/quic/mod.rs"><code>quic::Server::new(config, tls.server_config().clone(), app, sockets, timers)</code></a>。此时自行填写正确的握手时限。没有队列的 Worker 可以保留空服务实例。</li>
+<li>在 <code>tick</code> 中调用 <code>server.tick(admit) -&gt; Result&lt;Vec&lt;A::Event&gt;, String&gt;</code> 并处理返回的业务事件。<code>admit(peer)</code> 返回 <code>Some(budget)</code> 接纳新连接，返回 <code>None</code> 丢弃此次尝试。多个端点可复用 <code>ReceiveBatch</code> 并依次调用 <code>tick_with_batch</code>。</li>
+<li>将 <code>server.has_pending_work()</code> 纳入模块续跑判断。停止接入时调用 <code>server.quiesce()</code>，继续驱动直到 <code>server.is_drained()</code>。还要为旧代转交报文时，即使 <code>connection_count()</code> 为零也可能尚未排空。</li>
+</ol>
+<h3 id="应用协议与流">应用协议与流</h3>
+<p><a href="../../../docs/core/quic-api/index.html">QUIC 应用与客户端接口</a>给出了完整的 <code>quic::Application</code> 实现示例，以及每个回调的参数、返回值和使用时机。首次实现只需定义五个关联类型，实现 <code>open</code>、<code>wants_write</code>、<code>poll</code> 和连接的 <code>Budget</code>。按需补充单向控制流、取消、迁移和排空逻辑。</p>
+<p>配置并发时要区分 <code>Application::max_concurrent_bidi_streams()</code> 与 <code>quic::Config.max_bidi_total</code>。前者限制同时开放的双向流，后者限制本连接累计接纳数。详见<a href="../../../docs/core/quic-api/index.html#连接流和超时">连接、流和超时</a>。</p>
+<h3 id="出站-quic">出站 QUIC</h3>
+<p>启用 Core 的 <code>quic-client</code> 特性后，使用 <code>Client::connect_with_context</code> 建连。每次唤醒、期限到达以及流 I/O 后驱动连接。多个请求共用连接时可用 <code>drive_with_streams</code> 按流 ID 通知对应请求。完整调用顺序见<a href="../../../docs/core/quic-api/index.html#出站-quic">出站 QUIC</a>。</p>
+<h2 id="撤销注册与排空">撤销注册与排空</h2>
+<ul>
+<li><strong>连接结束</strong>　从连接表移除 ID，调用 <code>ctx.timers.cancel(timer_id)</code>，释放 DNS 订阅、建连尝试和连接。Connector 仅持有连接状态的弱引用，释放 <code>Connection</code> 会取消监听，Core 随后回收注册项。已进入模块队列的过期 ID 仍须过滤。<code>set_interest(false, false)</code> 只暂停明文通知。</li>
+<li><strong>只关闭写方向</strong>　先发完应用缓冲区，再为明文连接调用 <code>shutdown_write()</code>。可继续读取对端数据。Linux 和 macOS 若使用 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/net/sendfile.rs"><code>FileSender</code></a>，先释放它，再半关闭或升级 TLS。文件缺页可能阻塞，文件发送可交给专用线程。</li>
+<li><strong>连接复用</strong>　确认响应边界完整后调用 <code>can_pool(tls)</code>。再次分配前用 <code>try_watch_idle(waker)</code> 检查传输状态并更换所有者。返回 <code>false</code> 时保留原订阅，避免把残留数据交给下一个请求。</li>
+<li><strong>模块停止</strong>　在 <code>quiesce</code> 停止创建新工作，在 <code>tick</code> 继续处理已有连接。用 <code>is_drained</code> 检查连接、待发数据和在途任务。最后在 <code>stop</code> 取消剩余工作、回收线程和私有资源。单条连接处理失败应局部清理，<code>tick</code> 或 <code>on_network_ready</code> 返回的错误会向 Worker 主循环传播。</li>
+</ul>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/docs/core-network-api.md">docs/core-network-api.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/core/status-api/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>进程状态与配置类型</a>
+    <a href="../../../docs/core/quic-api/index.html">QUIC 应用与客户端接口<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#声明监听与接收-tcp">声明监听与接收 TCP</a><a href="#非阻塞读写与续跑">非阻塞读写与续跑</a><a href="#主动连接与域名解析">主动连接与域名解析</a><a href="#tls-上下文与握手">TLS 上下文与握手</a><a href="#udp-接收与会话托管">UDP 接收与会话托管</a><a href="#quic-服务与客户端">QUIC 服务与客户端</a><a href="#撤销注册与排空">撤销注册与排空</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/index.html">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

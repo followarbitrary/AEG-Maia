@@ -49,7 +49,7 @@ curl -i http://127.0.0.1:8080/health
 "$maia" -s reload
 ```
 
-看到新的 `active generation` 日志后可再次请求 `/health`。结束试用时执行 `"$maia" -s stop`。如需完整重启，直接对**仍在运行的 master** 执行 `"$maia" -s restart -c examples/maia.toml`，它会等待旧进程退出，再在当前终端启动新 master。
+看到新的 `active generation` 日志后可再次请求 `/health`。结束试用时执行 `"$maia" -s stop`。如需重启，请在旧 master 仍运行时按[完整重启与恢复](#完整重启与恢复)操作。`-s restart` 会先停服再校验新配置，启动失败时须手动恢复。
 
 ### Windows 快速开始
 
@@ -73,7 +73,7 @@ Invoke-RestMethod http://127.0.0.1:8080/health
 & $maia -s stop
 ```
 
-Windows 下的控制命令须与 master 处于同一登录会话，能访问 PID 文件和命名事件。完整重启时，对仍在运行的 master 用 `& $maia -s restart -c examples/maia.toml`，该命令会等待旧 master 退出并在前台接管服务。
+Windows 下的控制命令须与 master 处于同一登录会话，能访问 PID 文件和命名事件。若要[完整重启](#完整重启与恢复)，请跳过最后的 `-s stop`，先用目标程序检查新配置。`-s restart` 会中断服务，启动失败时须手动恢复。
 
 ### 选择构建计划
 
@@ -94,18 +94,43 @@ Windows 下的控制命令须与 master 处于同一登录会话，能访问 PID
 
 | 命令 | 配置和进程行为 |
 | --- | --- |
+| `-h` / `--help` | 显示应用帮助并退出。直接执行 `aeg-maia` 且不带任何参数也显示帮助。 |
 | `check -c PATH` / `run -c PATH` | 读取指定配置。`run` 使用其中的 `process.pid_file`。 |
 | `status [-p PIDFILE] [--json]` | 查询 [运行状态](#运行状态查询)，默认显示表格，加 `--json` 输出 JSON。 |
 | `-s reload-if-changed` | [按配置变化重载](#按配置变化重载)。配置文件和通配符匹配列表均未变化时，保留当前 worker。 |
 | `-s reload` | 强制重载。即使配置未变，也会尝试换代。适用于在原路径替换 TLS 证书等情况。 |
 | `-s reopen` | [重新打开日志文件](#日志轮转与-reopen)，保留配置、worker 和连接。 |
 | `-s stop` | 请求目标 master 及其管理的所有代优雅退出。 |
-| `-s restart` | `-p` 指向旧 master，`-c` 指定新服务的配置。若旧进程已经退出，使用 `run`。 |
+| `-s restart` | [完整重启](#完整重启与恢复)会中断服务。`-p` 指向旧 master，`-c` 指定新服务的配置。若旧进程已经退出，使用 `run`。 |
 | `-s upgrade` | 在 Linux 和 Windows 上用新二进制执行。新 master 接管 TCP、UDP/QUIC 监听和 PID 文件，旧进程排空已接纳的请求。 |
 
 两种重载、`reopen` 和 `stop` 都通过 `-p PIDFILE` 选择目标。控制端不读取 `-c` 指定的配置。重载时，master 异步读取启动时的配置路径。
 
 Linux 用 `flock` 独占 PID 文件，子进程关闭继承的锁 fd。Windows 用 [`LockFileEx`](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex) 在 PID 正文外为 master 预留两个锁位，平时只锁一个。热升级时新 master 先锁另一个位置，旧 master 再释放原锁，worker 不继承锁。另一个字节锁保护控制命令从读取 PID 到发送事件的全过程。若 PID 正在切换，控制端最多等待 1 秒。**请保留 PID 文件**，控制端通过锁判断 master 是否仍在运行，避免向陈旧 PID 发送信号。Linux master 在发布 PID 前已接管控制信号。可用 [`status`](#运行状态查询) 或[重载日志](#重载时序)确认 worker 已就绪。
+
+#### 完整重启与恢复
+
+**完整重启会先停服，启动失败不会自动回滚。** [控制程序](src/cli.rs)先请求旧 master 停止，等所有旧 worker 退出、PID 文件解锁，才在当前终端用新配置启动前台 master。若只调整可重载的配置，优先使用 [`-s reload-if-changed` 或 `-s reload`](#按配置变化重载)，再用 [`status`](#运行状态查询) 确认结果。
+
+确需重启时，预留停服时间，保留可用的程序、配置及依赖文件。以下命令沿用[快速开始](#构建与运行)中的 `maia` 变量。让它指向准备启动的程序，在新服务的工作目录预检。预检失败就修正配置，保留旧服务。即使预检通过，实际绑定端口、打开日志等操作仍可能失败。
+
+Linux 在同一条命令中用 `&&` 判断预检结果。
+
+```sh
+"$maia" check -c examples/maia.toml &&
+  "$maia" -s restart -p aeg-maia.pid -c examples/maia.toml
+```
+
+Windows PowerShell 使用退出码判断。
+
+```powershell
+& $maia check -c examples/maia.toml
+if ($LASTEXITCODE -eq 0) {
+    & $maia -s restart -p aeg-maia.pid -c examples/maia.toml
+}
+```
+
+另开终端，按新配置中的 `process.pid_file` 查询 `status`，确认有活跃 worker，并检查业务端点（默认示例为 `/health`）。如果启动失败，查看启动错误，核对新旧 PID 路径，确认服务已退出。恢复留存的程序和配置后，在原工作目录执行 `aeg-maia check -c examples/maia.toml`，成功后用 `aeg-maia run -c examples/maia.toml` 启动，再查状态和端点。
 
 ### 运行状态查询
 
@@ -204,9 +229,27 @@ Windows 在激活 worker 时尝试为每个 UDP 监听套接字申请 2 MiB 的�
 
 ### 用 Echo 观察换代
 
-使用默认装配，在 [examples/maia.toml](examples/maia.toml) 中启用 `OPTIONAL ECHO` 段，检查并启动或重载配置。用 `nc 127.0.0.1 8081` 连接主 [Echo 实例](modules/echo/src/lib.rs)，输入 `ping` 后回车。响应中的 `generation`、`slot`、`pid` 和 `shared` 分别标识代、进程槽、进程 ID 和共享计数。重载后另开连接，可看到代号变化而共享计数延续。旧连接在排空期间仍可处理请求，`drain_timeout_ms = 0` 时需由客户端关闭长连接才能完成排空。
+使用默认装配，在 [examples/maia.toml](examples/maia.toml) 中启用 `OPTIONAL ECHO` 段，预检后启动或重载配置。用 `nc 127.0.0.1 8081` 连接主 [Echo 实例](modules/echo/src/lib.rs)，输入 `ping` 后回车。Echo 收到换行符 LF 才回显整行，断开时末尾没有 LF 的内容不会回显。下面是一条示例响应。
+
+```text
+generation=1 slot=0 pid=1234 shared=5 peers=1 module=echo listener=tcp-0 module_shared=3 request=ping
+```
+
+| 字段 | 如何解读 |
+| --- | --- |
+| `generation`、`slot`、`pid` | 处理本行的 worker 所属代、进程槽和进程 ID。 |
+| `peers` | 当前 worker 的 peer 目录中可见的其他 worker 数，换代期间可能包含多代进程。 |
+| `module`、`listener` | 实例名和监听名。每个实例从 `tcp-0` 开始按 `listen` 数组顺序编号。 |
+| `shared`、`module_shared` | 每收到一条完整输入行，公共计数和当前实例的 `stats` 计数各加一。两个实例共用前者，各自维护后者。 |
+| `request` | 本次输入的原始行，包含末尾的 LF。 |
+
+重载后另开连接，可看到代号变化而共享计数延续。再连接 `127.0.0.1:8082`，可观察 `echo_secondary` 实例的独立计数。旧连接在排空期间仍可处理请求，`drain_timeout_ms = 0` 时需由客户端关闭长连接才能完成排空。
 
 ## Core 架构
+
+第一次开发模块，可以跟着[从零创建业务模块](docs/core-new-module.md)实现一个可重载的定时任务。查接口时，先看 [Module 与 Registry](docs/core-module-api.md) 的生命周期回调，再按需查阅 [WorkerContext 与运行时服务](docs/core-worker-api.md)和 [Core 网络接口](docs/core-network-api.md)。
+
+多个 Worker 需要共享状态时，从[共享内存通用接口](docs/core-shared-api.md)了解区域声明和读写方式，按需选择[共享容器](docs/core-shared-containers.md)或 [Slab 动态分配](docs/core-shared-slab.md)。
 
 Core 提供 [CLI](src/cli.rs)、[模块注册表](src/module.rs)、进程监督和通用 I/O，不依赖具体业务 crate，也不使用 Tokio。下图把一个 worker 展开。即使 `workers = 1`，master 与 worker 仍是两个进程。
 
@@ -256,7 +299,7 @@ flowchart TB
 
 [生成入口](tools/maia-build/src/generate.rs)将 `registry_factory` 交给 `cli::main`。`maia-build check` 检查生成工程能否编译，`aeg-maia check -c PATH` 则调用 [Core 配置检查](src/lib.rs)。后者会读取配置引用的文件，但不会占用监听端口、创建 PID 文件或启动 worker。端口占用和 `start` 失败仍可能在运行时出现。
 
-Linux 和 Windows 支持 `run` 和进程控制，也会在 `check` 时验证原生共享内存布局。macOS 可以构建并检查配置，运行测试需在目标平台进行。首次启动和重载共用[建代握手](#配置与换代)，首次启动失败时没有旧代可继续服务。
+Linux 和 Windows 支持 `run` 和进程控制，也会在 `check` 时验证原生共享内存布局。macOS 可以构建并检查配置，运行测试需在目标平台进行。首次启动和重载共用[建代握手](#重载时序)，首次启动失败时没有旧代可继续服务。
 
 ## 边界与结构
 
@@ -403,11 +446,21 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 
 展开后，`/health` 属于 `[[modules.http.listeners.routes]]`，只对 8080 生效。启用 `OPTIONAL TLS` 后，8443 监听导入 [listeners/https.toml](examples/listeners/https.toml)。其中的 `[[sites.routes]]` 属于这个监听下的 [`localhost` 站点](modules/http/README.md#按监听配置独立路由)。
 
+#### 展开顺序与合并规则
+
 - `include` 是保留键。同一文件的同一张表只写一次。模块实例不能命名为 `include`。可用单个路径或非空路径数组，例如 `include = ["base.toml", "routes/*.toml"]`。Core 按列表顺序逐项展开，先处理完当前文件的所有嵌套引用。
 - **同名表递归合并，同名数组按书写顺序拼接**，包括表数组。上例若在主配置的 `include = "listeners/http.toml"` 后再写 `[[modules.http.listeners.routes]]`，本地路由排在导入的路由之后。标量重复或类型冲突会报错，不允许用后一个文件覆盖前一个文件的值。
+
+#### 路径与通配符
+
 - 支持绝对路径。相对路径从**写下该条 `include` 的文件所在目录**解析。PID、证书和静态目录等资源路径仍按各自原有规则处理。
 - 通配符只用于文件名，`*` 匹配零个或多个字符，`?` 匹配单个字符。匹配区分大小写，不递归扫描子目录。每个模式的结果按文件名排序。没有匹配项或匹配到无法用 UTF-8 表示的文件名时，整次加载失败。
-- 一次加载最多引入 1024 个文件，最多嵌套 32 层，两项均不含入口。入口和子文件总计不超过 8 MiB。重复引用按次数计入文件数和字节数。展开后的 TOML 嵌套深度最多 64 层。[控制协议](src/ipc.rs)另限制模块配置值的深度为 32 层，完整 `Init` 帧不超过 256 KiB。
+
+#### 加载限制
+
+一次加载最多引入 1024 个文件，最多嵌套 32 层，两项均不含入口。入口和子文件总计不超过 8 MiB。重复引用按次数计入文件数和字节数。展开后的 TOML 嵌套深度最多 64 层。[控制协议](src/ipc.rs)另限制模块配置值的深度为 32 层，完整 `Init` 帧不超过 256 KiB。
+
+#### 检查与重载
 
 `check`、启动和两种重载都会读取整套配置。主文件和子文件都必须是普通文件，不能用作 PID 文件或日志输出。`check` 不打开这些输出文件。master 在启动时检查 PID 文件和日志的实际文件身份，准备新代时检查候选日志输出。worker 只接收展开后的快照。修改子文件后，先对**入口文件**执行 `check -c`，再发送 `-s reload-if-changed`。文件缺失、循环引用或校验失败会拒绝重载，原有进程继续服务。
 
@@ -762,6 +815,8 @@ Linux 发送 `SIGUSR2`，Windows 触发独立命名事件。命令异步返回�
 
 ## IPC 与内存
 
+调试 Core 时，可查阅[控制消息与 Linux 平台接口](docs/core-ipc-api.md)中的消息编号、描述符约定和本地收发示例。编写业务模块时，使用 [Worker 之间的消息接口](docs/core-worker-api.md#跨-worker-消息与控制-ipc)。
+
 ### 通信 fd
 
 本节介绍 Linux 的描述符和信号机制。Windows 的对应机制见 [Windows 运行方式](#windows-运行方式)。两端都使用 v11 控制帧和独立的 peer 数据协议。每个 master 和它启动的 worker 须使用同一版本。新旧 master 之间使用独立的[二进制热升级协议](#二进制热升级)，各自与本代 worker 通信。Rust 调用方需删除 `ProcessConfig` 字面量里的 `listen` 字段。直接用结构体字面量构造 `LogConfig`、`LogRotation`、`AccessLog`、`TlsContextSpec`、`HttpTlsConfig` 或 `TlsHandshakeInfo` 的调用方需补齐新增字段或沿用默认值。
@@ -818,7 +873,7 @@ HTTP 在首次启动时预留准入表 `http::admission`、上游池 `http::upst
 
 ### 共享区访问与恢复
 
-[Core](src/memory.rs) 支持原始字节、固定原子区和按分片分配的 [Slab](src/memory/slab.rs)。[可选容器](src/containers.rs) 包括 Counter、Bitmap、Dict、Queue、RingBuffer 和 RBTree。Core 不决定过期、淘汰或覆盖策略。原子槽仍支持顺序一致的 `load`、`store` 和 `fetch_add`。Echo 使用原子计数器，HTTP 准入表和上游池保留自定义布局。
+[共享内存接口](docs/core-shared-api.md) 支持原始字节、固定原子区和按分片分配的 [Slab](docs/core-shared-slab.md)。[可选容器](docs/core-shared-containers.md) 包括 Counter、Bitmap、Dict、Queue、RingBuffer 和 RBTree。Core 不决定过期、淘汰或覆盖策略。原子槽仍支持顺序一致的 `load`、`store` 和 `fetch_add`。Echo 使用原子计数器，HTTP 准入表和上游池保留自定义布局。
 
 Linux 使用进程共享 robust mutex，Windows 使用内核互斥量。获取锁不会阻塞等待，原始守卫只通过有界复制或 `with_bytes` 闭包提供字节访问。自定义布局在持有者死亡后须验证或修复，再调用 `make_consistent`。未恢复就释放会永久隔离对应分片。Master 不根据退出通知、PID 或超时强制清锁。业务可用 `begin_update` 和 `commit_update` 标记中断写入。提示值 `region_hint` 只供估算，增额必须在锁内复核。持有守卫的进程不得 fork，其他进程持锁不妨碍 Master 创建新代。
 
@@ -826,18 +881,23 @@ Linux 使用进程共享 robust mutex，Windows 使用内核互斥量。获取�
 
 ## 验证
 
+### 独立工程测试
+
 根 Cargo 清单只面向 core。`cargo test` 不会自动测试独立业务 crate 或构建应用。默认目标包括 Linux 和 Windows 的 `peer_runtime`、`timer_runtime` 和 [`udp_upgrade`](tests/udp_upgrade.rs)。这些测试自带 Probe，在真实进程中运行。需要装配产物的回归由 `runtime-tests` 测试 feature 启用。
 
 ```sh
-# core 单元/文档与默认测试目标
-cargo test --all-targets
-cargo test --doc
-# 独立业务模块和前置工具
-cargo test --manifest-path modules/http/Cargo.toml
-cargo test --manifest-path modules/echo/Cargo.toml
-cargo test --manifest-path modules/stream/Cargo.toml
-cargo test --manifest-path tools/maia-build/Cargo.toml
+cargo test --locked --all-targets
+cargo test --locked --doc
+cargo test --locked --manifest-path modules/http/Cargo.toml
+cargo test --locked --manifest-path modules/echo/Cargo.toml
+cargo test --locked --manifest-path modules/stream/Cargo.toml
+cargo test --locked --manifest-path modules/acme/Cargo.toml
+cargo test --locked --manifest-path tools/maia-build/Cargo.toml
 ```
+
+需要验证证书签发和续期时，再按 [ACME 本地验证](modules/acme/README.md#本地验证)装配程序并运行回环 CA 测试。
+
+### Linux 运行期测试
 
 Linux 上的完整运行期测试需要默认装配、HTTPS 装配、Stream 装配、`openssl` 和 `curl`。常规测试包含 HTTP/2 明文、ALPN、代理和二进制热升级回归。启用 `quic-client` 后还覆盖 [HTTP/3 多 worker 分流与换代](tests/https_runtime/quic_workers.rs)和[HTTP/3 入站 mTLS](tests/https_runtime/inbound_tls.rs)。[HTTP/3 热升级测试](tests/https_runtime/upgrade.rs) 使用 Maia 的 HTTP/3 上游客户端验证在途上传和下载。另有独立的 curl 互操作测试，需要 curl 支持 HTTP/3。
 
@@ -849,11 +909,32 @@ export AEG_MAIA_STREAM_TEST_BIN="$PWD/target/assembled/stream/target/release/aeg
 export AEG_MAIA_TEST_BIN="$PWD/target/assembled/default/target/release/aeg-maia"
 export AEG_MAIA_TLS_TEST_BIN="$PWD/target/assembled/http-tls/target/release/aeg-maia"
 cargo test --locked --all-features --all-targets
+```
 
-# 只复测 Linux 热升级时，可用以下两条命令代替上面的全量测试
+#### 热升级专项回归
+
+沿用上述环境变量，分别运行 UDP 交接、二进制升级和[日志轮转升级](tests/runtime/log_upgrade.rs)。`binary_upgrade` 过滤器会漏掉日志测试，最后一条命令单独验证长时间没有写入的日志不会误轮转，以及连续两次升级时仍能追踪最早的写入者。
+
+```sh
 cargo test --locked --test udp_upgrade
 cargo test --locked --features runtime-tests --test runtime --test https_runtime binary_upgrade
+cargo test --locked --features runtime-tests --test runtime log_upgrade::
+```
 
+#### Linux 降权与受限文件
+
+以下两项默认标记为 `#[ignore]`。在隔离的 Linux 测试容器中以 root 运行，确保允许设置附加组、UID 和 GID，并能读取 `/proc`。先在容器中按[运行期测试](#linux-运行期测试)准备默认与 HTTPS 装配，设置两者的绝对路径 `AEG_MAIA_TEST_BIN`、`AEG_MAIA_TLS_TEST_BIN`。
+
+```sh
+cargo test --locked --features runtime-tests --test runtime -- --ignored --exact worker_policy::privileged_master_keeps_control_after_credential_drop_and_worker_restart
+cargo test --locked --features runtime-tests --test https_runtime -- --ignored --exact inbound_tls::unprivileged_worker_uses_root_only_mtls_files_and_logs
+```
+
+每条命令应分别显示 `1 passed`。[第一项](tests/runtime/worker_policy.rs)检查 master 保留控制权限，worker 降权后和崩溃补拉后都遵守身份与资源限制。[第二项](tests/https_runtime/inbound_tls.rs)检查降权 worker 使用 master 准备的 mTLS 证书与日志文件，并验证信任根重载和日志重开。
+
+#### 其他协议回归
+
+```sh
 # curl --version 显示 HTTP3 时，单独运行 HTTP/3 证书验证、重载、大文件下载和上游提前响应测试
 cargo test --features runtime-tests --test https_runtime http3_verified_reload -- --ignored
 
@@ -874,16 +955,35 @@ cargo test --locked --features runtime-tests --test https_runtime websocket_conn
 cargo test --release --features runtime-tests --test http_runtime small_response_pipeline_latency -- --ignored --nocapture
 ```
 
-在 Windows 上完成默认和 Stream Release 装配后，可以验证进程换代、IPC、崩溃恢复、共享限额、代理、静态文件、TLS、HTTP/2 和 [TCP](tests/windows_runtime/upgrade.rs)、[UDP](tests/udp_upgrade.rs)、[HTTP/3](tests/windows_runtime/quic_upgrade.rs) 热升级。若另行构建了 HTTPS 装配，可设置 `AEG_MAIA_TLS_TEST_BIN` 指向它，以验证不同模块组合间的接管。最后一条额外测试需要 PowerShell 7.4 以上以及支持 MsQuic 的 .NET 环境，会强制使用 HTTP/3。
+### Windows 原生测试
+
+在 Windows 上运行 PowerShell，先构建默认和 Stream 装配，验证进程换代、IPC、崩溃恢复、共享限额、代理、静态文件、TLS、HTTP/2 和 [TCP](tests/windows_runtime/upgrade.rs)、[UDP](tests/udp_upgrade.rs)、[HTTP/3](tests/windows_runtime/quic_upgrade.rs) 热升级。若另行构建了 HTTPS 装配，可设置 `AEG_MAIA_TLS_TEST_BIN` 指向它，以验证不同模块组合间的接管。
 
 ```powershell
+cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default --release
+cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/stream.toml --output-dir target/assembled/stream --release
 $env:AEG_MAIA_STREAM_TEST_BIN = (Resolve-Path "target/assembled/stream/target/release/aeg-maia.exe").Path
 $env:AEG_MAIA_TEST_BIN = (Resolve-Path "target/assembled/default/target/release/aeg-maia.exe").Path
 cargo test --locked --features runtime-tests --all-targets
+```
+
+#### MsQuic 客户端验证
+
+[独立客户端测试](tests/windows_runtime/tls.rs)带有 `#[ignore]`，常规运行会跳过。沿用上面的 `AEG_MAIA_TEST_BIN`，用 PowerShell 7.4 或更新版本的 `pwsh` 单独执行。[客户端](tests/windows_runtime/http3.ps1)强制使用 HTTP/3，禁止回退到 TCP。测试在首次启动、配置重载和二进制热升级后分别检查响应 `first`、`second`、`third`。
+
+```powershell
+if ($PSVersionTable.PSVersion -lt [version]"7.4" -or ![System.Net.Quic.QuicConnection]::IsSupported) {
+    throw "PowerShell 7.4+ and MsQuic are required"
+}
 cargo test --locked --features runtime-tests --test windows_runtime -- --ignored --exact tls::verified_http3_get_over_msquic_before_and_after_reload
 ```
 
-各平台的专有回归需要在对应系统执行。交叉编译只检查构建。
+#### 如何核对 Windows CI
+
+在 [CI 工作流](.github/workflows/ci.yml)的 `windows-latest` 作业中分两步核对，并分别记录结果。交叉编译只检查构建。
+
+1. **原生运行期回归**。打开 `Build assemblies and run application regressions`，确认执行了 Windows 的 `windows_runtime` 测试，摘要中有通过的用例且失败数为零。CI 使用 Debug 装配，执行 `cargo test --locked --all-features --all-targets`。
+2. **MsQuic**。打开 `Verify native Windows HTTP/3 with MsQuic`。若 PowerShell 版本不足或 `QuicConnection.IsSupported` 为假，CI 会打印 `Skipping the HTTP/3 client test` 并以状态码 0 退出，须记为**跳过**。只有看到 `tls::verified_http3_get_over_msquic_before_and_after_reload ... ok` 以及 `1 passed`、`0 failed`，才能确认该用例通过。
 
 `--locked` / `--offline` 的可复现构建、各 crate 格式与 Clippy 检查说明见[开发指引](<docs/module-assembly.md#验证与交付>)。对应的自动化检查见 [CI 工作流](.github/workflows/ci.yml)。
 

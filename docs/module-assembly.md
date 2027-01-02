@@ -45,7 +45,9 @@ cargo run --manifest-path tools/maia-build/Cargo.toml -- build --module modules/
 
 ## 3. generate / check / build
 
-三个动作使用相同的选择与输出参数：
+执行 `cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- --help` 查看装配工具帮助，也可将最后的 `--help` 换成 `-h`。裸执行 `maia-build` 会报 `missing command` 并以非零状态退出。生成的 [`aeg-maia` 应用](../README.md#进程控制与-pid-文件)在无参数时显示运行帮助。
+
+`generate`、`check` 和 `build` 使用相同的选择与输出参数。
 
 ```sh
 # 只验证元数据并生成应用，不调用 Cargo 编译应用，也不执行模块注册函数
@@ -134,7 +136,7 @@ LLVM 不在 PATH 时传入 `--llvm-bin`，例如 `--llvm-bin /opt/homebrew/opt/l
 
 ## 4. 新建业务模块
 
-以 `modules/hello/` 为例，新建以下三个文件；不修改根 Cargo 清单或 core。
+本节用 `modules/hello/` 演示最小注册流程，只需新建以下三个文件，无需修改根 Cargo 清单或 Core。完整的配置校验、定时任务、测试、装配和重载步骤见[从零创建业务模块](core-new-module.md)。各阶段可实现的回调见 [Module 与 Registry 接口](core-module-api.md)。
 
 `modules/hello/Cargo.toml`：模块声明自己的全部依赖；如果使用 serde/toml 等，必须在这里显式添加，不能借用 core 的间接依赖。
 
@@ -240,7 +242,7 @@ pid_file = "aeg-maia-core.pid"
 
 配置检查不打开日志文件，也不保证运行时资源可取得。
 
-运行 CLI 的 `check -c PATH` 检查配置。装配工具的 `check` 只做生成工程的 Cargo 检查。使用 [`-s reload-if-changed`](../README.md#按配置变化重载) 可在入口文件、递归导入文件和通配符匹配列表均未变化时跳过换代。仅更新模块自行读取的外部资源时，请用 `-s reload` 强制重载。两条命令都由 master 异步处理。更改模块组合需重新装配并启动新 master。Linux 和 Windows 上的 TCP、UDP 和 QUIC 服务可用新程序执行 [`-s upgrade`](../README.md#二进制热升级) 保留原监听，独立使用 Core 的程序也可调用 `aeg_maia::process::upgrade(config_path, pid_path, registry)`。PID、排空与回滚限制见[配置与换代](<../README.md#配置与换代>)。
+运行 CLI 的 `check -c PATH` 检查配置。装配工具的 `check` 只做生成工程的 Cargo 检查。使用 [`-s reload-if-changed`](../README.md#按配置变化重载) 可在入口文件、递归导入文件和通配符匹配列表均未变化时跳过换代。仅更新模块自行读取的外部资源时，请用 `-s reload` 强制重载。两条命令都由 master 异步处理。更改模块组合需重新装配并启动新 master。Linux 和 Windows 上的 TCP、UDP 和 QUIC 服务可用新程序执行 [`-s upgrade`](../README.md#二进制热升级) 保留原监听，独立使用 Core 的程序也可调用 `aeg_maia::process::upgrade(config_path, pid_path, registry)`。PID、排空与回滚限制见[重载限制与退出策略](../README.md#重载限制与退出策略)。
 
 HTTP 可以通过 `phase_modules` 增删已编入的子模块实例、修改参数和调整执行顺序。每个 worker 按本代配置生成只读的[阶段执行表](http-phase-engine.md#初始化和资源所有权)，旧请求在原表上恢复。
 
@@ -264,6 +266,7 @@ cargo test --locked --doc
 cargo test --locked --manifest-path modules/http/Cargo.toml
 cargo test --locked --manifest-path modules/echo/Cargo.toml
 cargo test --locked --manifest-path modules/stream/Cargo.toml
+cargo test --locked --manifest-path modules/acme/Cargo.toml
 cargo test --locked --manifest-path tools/maia-build/Cargo.toml
 ```
 
@@ -284,7 +287,7 @@ cargo test --locked --features runtime-tests,quic-client --test https_runtime ht
 cargo test --locked --features runtime-tests --test https_runtime http3_verified_reload -- --ignored
 ```
 
-`AEG_MAIA_TEST_BIN` 必须是被测环境中的绝对路径；不要依赖根工程不存在的 Cargo binary。Windows 上将 PowerShell 的 `$env:AEG_MAIA_TEST_BIN` 指向默认装配的 `.exe`，将 `$env:AEG_MAIA_STREAM_TEST_BIN` 指向 Stream 装配的 `.exe`，运行 `cargo test --locked --features runtime-tests --all-targets` 即可验证 CLI、真实多进程、IPC、网络和重载。额外的 MsQuic 验证见 [README](<../README.md#验证>)。交叉目标构建、目标程序 `check`、实际多进程集成是不同验证层级，应分别记录。
+`AEG_MAIA_TEST_BIN` 必须是被测环境中的绝对路径。Linux 上可另行验证[日志轮转与热升级](../README.md#热升级专项回归)和[降权与受限文件](../README.md#linux-降权与受限文件)。Windows 上按[原生测试步骤](../README.md#windows-原生测试)准备装配并运行多进程回归。单独核对 [MsQuic 客户端测试是否实际执行](../README.md#如何核对-windows-ci)，环境不满足时 CI 可能跳过该步骤中的测试并返回成功。交叉目标构建、目标程序 `check` 和实际多进程集成应分别记录。
 
 跨宿主执行便携 `assembled_cli` 回归时，还可设置 `AEG_MAIA_TEST_ROOT` 为**运行环境的仓库根目录**，用于定位示例配置；通常本机执行无需设置。此变量不替代被测程序路径，也不会把宿主路径自动映射到容器/WSL。
 

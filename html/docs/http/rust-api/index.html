@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>HTTP Rust 接口速查 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=d8ecd41329eb">
+
+<script defer src="../../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../../docs/_static/search.js?v=17e919bf09dc"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/index.html">快速开始</a><a href="../../../docs/config/index.html">配置参考</a><a href="../../../docs/reports/index.html">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/index.html">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/index.html" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/index.html" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a><div class="m-sub"><a href="../../../docs/http/index.html">快速开始与最小配置</a><a href="../../../docs/http/architecture/index.html">架构、请求与换代</a><a href="../../../docs/http/sites/index.html">监听与虚拟主机</a><a href="../../../docs/http/http2/index.html">HTTP/1 与 HTTP/2</a><a href="../../../docs/http/http3/index.html">HTTP/3 与连接迁移</a><a href="../../../docs/http/quic/index.html">QUIC 多 Worker 分流</a><a href="../../../docs/http/routes/index.html">路由与响应头</a><a href="../../../docs/http/limits/index.html">限额、超时与容量</a><a href="../../../docs/http/access/index.html">可信代理与访问日志</a><a href="../../../docs/http/proxy-protocol/index.html">PROXY protocol</a><a href="../../../docs/http/phases/index.html">九阶段执行引擎</a><a href="../../../docs/http/pipeline/index.html">阶段扩展与排空</a><a href="../../../docs/http/handler/index.html">Handler 与流式传输</a><a href="../../../docs/http/rust-api/index.html" aria-current="page">HTTP Rust 接口速查</a><a href="../../../docs/http/compression/index.html">压缩与预压缩</a><a href="../../../docs/http/cache/index.html">路由响应缓存</a><a href="../../../docs/http/static/index.html">静态文件服务</a><a href="../../../docs/http/fastcgi/index.html">FastCGI 与 PHP-FPM</a><a href="../../../docs/http/proxy/index.html">反向代理</a><a href="../../../docs/http/upstreams/index.html">上游组与健康检查</a><a href="../../../docs/http/upstream-tls/index.html">上游 TLS 与转发</a><a href="../../../docs/http/grpc/index.html">gRPC 反向代理</a><a href="../../../docs/http/pool/index.html">上游超时与连接池</a><a href="../../../docs/http/websocket/index.html">WebSocket 服务与代理</a><a href="../../../docs/http/verify/index.html">验证与排查</a></div>
+<a href="../../../docs/stream/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/index.html">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/http/index.html">HTTP 服务</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>HTTP Rust 接口速查</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/http/index.html">快速开始与最小配置</a><a href="../../../docs/http/architecture/index.html">架构、请求与换代</a><a href="../../../docs/http/sites/index.html">监听与虚拟主机</a><a href="../../../docs/http/http2/index.html">HTTP/1 与 HTTP/2</a><a href="../../../docs/http/http3/index.html">HTTP/3 与连接迁移</a><a href="../../../docs/http/quic/index.html">QUIC 多 Worker 分流</a><a href="../../../docs/http/routes/index.html">路由与响应头</a><a href="../../../docs/http/limits/index.html">限额、超时与容量</a><a href="../../../docs/http/access/index.html">可信代理与访问日志</a><a href="../../../docs/http/proxy-protocol/index.html">PROXY protocol</a><a href="../../../docs/http/phases/index.html">九阶段执行引擎</a><a href="../../../docs/http/pipeline/index.html">阶段扩展与排空</a><a href="../../../docs/http/handler/index.html">Handler 与流式传输</a><a href="../../../docs/http/rust-api/index.html" aria-current="page">HTTP Rust 接口速查</a><a href="../../../docs/http/compression/index.html">压缩与预压缩</a><a href="../../../docs/http/cache/index.html">路由响应缓存</a><a href="../../../docs/http/static/index.html">静态文件服务</a><a href="../../../docs/http/fastcgi/index.html">FastCGI 与 PHP-FPM</a><a href="../../../docs/http/proxy/index.html">反向代理</a><a href="../../../docs/http/upstreams/index.html">上游组与健康检查</a><a href="../../../docs/http/upstream-tls/index.html">上游 TLS 与转发</a><a href="../../../docs/http/grpc/index.html">gRPC 反向代理</a><a href="../../../docs/http/pool/index.html">上游超时与连接池</a><a href="../../../docs/http/websocket/index.html">WebSocket 服务与代理</a><a href="../../../docs/http/verify/index.html">验证与排查</a></details>
+    <article data-page="http" class="m-prose"><h1>HTTP Rust 接口速查</h1><details class="m-page-nav"><summary>本页目录</summary><nav aria-label="本页导航"><a href="#从配置定位到-rust-类型">从配置定位到 Rust 类型</a><a href="#读取连接和客户端地址">读取连接和客户端地址</a><a href="#校验请求头与容量">校验请求头与容量</a><a href="#推进异步交换">推进异步交换</a><a href="#独立解析和编码-http1">独立解析和编码 HTTP/1</a></nav></details><p>开发业务路由时，先从 <a href="../../../docs/http/handler/index.html#自定义-handler-和流式传输">Handler 和流式传输</a>接入，用 <code>HttpContext</code> 读取请求。以下按任务列出 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/lib.rs"><code>maia_module_http</code> 的公开接口</a>。示例中的 <code>types</code>、<code>tls</code> 和 <code>v1</code> 均为该包下的模块。</p>
+<h2 id="从配置定位到-rust-类型">从配置定位到 Rust 类型</h2>
+<p><code>HttpConfig::parse</code> 校验模块表后，按监听和站点读取对应的路由。监听只要显式声明了 <code>routes</code> 或 <code>sites</code> 之一，就使用独立路由表，即便写的是空数组。详见<a href="../../../docs/http/sites/index.html#虚拟主机与独立站点">虚拟主机与独立站点</a>。</p>
+<p><strong>嵌入配置时注意反序列化入口。</strong> <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/config.rs"><code>HttpConfig::deserialize</code></a> 是 Serde 生成的字段解码函数。把 <code>HttpConfig</code> 嵌入其他配置时，<code>Deserialize</code> 的 trait 实现还会检查 <code>version</code> 与 <code>versions</code> 互斥，并把 <code>listen</code> 中的内联监听合并到 <code>listeners</code> 前面。直接读取模块表时使用 <code>HttpConfig::parse</code>，它会继续执行 HTTP 业务校验。部署前再用装配程序执行 <code>check -c</code>，核对所选模块、证书和监听资源。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>入口</th>
+<th>类型或取值</th>
+<th>使用要点</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="HttpConfig.trusted_proxies">
+<td><a href="#HttpConfig.trusted_proxies" title="HttpConfig.trusted_proxies"><code>HttpConfig.trusted_proxies</code></a></td>
+<td><code>Vec&lt;TrustedProxy&gt;</code></td>
+<td>在 Rust 中可用 <code>&quot;192.0.2.0/24&quot;.parse::&lt;TrustedProxy&gt;()</code> 校验单个 IP 或网段。仅信任指定入口传来的客户端地址。</td>
+</tr>
+<tr class="m-member" id="HttpConfig.phase_modules">
+<td><a href="#HttpConfig.phase_modules" title="HttpConfig.phase_modules"><code>HttpConfig.phase_modules</code></a></td>
+<td><code>Vec&lt;PhaseConfig&gt;</code></td>
+<td><code>name</code> 标识实例，<code>kind</code> 选择实现，省略时用实例名。把实现专用参数放入 <code>options</code>，见<a href="../../../docs/http/phases/index.html">阶段引擎</a>。</td>
+</tr>
+<tr class="m-member" id="ListenerTls::Enabled">
+<td><a href="#ListenerTls::Enabled" title="ListenerTls::Enabled"><code>ListenerTls::Enabled</code></a></td>
+<td><code>bool</code></td>
+<td><code>true</code> 要求模块提供默认 TLS 配置，<code>false</code> 使用明文。独立监听表省略 <code>tls</code> 时继承模块默认值，<code>listen</code> 数组中的内联表省略该项则使用明文。</td>
+</tr>
+<tr class="m-member" id="ListenerTls::Inline">
+<td><a href="#ListenerTls::Inline" title="ListenerTls::Inline"><code>ListenerTls::Inline</code></a></td>
+<td><code>Box&lt;HttpTlsConfig&gt;</code></td>
+<td>为监听提供整套独立 TLS 策略，包含客户端认证策略。</td>
+</tr>
+<tr class="m-member" id="HttpTlsConfig.session">
+<td><a href="#HttpTlsConfig.session" title="HttpTlsConfig.session"><code>HttpTlsConfig.session</code></a></td>
+<td><code>tls::HttpTlsSessionConfig</code></td>
+<td>对应 Core 的 <code>SessionPolicy</code>，控制会话缓存、有效期和 TLS 1.3 票据。</td>
+</tr>
+<tr class="m-member" id="HttpListenerConfig.sites">
+<td><a href="#HttpListenerConfig.sites" title="HttpListenerConfig.sites"><code>HttpListenerConfig.sites</code></a></td>
+<td><code>Option&lt;Vec&lt;SiteConfig&gt;&gt;</code></td>
+<td>每个站点持有自己的域名、路由和上游组。传输限额仍由监听共享。</td>
+</tr>
+<tr class="m-member" id="SiteConfig.tls">
+<td><a href="#SiteConfig.tls" title="SiteConfig.tls"><code>SiteConfig.tls</code></a></td>
+<td><code>Option&lt;SiteTlsConfig&gt;</code></td>
+<td>只为本站精确 DNS 别名指定证书和私钥。客户端认证等策略由监听决定。</td>
+</tr>
+<tr class="m-member" id="RouteConfig.compression">
+<td><a href="#RouteConfig.compression" title="RouteConfig.compression"><code>RouteConfig.compression</code></a></td>
+<td><code>Option&lt;CompressionConfig&gt;</code></td>
+<td>动态编码和静态预压缩文件分别启用。只设 <code>min_length</code> 不会开启编码。</td>
+</tr>
+<tr class="m-member" id="RouteConfig.cache">
+<td><a href="#RouteConfig.cache" title="RouteConfig.cache"><code>RouteConfig.cache</code></a></td>
+<td><code>Option&lt;CacheConfig&gt;</code></td>
+<td>对单条 GET 路由设置缓存，未配置时关闭。每个 Worker 有本地容量上限，跨 Worker 和跨代复用条件见<a href="../../../docs/http/cache/index.html#存储与回收">存储与回收</a>。</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="按路径与上游选择策略">按路径与上游选择策略</h3>
+<p><code>RouteConfig.match_type</code> 取 <code>MatchType</code>。路由器先查 <code>MatchType::Exact</code>，再选最长的 <code>MatchType::Prefix</code> 字面前缀，最后按声明顺序查找首个匹配完整路径的 <code>MatchType::Regex</code>。路径确定后再检查方法。</p>
+<p>命名组用 <code>UpstreamConfig.balance</code>，路由内联组用 <code>RouteConfig.proxy_balance</code>。两者都采用 <a href="../../../docs/http/upstreams/index.html#负载均衡和健康检查"><code>ProxyBalance</code></a>。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>枚举值</th>
+<th>TOML 值</th>
+<th>选择依据</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="ProxyBalance::RoundRobin">
+<td><a href="#ProxyBalance::RoundRobin" title="ProxyBalance::RoundRobin"><code>ProxyBalance::RoundRobin</code></a></td>
+<td><code>&quot;round_robin&quot;</code></td>
+<td>默认平滑加权轮询，按权重分配请求。</td>
+</tr>
+<tr class="m-member" id="ProxyBalance::LeastConn">
+<td><a href="#ProxyBalance::LeastConn" title="ProxyBalance::LeastConn"><code>ProxyBalance::LeastConn</code></a></td>
+<td><code>&quot;least_conn&quot;</code></td>
+<td>选在途请求数与权重之比最小的节点。</td>
+</tr>
+<tr class="m-member" id="ProxyBalance::ConsistentHash">
+<td><a href="#ProxyBalance::ConsistentHash" title="ProxyBalance::ConsistentHash"><code>ProxyBalance::ConsistentHash</code></a></td>
+<td><code>&quot;consistent_hash&quot;</code></td>
+<td>按 URI、路径、请求头或 Cookie 分配。指定的键缺失或为空时回退到加权轮询。</td>
+</tr>
+<tr class="m-member" id="ProxyBalance::IpHash">
+<td><a href="#ProxyBalance::IpHash" title="ProxyBalance::IpHash"><code>ProxyBalance::IpHash</code></a></td>
+<td><code>&quot;ip_hash&quot;</code></td>
+<td>按最终客户端 IP 分配。共享 NAT 的客户端可能落在同一节点。</td>
+</tr>
+<tr class="m-member" id="ProxyBalance::Sticky">
+<td><a href="#ProxyBalance::Sticky" title="ProxyBalance::Sticky"><code>ProxyBalance::Sticky</code></a></td>
+<td><code>&quot;sticky&quot;</code></td>
+<td>使用路由 Cookie，优先选择之前分配的节点。</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="读取连接和客户端地址">读取连接和客户端地址</h2>
+<p><a href="../../../docs/http/proxy-protocol/index.html">PROXY 协议</a>在连接建立时生效，可信代理的 <code>X-Forwarded-For</code> 随请求解析。记录直接连接方时用 <code>transport_peer_addr()</code>，按用户 IP 做准入判断时看 <code>client_ip</code>。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>入口</th>
+<th>类型</th>
+<th>地址来源</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="Request.tcp">
+<td><a href="#Request.tcp" title="Request.tcp"><code>Request.tcp</code></a></td>
+<td><code>Option&lt;Arc&lt;TcpMetadata&gt;&gt;</code></td>
+<td>TCP 连接的只读快照。QUIC 请求和独立解析的请求没有该字段值。</td>
+</tr>
+<tr class="m-member" id="TcpMetadata.proxy_transport">
+<td><a href="#TcpMetadata.proxy_transport" title="TcpMetadata.proxy_transport"><code>TcpMetadata.proxy_transport</code></a></td>
+<td><code>Option&lt;Arc&lt;ProxyTransport&gt;&gt;</code></td>
+<td>连接级 PROXY 信息，也可通过 <code>request.proxy_transport()</code> 查询。</td>
+</tr>
+<tr class="m-member" id="ProxyTransport.socket_endpoints">
+<td><a href="#ProxyTransport.socket_endpoints" title="ProxyTransport.socket_endpoints"><code>ProxyTransport.socket_endpoints</code></a></td>
+<td><code>Option&lt;ProxyEndpoints&gt;</code></td>
+<td>应用 PROXY 头之前的套接字源地址与目的地址。</td>
+</tr>
+<tr class="m-member" id="ProxyTransport.endpoints">
+<td><a href="#ProxyTransport.endpoints" title="ProxyTransport.endpoints"><code>ProxyTransport.endpoints</code></a></td>
+<td><code>Option&lt;ProxyEndpoints&gt;</code></td>
+<td>可转发给上游的端点。入站 PROXY 使用 UNKNOWN、LOCAL 或 UNSPEC 时没有这对地址。</td>
+</tr>
+<tr class="m-member" id="Request.peer_addr">
+<td><a href="#Request.peer_addr" title="Request.peer_addr"><code>Request.peer_addr</code></a></td>
+<td><code>Option&lt;SocketAddr&gt;</code></td>
+<td>处理 PROXY 头后、解析转发链之前的对端地址。</td>
+</tr>
+<tr class="m-member" id="Request.client_ip">
+<td><a href="#Request.client_ip" title="Request.client_ip"><code>Request.client_ip</code></a></td>
+<td><code>Option&lt;IpAddr&gt;</code></td>
+<td>经过可信代理规则解析的最终客户端 IP。</td>
+</tr>
+</tbody>
+</table></div>
+<p><code>maia_module_http::VARIABLES</code> 列出注册给日志系统的 21 个 HTTP 变量名。需要把上述地址写进日志时，见<a href="../../../docs/http/access/index.html#访问日志与请求-id">访问日志与请求 ID</a>。</p>
+<h2 id="校验请求头与容量">校验请求头与容量</h2>
+<p>下面的 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/types.rs"><code>types</code> 工具函数</a>只检查对应字段。处理 HTTP/2、HTTP/3 时还需要遵循协议自己的头字段规则。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>函数</th>
+<th>参数与返回值</th>
+<th>适用范围</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="types::parse_authority">
+<td><a href="#types::parse_authority" title="types::parse_authority"><code>types::parse_authority</code></a></td>
+<td><code>(&amp;str) -&gt; Result&lt;Authority, String&gt;</code></td>
+<td>解析 ASCII Host，不查询 DNS。返回的 <code>Authority.host</code> 为小写且去掉末尾点的域名，或不含方括号的规范 IP。IPv6 输入须带方括号。显式端口必须非零，省略时 <code>port</code> 为 <code>None</code>。</td>
+</tr>
+<tr class="m-member" id="types::is_token">
+<td><a href="#types::is_token" title="types::is_token"><code>types::is_token</code></a></td>
+<td><code>(&amp;str) -&gt; bool</code></td>
+<td>检查字段名等是否为非空 HTTP token。方法的大小写和长度还需另行检查。</td>
+</tr>
+<tr class="m-member" id="types::valid_header_value">
+<td><a href="#types::valid_header_value" title="types::valid_header_value"><code>types::valid_header_value</code></a></td>
+<td><code>(&amp;str) -&gt; bool</code></td>
+<td>允许空值、UTF-8 和水平制表符，拒绝 CR 和 LF。HTTP/2 和 HTTP/3 还禁止值首尾出现空格或制表符。</td>
+</tr>
+<tr class="m-member" id="types::forbidden_trailer">
+<td><a href="#types::forbidden_trailer" title="types::forbidden_trailer"><code>types::forbidden_trailer</code></a></td>
+<td><code>(&amp;str) -&gt; bool</code></td>
+<td>忽略大小写，返回 <code>true</code> 表示该字段禁止出现在尾部，例如 <code>Host</code>、<code>Authorization</code> 和以 <code>Content-</code> 开头的字段。</td>
+</tr>
+</tbody>
+</table></div>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>常量</th>
+<th>上限</th>
+<th>对业务的影响</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="types::MAX_METHOD_BYTES">
+<td><a href="#types::MAX_METHOD_BYTES" title="types::MAX_METHOD_BYTES"><code>types::MAX_METHOD_BYTES</code></a></td>
+<td>32 字节</td>
+<td>请求方法长度上限。</td>
+</tr>
+<tr class="m-member" id="types::MAX_HEADERS">
+<td><a href="#types::MAX_HEADERS" title="types::MAX_HEADERS"><code>types::MAX_HEADERS</code></a></td>
+<td>64 项</td>
+<td>请求头、响应头或尾部字段各有数量限制。响应要给传输层生成的字段留出名额。</td>
+</tr>
+<tr class="m-member" id="types::MAX_BUFFERED_BODY_BYTES">
+<td><a href="#types::MAX_BUFFERED_BODY_BYTES" title="types::MAX_BUFFERED_BODY_BYTES"><code>types::MAX_BUFFERED_BODY_BYTES</code></a></td>
+<td>1 MiB</td>
+<td><code>BodyMode::Buffer</code> 的解码后正文上限，同时受 <code>max_body_bytes</code> 限制。更大的上传可使用流式接收。</td>
+</tr>
+<tr class="m-member" id="types::MAX_RESPONSE_BODY_BYTES">
+<td><a href="#types::MAX_RESPONSE_BODY_BYTES" title="types::MAX_RESPONSE_BODY_BYTES"><code>types::MAX_RESPONSE_BODY_BYTES</code></a></td>
+<td>64 KiB</td>
+<td>缓冲响应的正文上限。大文件或动态大响应可用 <code>StreamResponse</code>。</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="推进异步交换">推进异步交换</h2>
+<p><code>Exchange::poll</code> 的 <code>complete</code> 参数表示上传是否已通过完整校验。按下一步需要的资源返回 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/exchange.rs"><code>ExchangePoll</code></a>。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>返回值</th>
+<th>当前状态</th>
+<th>下一步</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="ExchangePoll::Receive">
+<td><a href="#ExchangePoll::Receive" title="ExchangePoll::Receive"><code>ExchangePoll::Receive</code></a></td>
+<td>已排空待发送的上传数据</td>
+<td>接收下一批客户端正文。正常请求在 <code>complete = true</code> 后再返回此值会得到 500。</td>
+</tr>
+<tr class="m-member" id="ExchangePoll::Wait">
+<td><a href="#ExchangePoll::Wait" title="ExchangePoll::Wait"><code>ExchangePoll::Wait</code></a></td>
+<td>等待 I/O 或定时器</td>
+<td>先注册唤醒，或传入 <code>Some(Instant)</code> 指定继续处理的时间。</td>
+</tr>
+<tr class="m-member" id="ExchangePoll::Yield">
+<td><a href="#ExchangePoll::Yield" title="ExchangePoll::Yield"><code>ExchangePoll::Yield</code></a></td>
+<td>已有进展，本轮预算用尽</td>
+<td>主动让出本轮执行机会，保留状态等待续跑。</td>
+</tr>
+<tr class="m-member" id="ExchangePoll::Ready">
+<td><a href="#ExchangePoll::Ready" title="ExchangePoll::Ready"><code>ExchangePoll::Ready</code></a></td>
+<td>最终响应可交付</td>
+<td>设置 <code>response</code> 和保留的 <code>buffered_bytes</code>。非阻塞读取器返回 <code>WouldBlock</code> 前须安排唤醒。</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="独立解析和编码-http1">独立解析和编码 HTTP/1</h2>
+<p>用 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/v1/parser.rs"><code>v1::parser</code></a> 和 <a href="https://github.com/followarbitrary/AEG-Maia/blob/master/modules/http/src/v1/response.rs"><code>v1::response</code></a> 做报文测试时，解析器只处理一条请求，不生成请求 ID、不调用 Handler，也不接管 WebSocket 升级。下面的示例能放在已依赖 <code>maia-module-http</code> 的二进制工程中直接运行。</p>
+<pre data-lang="rust"><code><span class="hljs-keyword">use</span> maia_module_http::{Response, Version};
+<span class="hljs-keyword">use</span> maia_module_http::v1::{parser, response};
+
+<span class="hljs-keyword">fn</span> <span class="hljs-title function_">main</span>() {
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">input</span> = <span class="hljs-string">b&quot;GET /one HTTP/1.1\r\nHost: localhost\r\n\r\nGET /two&quot;</span>;
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">limits</span> = parser::ParseLimits {
+        max_header_bytes: <span class="hljs-number">16</span> * <span class="hljs-number">1024</span>,
+        max_body_bytes: <span class="hljs-number">64</span> * <span class="hljs-number">1024</span>,
+    };
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">first</span> = parser::<span class="hljs-title function_ invoke__">parse_request</span>(input, limits).<span class="hljs-title function_ invoke__">unwrap</span>().<span class="hljs-title function_ invoke__">unwrap</span>();
+    <span class="hljs-built_in">assert_eq!</span>(first.request.version, Version::Http11);
+    <span class="hljs-built_in">assert_eq!</span>(first.request.<span class="hljs-title function_ invoke__">path</span>(), <span class="hljs-string">&quot;/one&quot;</span>);
+
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">tail</span> = &amp;input[first.consumed..];
+    <span class="hljs-built_in">assert_eq!</span>(tail, <span class="hljs-string">b&quot;GET /two&quot;</span>);
+    <span class="hljs-built_in">assert!</span>(parser::<span class="hljs-title function_ invoke__">parse_request</span>(tail, limits).<span class="hljs-title function_ invoke__">unwrap</span>().<span class="hljs-title function_ invoke__">is_none</span>());
+
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">wire</span> = response::<span class="hljs-title function_ invoke__">encode_response</span>(
+        &amp;Response::<span class="hljs-title function_ invoke__">empty</span>(<span class="hljs-number">204</span>),
+        first.request.version,
+        first.request.method == <span class="hljs-string">&quot;HEAD&quot;</span>,
+        !first.keep_alive,
+    ).<span class="hljs-title function_ invoke__">unwrap</span>();
+    <span class="hljs-built_in">assert!</span>(wire.<span class="hljs-title function_ invoke__">starts_with</span>(<span class="hljs-string">b&quot;HTTP/1.1 204 &quot;</span>));
+}</code></pre>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>入口</th>
+<th>输入或返回值</th>
+<th>使用约定</th>
+</tr>
+</thead>
+<tbody>
+<tr class="m-member" id="parser::parse_request">
+<td><a href="#parser::parse_request" title="parser::parse_request"><code>parser::parse_request</code></a></td>
+<td><code>&amp;[u8], ParseLimits</code></td>
+<td><code>Ok(None)</code> 表示输入还不完整，保留当前字节并追加新数据后再解析。<code>Ok(Some(parsed))</code> 表示成功。失败的 <code>ParseError</code> 含状态码和静态错误消息。</td>
+</tr>
+<tr class="m-member" id="ParsedRequest.consumed">
+<td><a href="#ParsedRequest.consumed" title="ParsedRequest.consumed"><code>ParsedRequest.consumed</code></a></td>
+<td><code>usize</code></td>
+<td>仅移除本次消耗的字节，余下的流水线数据留给下一次解析。</td>
+</tr>
+<tr class="m-member" id="response::encode_response">
+<td><a href="#response::encode_response" title="response::encode_response"><code>response::encode_response</code></a></td>
+<td><code>&amp;Response, Version, head, close</code></td>
+<td>返回 <code>Result&lt;Vec&lt;u8&gt;, String&gt;</code>。仅接受 <code>Version::Http10</code> 和 <code>Version::Http11</code>。按请求是否为 HEAD 和是否关闭连接传入最后两个布尔值。</td>
+</tr>
+<tr class="m-member" id="response::encode_response_with_framing">
+<td><a href="#response::encode_response_with_framing" title="response::encode_response_with_framing"><code>response::encode_response_with_framing</code></a></td>
+<td>末尾追加 <code>chunked: bool</code></td>
+<td>对已有缓冲正文选择分块编码。仅 HTTP/1.1 且允许正文时采用分块。HEAD 可声明分块，但不会写出数据块或结束块。</td>
+</tr>
+</tbody>
+</table></div>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/docs/http-rust-api.md">docs/http-rust-api.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/http/handler/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>Handler 与流式传输</a>
+    <a href="../../../docs/http/compression/index.html">压缩与预压缩<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#从配置定位到-rust-类型">从配置定位到 Rust 类型</a><a href="#读取连接和客户端地址">读取连接和客户端地址</a><a href="#校验请求头与容量">校验请求头与容量</a><a href="#推进异步交换">推进异步交换</a><a href="#独立解析和编码-http1">独立解析和编码 HTTP/1</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/index.html">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

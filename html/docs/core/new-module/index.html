@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>从零创建业务模块 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=d8ecd41329eb">
+
+<script defer src="../../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../../docs/_static/search.js?v=17e919bf09dc"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/index.html">快速开始</a><a href="../../../docs/config/index.html">配置参考</a><a href="../../../docs/reports/index.html">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/index.html">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/index.html" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/index.html" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a><div class="m-sub"><a href="../../../docs/core/index.html">架构与启动</a><a href="../../../docs/core/new-module/index.html" aria-current="page">从零创建业务模块</a><a href="../../../docs/core/module-api/index.html">Module 与 Registry 接口</a><a href="../../../docs/core/worker-api/index.html">WorkerContext 与运行时服务</a><a href="../../../docs/core/status-api/index.html">进程状态与配置类型</a><a href="../../../docs/core/network-api/index.html">Core 网络接口</a><a href="../../../docs/core/quic-api/index.html">QUIC 应用与客户端接口</a><a href="../../../docs/core/workers/index.html">模块与事件循环</a><a href="../../../docs/core/listeners/index.html">监听、连接与解析</a><a href="../../../docs/core/timer/index.html">定时器接口</a><a href="../../../docs/core/timer-runtime/index.html">定时器调度</a><a href="../../../docs/core/ipc/index.html">IPC 与内存</a><a href="../../../docs/core/ipc-api/index.html">控制消息与 Linux 平台接口</a><a href="../../../docs/core/shared-memory/index.html">跨代共享内存</a><a href="../../../docs/core/shared-api/index.html">共享内存通用接口</a><a href="../../../docs/core/shared-containers/index.html">共享内存容器</a><a href="../../../docs/core/shared-slab/index.html">Slab 与动态分配接口</a><a href="../../../docs/core/protocols/index.html">Core 与业务协议</a></div>
+<a href="../../../docs/http/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/index.html">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/core/index.html">Core 运行时</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>从零创建业务模块</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/core/index.html">架构与启动</a><a href="../../../docs/core/new-module/index.html" aria-current="page">从零创建业务模块</a><a href="../../../docs/core/module-api/index.html">Module 与 Registry 接口</a><a href="../../../docs/core/worker-api/index.html">WorkerContext 与运行时服务</a><a href="../../../docs/core/status-api/index.html">进程状态与配置类型</a><a href="../../../docs/core/network-api/index.html">Core 网络接口</a><a href="../../../docs/core/quic-api/index.html">QUIC 应用与客户端接口</a><a href="../../../docs/core/workers/index.html">模块与事件循环</a><a href="../../../docs/core/listeners/index.html">监听、连接与解析</a><a href="../../../docs/core/timer/index.html">定时器接口</a><a href="../../../docs/core/timer-runtime/index.html">定时器调度</a><a href="../../../docs/core/ipc/index.html">IPC 与内存</a><a href="../../../docs/core/ipc-api/index.html">控制消息与 Linux 平台接口</a><a href="../../../docs/core/shared-memory/index.html">跨代共享内存</a><a href="../../../docs/core/shared-api/index.html">共享内存通用接口</a><a href="../../../docs/core/shared-containers/index.html">共享内存容器</a><a href="../../../docs/core/shared-slab/index.html">Slab 与动态分配接口</a><a href="../../../docs/core/protocols/index.html">Core 与业务协议</a></details>
+    <article data-page="core" class="m-prose"><h1>从零创建业务模块</h1><details class="m-page-nav"><summary>本页目录</summary><nav aria-label="本页导航"><a href="#1-创建独立的-rust-库">1. 创建独立的 Rust 库</a><a href="#2-实现注册校验和生命周期">2. 实现注册、校验和生命周期</a><a href="#3-选择模块并配置实例">3. 选择模块并配置实例</a><a href="#4-测试装配与预检">4. 测试、装配与预检</a><a href="#5-启动并确认心跳">5. 启动并确认心跳</a><a href="#6-验证重载拒绝错误配置和停服">6. 验证重载、拒绝错误配置和停服</a><a href="#7-接入实际应用并交付">7. 接入实际应用并交付</a></nav></details><p>本例从创建新模块 <code>pulse</code> 开始，用 Core 的定时器和日志服务让每个 Worker 按配置的间隔写一条心跳。修改间隔并重载后，用日志确认各 Worker 读取的配置，用 <code>status</code> 确认换代结果。整个过程只需在本地运行，无需监听端口或准备证书。</p>
+<h2 id="1-创建独立的-rust-库">1. 创建独立的 Rust 库</h2>
+<p>在仓库根目录开始，建议使用稳定版 Rust 和 Cargo。Core 声明的最低 Rust 版本为 1.85，新工程首次解析的依赖也要支持所选工具链。Linux、Windows 可以完成全部步骤，macOS 可以编译和检查配置。以下示例假定 <code>modules/pulse</code> 尚不存在。</p>
+<pre data-lang="sh"><code>cargo new --lib --vcs none --edition 2024 modules/pulse</code></pre>
+<p>将生成的清单和 <code>src/lib.rs</code> 替换为下文内容，另外创建模块清单、构建计划和运行配置。五个文件的分工如下。</p>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>文件</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>modules/pulse/Cargo.toml</code></td>
+<td>声明独立工作区、库名称和依赖</td>
+</tr>
+<tr>
+<td><code>modules/pulse/module.toml</code></td>
+<td>指定注册函数和实例名</td>
+</tr>
+<tr>
+<td><code>modules/pulse/src/lib.rs</code></td>
+<td>实现配置校验与 Worker 生命周期</td>
+</tr>
+<tr>
+<td><code>builds/pulse.toml</code></td>
+<td>选择要编入应用的模块</td>
+</tr>
+<tr>
+<td><code>examples/pulse.toml</code></td>
+<td>给已注册实例传入运行参数</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="库清单">库清单</h3>
+<p><code>modules/pulse/Cargo.toml</code> 中的 <code>../..</code> 指向本仓库的 Core。库自行声明所使用的依赖。根清单无需新增业务依赖。</p>
+<pre data-lang="toml"><code><span class="hljs-section">[package]</span>
+<span class="hljs-attr">name</span> = <span class="hljs-string">&quot;maia-module-pulse&quot;</span>
+<span class="hljs-attr">version</span> = <span class="hljs-string">&quot;0.1.0&quot;</span>
+<span class="hljs-attr">edition</span> = <span class="hljs-string">&quot;2024&quot;</span>
+<span class="hljs-attr">rust-version</span> = <span class="hljs-string">&quot;1.85&quot;</span>
+
+<span class="hljs-section">[workspace]</span>
+
+<span class="hljs-section">[dependencies]</span>
+<span class="hljs-attr">aeg-maia</span> = { path = <span class="hljs-string">&quot;../..&quot;</span> }
+<span class="hljs-attr">serde</span> = { version = <span class="hljs-string">&quot;1&quot;</span>, features = [<span class="hljs-string">&quot;derive&quot;</span>] }
+<span class="hljs-attr">toml</span> = <span class="hljs-string">&quot;0.8&quot;</span></code></pre>
+<h3 id="注册清单">注册清单</h3>
+<p>创建 <code>modules/pulse/module.toml</code>。装配工具通过 Cargo 清单识别库，通过 <code>entry</code> 找到库根部的公开注册函数。一个函数可以注册多个实例，实际新增的实例名和顺序必须与 <code>instances</code> 一致。</p>
+<pre data-lang="toml"><code><span class="hljs-attr">schema_version</span> = <span class="hljs-number">1</span>
+<span class="hljs-attr">id</span> = <span class="hljs-string">&quot;pulse&quot;</span>
+
+<span class="hljs-section">[registration]</span>
+<span class="hljs-attr">entry</span> = <span class="hljs-string">&quot;register&quot;</span>
+<span class="hljs-attr">instances</span> = [<span class="hljs-string">&quot;pulse&quot;</span>]</code></pre>
+<p>本例用 <code>pulse</code> 同时作为模块 ID 和实例名。运行配置按实例名查找，所以 <code>instances</code>、<code>Module::name()</code> 和 <code>[modules.pulse]</code> 三处必须一致，大小写也要相同。<code>logging</code> 和 <code>include</code> 是保留实例名。</p>
+<h2 id="2-实现注册校验和生命周期">2. 实现注册、校验和生命周期</h2>
+<p>将以下代码完整保存为 <code>modules/pulse/src/lib.rs</code>。缺少配置节时模块保持空闲。配置节存在时，要求 <code>interval_ms</code> 是 100 至 60000 的整数，单位为毫秒。这两个边界由本例定义。</p>
+<pre data-lang="rust"><code><span class="hljs-keyword">use</span> aeg_maia::module::{Module, Registry, WorkerContext};
+<span class="hljs-keyword">use</span> aeg_maia::timer::TimerId;
+<span class="hljs-keyword">use</span> serde::Deserialize;
+<span class="hljs-keyword">use</span> std::sync::{Arc, Mutex};
+<span class="hljs-keyword">use</span> std::time::Duration;
+
+<span class="hljs-meta">#[derive(Deserialize)]</span>
+<span class="hljs-meta">#[serde(deny_unknown_fields)]</span>
+<span class="hljs-keyword">struct</span> <span class="hljs-title class_">Settings</span> {
+    interval_ms: <span class="hljs-type">u64</span>,
+}
+
+<span class="hljs-keyword">fn</span> <span class="hljs-title function_">interval</span>(section: <span class="hljs-type">Option</span>&lt;&amp;toml::Value&gt;) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;<span class="hljs-type">Option</span>&lt;Duration&gt;, <span class="hljs-type">String</span>&gt; {
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">Some</span>(value) = section <span class="hljs-keyword">else</span> {
+        <span class="hljs-keyword">return</span> <span class="hljs-title function_ invoke__">Ok</span>(<span class="hljs-literal">None</span>);
+    };
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">settings</span>: Settings = value
+        .<span class="hljs-title function_ invoke__">clone</span>()
+        .<span class="hljs-title function_ invoke__">try_into</span>()
+        .<span class="hljs-title function_ invoke__">map_err</span>(|e| <span class="hljs-built_in">format!</span>(<span class="hljs-string">&quot;pulse: {e}&quot;</span>))?;
+    <span class="hljs-keyword">if</span> !(<span class="hljs-number">100</span>..=<span class="hljs-number">60_000</span>).<span class="hljs-title function_ invoke__">contains</span>(&amp;settings.interval_ms) {
+        <span class="hljs-keyword">return</span> <span class="hljs-title function_ invoke__">Err</span>(<span class="hljs-string">&quot;interval_ms must be between 100 and 60000&quot;</span>.<span class="hljs-title function_ invoke__">into</span>());
+    }
+    <span class="hljs-title function_ invoke__">Ok</span>(<span class="hljs-title function_ invoke__">Some</span>(Duration::<span class="hljs-title function_ invoke__">from_millis</span>(settings.interval_ms)))
+}
+
+<span class="hljs-meta">#[derive(Default)]</span>
+<span class="hljs-keyword">struct</span> <span class="hljs-title class_">Pulse</span> {
+    timer: Mutex&lt;<span class="hljs-type">Option</span>&lt;TimerId&gt;&gt;,
+}
+
+<span class="hljs-keyword">impl</span> <span class="hljs-title class_">Module</span> <span class="hljs-keyword">for</span> <span class="hljs-title class_">Pulse</span> {
+    <span class="hljs-keyword">fn</span> <span class="hljs-title function_">name</span>(&amp;<span class="hljs-keyword">self</span>) <span class="hljs-punctuation">-&gt;</span> &amp;<span class="hljs-type">str</span> {
+        <span class="hljs-string">&quot;pulse&quot;</span>
+    }
+
+    <span class="hljs-keyword">fn</span> <span class="hljs-title function_">validate</span>(&amp;<span class="hljs-keyword">self</span>, section: <span class="hljs-type">Option</span>&lt;&amp;toml::Value&gt;) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">String</span>&gt; {
+        <span class="hljs-title function_ invoke__">interval</span>(section).<span class="hljs-title function_ invoke__">map</span>(|_| ())
+    }
+
+    <span class="hljs-keyword">fn</span> <span class="hljs-title function_">start</span>(&amp;<span class="hljs-keyword">self</span>, ctx: &amp;WorkerContext) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">String</span>&gt; {
+        <span class="hljs-keyword">let</span> <span class="hljs-variable">Some</span>(period) = <span class="hljs-title function_ invoke__">interval</span>(ctx.config.modules.<span class="hljs-title function_ invoke__">get</span>(<span class="hljs-keyword">self</span>.<span class="hljs-title function_ invoke__">name</span>()))? <span class="hljs-keyword">else</span> {
+            <span class="hljs-keyword">return</span> <span class="hljs-title function_ invoke__">Ok</span>(());
+        };
+        <span class="hljs-keyword">let</span> <span class="hljs-variable">logger</span> = ctx.logger.<span class="hljs-title function_ invoke__">clone</span>();
+        <span class="hljs-keyword">let</span> <span class="hljs-variable">message</span> = <span class="hljs-built_in">format!</span>(
+            <span class="hljs-string">&quot;pulse generation={} slot={} interval_ms={}&quot;</span>,
+            ctx.generation,
+            ctx.slot,
+            period.<span class="hljs-title function_ invoke__">as_millis</span>()
+        );
+        <span class="hljs-keyword">let</span> <span class="hljs-variable">id</span> = ctx
+            .timers
+            .<span class="hljs-title function_ invoke__">schedule_interval</span>(period, <span class="hljs-keyword">move</span> |_| {
+                <span class="hljs-comment">// A dropped heartbeat must not stall the event loop.</span>
+                <span class="hljs-keyword">let</span> <span class="hljs-variable">_</span> = logger.<span class="hljs-title function_ invoke__">info</span>(<span class="hljs-string">&quot;pulse&quot;</span>, &amp;message);
+            })
+            .<span class="hljs-title function_ invoke__">map_err</span>(|e| e.<span class="hljs-title function_ invoke__">to_string</span>())?;
+        *<span class="hljs-keyword">self</span>.timer.<span class="hljs-title function_ invoke__">lock</span>().<span class="hljs-title function_ invoke__">unwrap</span>() = <span class="hljs-title function_ invoke__">Some</span>(id);
+        <span class="hljs-title function_ invoke__">Ok</span>(())
+    }
+
+    <span class="hljs-keyword">fn</span> <span class="hljs-title function_">quiesce</span>(&amp;<span class="hljs-keyword">self</span>, ctx: &amp;WorkerContext) {
+        <span class="hljs-keyword">let</span> <span class="hljs-variable">timer</span> = <span class="hljs-keyword">self</span>.timer.<span class="hljs-title function_ invoke__">lock</span>().<span class="hljs-title function_ invoke__">unwrap</span>().<span class="hljs-title function_ invoke__">take</span>();
+        <span class="hljs-keyword">if</span> <span class="hljs-keyword">let</span> <span class="hljs-variable">Some</span>(id) = timer {
+            ctx.timers.<span class="hljs-title function_ invoke__">cancel</span>(id);
+        }
+    }
+
+    <span class="hljs-keyword">fn</span> <span class="hljs-title function_">stop</span>(&amp;<span class="hljs-keyword">self</span>, ctx: &amp;WorkerContext) {
+        <span class="hljs-keyword">self</span>.<span class="hljs-title function_ invoke__">quiesce</span>(ctx);
+    }
+}
+
+<span class="hljs-keyword">pub</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">register</span>(registry: &amp;<span class="hljs-keyword">mut</span> Registry) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">String</span>&gt; {
+    registry.<span class="hljs-title function_ invoke__">register</span>(Arc::<span class="hljs-title function_ invoke__">new</span>(Pulse::<span class="hljs-title function_ invoke__">default</span>()))
+}
+
+<span class="hljs-meta">#[cfg(test)]</span>
+<span class="hljs-keyword">mod</span> tests {
+    <span class="hljs-keyword">use</span> super::*;
+
+    <span class="hljs-meta">#[test]</span>
+    <span class="hljs-keyword">fn</span> <span class="hljs-title function_">config_contract</span>() {
+        <span class="hljs-built_in">assert_eq!</span>(<span class="hljs-title function_ invoke__">interval</span>(<span class="hljs-literal">None</span>).<span class="hljs-title function_ invoke__">unwrap</span>(), <span class="hljs-literal">None</span>);
+        <span class="hljs-keyword">for</span> <span class="hljs-variable">ms</span> <span class="hljs-keyword">in</span> [<span class="hljs-number">100</span>, <span class="hljs-number">60_000</span>] {
+            <span class="hljs-keyword">let</span> <span class="hljs-variable">value</span> = <span class="hljs-built_in">format!</span>(<span class="hljs-string">&quot;interval_ms = {ms}&quot;</span>)
+                .parse::&lt;toml::Value&gt;()
+                .<span class="hljs-title function_ invoke__">unwrap</span>();
+            <span class="hljs-built_in">assert_eq!</span>(
+                <span class="hljs-title function_ invoke__">interval</span>(<span class="hljs-title function_ invoke__">Some</span>(&amp;value)).<span class="hljs-title function_ invoke__">unwrap</span>(),
+                <span class="hljs-title function_ invoke__">Some</span>(Duration::<span class="hljs-title function_ invoke__">from_millis</span>(ms))
+            );
+        }
+        <span class="hljs-keyword">for</span> <span class="hljs-variable">text</span> <span class="hljs-keyword">in</span> [<span class="hljs-string">&quot;interval_ms = 0&quot;</span>, <span class="hljs-string">&quot;interval_ms = 60001&quot;</span>, <span class="hljs-string">&quot;period_ms = 500&quot;</span>] {
+            <span class="hljs-keyword">let</span> <span class="hljs-variable">value</span> = text.parse::&lt;toml::Value&gt;().<span class="hljs-title function_ invoke__">unwrap</span>();
+            <span class="hljs-built_in">assert!</span>(<span class="hljs-title function_ invoke__">interval</span>(<span class="hljs-title function_ invoke__">Some</span>(&amp;value)).<span class="hljs-title function_ invoke__">is_err</span>());
+        }
+    }
+
+    <span class="hljs-meta">#[test]</span>
+    <span class="hljs-keyword">fn</span> <span class="hljs-title function_">registration_contract</span>() {
+        <span class="hljs-keyword">let</span> <span class="hljs-keyword">mut </span><span class="hljs-variable">registry</span> = Registry::<span class="hljs-title function_ invoke__">new</span>();
+        <span class="hljs-title function_ invoke__">register</span>(&amp;<span class="hljs-keyword">mut</span> registry).<span class="hljs-title function_ invoke__">unwrap</span>();
+        <span class="hljs-built_in">assert_eq!</span>(registry.<span class="hljs-title function_ invoke__">modules</span>()[<span class="hljs-number">0</span>].<span class="hljs-title function_ invoke__">name</span>(), <span class="hljs-string">&quot;pulse&quot;</span>);
+        <span class="hljs-built_in">assert!</span>(<span class="hljs-title function_ invoke__">register</span>(&amp;<span class="hljs-keyword">mut</span> registry).<span class="hljs-title function_ invoke__">is_err</span>());
+    }
+}</code></pre>
+<h3 id="回调如何配合">回调如何配合</h3>
+<ul>
+<li><code>register</code> 只构造空状态。Linux 的 Master 会直接派生 Worker，Windows 的 Worker 要重建等价注册表。在注册和校验阶段不要启动线程或创建定时任务。</li>
+<li><code>validate</code> 和 <code>start</code> 复用同一解析函数。前者检查模块配置，后者在 Worker 内从已展开的快照读取配置。未配置的已注册模块仍会收到生命周期回调。</li>
+<li><code>start</code> 只把日志句柄和不可变消息交给定时器。第一次回调在一个周期后执行。心跳允许丢弃，日志队列满时不在事件循环中重试。</li>
+<li>候选 Worker 在激活前就可能触发定时器。需要等换代提交后才发布的共享状态，可在 Master 的 <a href="../../../docs/core/module-api/index.html#moduleon_generation_committed"><code>on_generation_committed</code></a> 中执行有界的非阻塞更新。</li>
+<li><code>quiesce</code> 取走 ID 再取消定时器，<code>stop</code> 再次调用它也安全。本例没有需要等待的在途任务，可沿用默认的 <code>is_drained() = true</code>。管理连接的模块应在存量连接处理完后才返回 <code>true</code>。</li>
+</ul>
+<h2 id="3-选择模块并配置实例">3. 选择模块并配置实例</h2>
+<h3 id="构建计划">构建计划</h3>
+<p>创建 <code>builds/pulse.toml</code>。<code>manifest</code> 从计划所在目录解析。此计划只装配 Pulse。若要和 HTTP 一起运行，可在同一计划中再为 HTTP 添加一条 <code>[[modules]]</code>，同时补齐运行配置和静态资源。</p>
+<pre data-lang="toml"><code><span class="hljs-attr">schema_version</span> = <span class="hljs-number">1</span>
+<span class="hljs-attr">name</span> = <span class="hljs-string">&quot;pulse&quot;</span>
+
+<span class="hljs-section">[[modules]]</span>
+<span class="hljs-attr">manifest</span> = <span class="hljs-string">&quot;../modules/pulse/module.toml&quot;</span></code></pre>
+<h3 id="运行配置">运行配置</h3>
+<p>创建 <code>examples/pulse.toml</code>。先使用一个 Worker，便于区分不同代的输出。PID 文件相对于启动工作目录，第二个实例应选择不同路径。</p>
+<pre data-lang="toml"><code><span class="hljs-section">[process]</span>
+<span class="hljs-attr">workers</span> = <span class="hljs-number">1</span>
+<span class="hljs-attr">pid_file</span> = <span class="hljs-string">&quot;maia-pulse.pid&quot;</span>
+<span class="hljs-attr">drain_timeout_ms</span> = <span class="hljs-number">5000</span>
+
+<span class="hljs-section">[logging.outputs]</span>
+<span class="hljs-attr">info</span> = [<span class="hljs-string">&quot;console&quot;</span>]
+
+<span class="hljs-section">[modules.pulse]</span>
+<span class="hljs-attr">interval_ms</span> = <span class="hljs-number">1000</span></code></pre>
+<h2 id="4-测试装配与预检">4. 测试、装配与预检</h2>
+<p>每条命令从仓库根目录执行。首次构建需要依赖可用。先运行库的两个单元测试，再由 <code>maia-build</code> 生成并编译应用。</p>
+<pre data-lang="sh"><code>cargo <span class="hljs-built_in">test</span> --manifest-path modules/pulse/Cargo.toml
+cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/pulse.toml --output-dir target/assembled/pulse</code></pre>
+<p>在 <code>target/assembled/pulse/assembly.toml</code> 核对实际清单和注册顺序。默认调试产物位于下方路径，若使用 <code>--release</code> 则把 <code>debug</code> 换成 <code>release</code>。不要手改生成的 <code>src/main.rs</code>，下次装配会重新生成入口。</p>
+<p>Linux 或 macOS 执行以下配置检查。</p>
+<pre data-lang="sh"><code>target/assembled/pulse/target/debug/aeg-maia check -c examples/pulse.toml</code></pre>
+<p>Windows PowerShell 执行以下命令。</p>
+<pre data-lang="powershell"><code>.\target\assembled\pulse\target\debug\aeg-maia.exe check -c examples\pulse.toml</code></pre>
+<p>预期输出 <code>ok</code>。把 <code>interval_ms</code> 临时改成 <code>0</code> 再检查，应看到 <code>interval_ms must be between 100 and 60000</code> 并返回非零退出码。恢复为 <code>1000</code> 后继续。装配工具的 <code>check</code> 检查生成工程能否编译，应用的 <code>check -c</code> 才能检查注册结果和运行配置。</p>
+<h2 id="5-启动并确认心跳">5. 启动并确认心跳</h2>
+<p>接下来的步骤需要 Linux 或 Windows。两个终端都从仓库根目录运行，使用同一个用户和同一份程序。若指定了 Cargo 目标平台，请以构建输出的 <code>artifact:</code> 路径为准。</p>
+<p>在第一个终端前台启动程序。Linux 执行以下命令。</p>
+<pre data-lang="sh"><code>target/assembled/pulse/target/debug/aeg-maia run -c examples/pulse.toml</code></pre>
+<p>Windows 在 PowerShell 中执行以下命令。</p>
+<pre data-lang="powershell"><code>.\target\assembled\pulse\target\debug\aeg-maia.exe run -c examples\pulse.toml</code></pre>
+<p>看到 <code>active generation=1</code> 后，等一个心跳周期。下面摘取了单 Worker 在 Linux 上的一次实测输出，省略了时间戳和日志前缀。</p>
+<pre data-lang="text"><code>pulse generation=1 slot=0 interval_ms=1000</code></pre>
+<p>在第二个终端定义程序路径并查看进程状态。后续命令沿用这个终端。Linux 使用以下命令。</p>
+<pre data-lang="sh"><code>maia=./target/assembled/pulse/target/debug/aeg-maia
+<span class="hljs-string">&quot;<span class="hljs-variable">$maia</span>&quot;</span> status -p maia-pulse.pid</code></pre>
+<p>Windows 使用同一登录会话中的 PowerShell。</p>
+<pre data-lang="powershell"><code>$maia = &quot;.\target\assembled\pulse\target\debug\aeg-maia.exe&quot;
+&amp; $maia status -p maia-pulse.pid</code></pre>
+<p>核对 <code>Active generation</code> 为 1，进程表中有一个 <code>active</code> 的 Worker。Linux 容器内的 Master 和查询进程都需要 PID 大于 1，且处于相同的 PID 和网络命名空间。若用容器测试，可使用容器引擎的 <code>--init</code> 选项启动。</p>
+<h2 id="6-验证重载拒绝错误配置和停服">6. 验证重载、拒绝错误配置和停服</h2>
+<p>只把 <code>examples/pulse.toml</code> 的 <code>interval_ms</code> 从 <code>1000</code> 改为 <code>250</code> 并保存。先预检，成功后再请求重载。Linux 执行以下命令。</p>
+<pre data-lang="sh"><code><span class="hljs-string">&quot;<span class="hljs-variable">$maia</span>&quot;</span> check -c examples/pulse.toml &amp;&amp;
+  <span class="hljs-string">&quot;<span class="hljs-variable">$maia</span>&quot;</span> -s reload-if-changed -p maia-pulse.pid</code></pre>
+<p>Windows PowerShell 使用退出码判断预检是否成功。</p>
+<pre data-lang="powershell"><code>&amp; $maia check -c examples\pulse.toml
+if ($LASTEXITCODE -eq 0) {
+    &amp; $maia -s reload-if-changed -p maia-pulse.pid
+}</code></pre>
+<p>重载是异步的。等第一个终端显示新一代激活，再用上一步的 <code>status</code> 查看结果。本例实测的新心跳如下。</p>
+<pre data-lang="text"><code>pulse generation=2 slot=1 interval_ms=250</code></pre>
+<p>日志中的 <code>generation</code> 标识产生日志的 Worker 所属代，<code>interval_ms</code> 表明它读取的配置。以 <code>status</code> 的 <code>Active generation</code>、<code>Last reload</code> 确认新代已提交，再从进程表确认旧代已退出。新旧 Worker 可以短暂共存，即使只配置一个 Worker，<code>slot</code> 也可能变化。</p>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>要验证的路径</th>
+<th>在第二个终端执行</th>
+<th>预期结果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>正常换代</td>
+<td>完成上面的修改和重载后查询状态</td>
+<td><code>Last reload</code> 为 <code>success</code>，活跃代变成 2</td>
+</tr>
+<tr>
+<td>配置未变</td>
+<td>不改文件，重复上面的预检与重载命令</td>
+<td><code>Last reload</code> 为 <code>skipped</code>，活跃代仍为 2</td>
+</tr>
+<tr>
+<td>预检失败</td>
+<td>改成 <code>0</code>，重复上面的命令</td>
+<td>预检返回非零，不会向 Master 发送重载请求</td>
+</tr>
+<tr>
+<td>Master 拒绝非法配置</td>
+<td>仅在本地示例中保留 <code>0</code>，主动执行下方的 <code>reload</code> 命令</td>
+<td><code>Last reload</code> 为 <code>rejected</code>，第 2 代仍每隔约 250 毫秒输出一次</td>
+</tr>
+</tbody>
+</table></div>
+<p>最后一项在 Linux 使用 <code>&quot;$maia&quot; -s reload -p maia-pulse.pid</code>，在 PowerShell 使用 <code>&amp; $maia -s reload -p maia-pulse.pid</code>。确认结果后，把磁盘上的值恢复为 <code>250</code>，以免下一次启动失败。详见<a href="../../../docs/ops/reload/index.html#重载时序">重载时序</a>。</p>
+<p>结束测试时，Linux 执行 <code>&quot;$maia&quot; -s stop -p maia-pulse.pid</code>，PowerShell 执行 <code>&amp; $maia -s stop -p maia-pulse.pid</code>。等待第一个终端的前台进程退出。Core 会释放锁，保留 PID 文件。请勿根据文件是否存在判断服务是否还在运行。</p>
+<h2 id="7-接入实际应用并交付">7. 接入实际应用并交付</h2>
+<p>将 <code>[[modules]]</code> 条目放入实际使用的构建计划，按计划所在目录调整清单路径。在该应用的入口配置中加入 <code>[modules.pulse]</code>。保留其他模块的配置与资源。修改 Rust 代码、依赖、注册清单或模块顺序后，需要重新装配并部署新程序。仅调整本例的心跳间隔时，执行预检和配置重载即可。</p>
+<p>发布前，用目标计划构建 Release。下面继续使用独立的 Pulse 计划。</p>
+<pre data-lang="sh"><code>cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/pulse.toml --output-dir target/assembled/pulse-release --release</code></pre>
+<p>保留生成应用的锁文件、<code>assembly.toml</code> 与对应配置。用构建输出的程序在目标系统执行 <code>check -c</code>，再复验启动、换代和停服。若实际计划包含 HTTP 默认站点，还须按部署工作目录放置 <code>html/</code>。更多细节见<a href="../../../docs/dev/delivery/index.html#验证与交付">验证与交付</a>。</p>
+<p>如果将新模块纳入本仓库，记得为构建计划、示例和模块文档添加手册入口，按<a href="../../../docs/dev/handbook/index.html#更新页面">生成说明</a>重新生成并检查 <code>html/</code>。新增模块或构建计划会改变程序输入摘要，更新后的性能报告需使用该版本的实测结果。</p>
+<h3 id="常见问题">常见问题</h3>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>现象</th>
+<th>检查位置</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>装配找不到库或入口</td>
+<td>核对计划到 <code>module.toml</code> 的相对路径、同目录的 <code>Cargo.toml</code> 和库根部的 <code>pub fn register</code></td>
+</tr>
+<tr>
+<td>注册结果不匹配或名称冲突</td>
+<td>将 <code>instances</code> 与注册函数实际添加的实例逐个对齐。检查保留名和跨模块重名</td>
+</tr>
+<tr>
+<td>配置检查报告未知模块</td>
+<td>核对 <code>assembly.toml</code> 是否包含 Pulse，确认执行的是该计划生成的程序，并核对配置中的实例名</td>
+</tr>
+<tr>
+<td>进程启动但没有心跳</td>
+<td>核对 <code>[modules.pulse]</code> 是否存在、<code>info</code> 是否发往控制台、Worker 是否已经激活。每个 Worker 各自注册一个定时器</td>
+</tr>
+<tr>
+<td>重载后结果不符合预期</td>
+<td>确认修改的是启动时指定的配置、控制命令指向同一个 PID 文件。查询 <code>Last reload</code> 和 <code>Reason</code>，再检查 Master 日志</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="扩展到实际业务">扩展到实际业务</h3>
+<ul>
+<li><a href="../../../docs/core/module-api/index.html">Module 与 Registry 接口</a>列出注册、配置校验、资源声明、启动、换代和排空的调用时机与返回值。</li>
+<li><a href="../../../docs/core/worker-api/index.html">WorkerContext 与运行时服务</a>说明如何读取配置和变量、记录日志、注册定时器、发送消息以及使用缓冲池和共享内存。</li>
+<li><a href="../../../docs/core/shared-api/index.html">共享内存通用接口</a>说明怎样让多个 Worker 共享状态。例如用 <a href="../../../docs/core/shared-containers/index.html#counter"><code>Counter</code></a> 汇总各 Worker 的心跳次数，重载后继续累加。</li>
+<li><a href="../../../docs/core/network-api/index.html">Core 网络接口</a>说明如何声明监听、接收连接、订阅就绪事件以及驱动 TCP、UDP、TLS 和 QUIC。监听地址由业务模块声明，Core 负责绑定和交接。可以对照 <a href="../../../docs/dev/echo/index.html">Echo 模块源码</a>完成<a href="../../../docs/ops/echo/index.html#用-echo-观察换代">连接换代实验</a>。</li>
+</ul>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/docs/core-new-module.md">docs/core-new-module.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/core/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>架构与启动</a>
+    <a href="../../../docs/core/module-api/index.html">Module 与 Registry 接口<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#1-创建独立的-rust-库">1. 创建独立的 Rust 库</a><a href="#2-实现注册校验和生命周期">2. 实现注册、校验和生命周期</a><a href="#3-选择模块并配置实例">3. 选择模块并配置实例</a><a href="#4-测试装配与预检">4. 测试、装配与预检</a><a href="#5-启动并确认心跳">5. 启动并确认心跳</a><a href="#6-验证重载拒绝错误配置和停服">6. 验证重载、拒绝错误配置和停服</a><a href="#7-接入实际应用并交付">7. 接入实际应用并交付</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/index.html">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

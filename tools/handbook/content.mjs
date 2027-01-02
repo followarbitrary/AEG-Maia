@@ -126,9 +126,16 @@ export function chapters(read) {
     const source = 'builds/' + name + '.toml';
     return '## ' + source + '\n\n' + fence('toml', load(source));
   }).join('\n\n');
-  function example(slug, title, filename, intro) {
+  function example(slug, title, filename, intro, sections = [slug]) {
     const source = 'examples/' + filename + '.toml';
-    return page(source, slug, title, '## ' + source + '\n\n' + intro + '\n\n' + fence('toml', load(source)));
+    const reference = page(source, slug, title, [
+      intro,
+      '**默认值**指省略配置项时程序采用的值，范围包含两端。' +
+        (slug === 'maia' ? '搜索字段名或完整路径（如 [`process.workers`](#process.workers)）可直达说明。启用可选段时，只取消表头和配置项的注释。' : ''),
+      fence('toml source', load(source)),
+      ...sections.map(name => load('tools/handbook/config/' + name + '.md').trim()),
+    ].join('\n\n'));
+    return { ...reference, settings: true };
   }
 
   const http = guide('modules/http/README.md', text => text
@@ -210,31 +217,48 @@ export function chapters(read) {
       id: 'config', title: '配置参考', intro: '区分构建计划与运行配置，按监听拆分文件，查阅完整的 TOML 示例。',
       pages: [
         guide('docs/config-examples.md')('', '主配置与监听文件'),
-        root('include', '配置层级与 include', '## 配置与换代', '### 按配置变化重载'),
+        page('README.md', 'include', '配置层级与 include', [
+          root.part('### 用 include 拆分配置', '### 按配置变化重载'),
+          // Keep bookmarks to the old process table useful without duplicating the reference.
+          '<a id="配置与换代"></a>进程参数和默认值见[主配置 maia.toml](/docs/config/maia/#1-进程与-worker)。换代过程和失败处理见[配置重载与回滚](/docs/ops/reload/)。',
+        ].join('\n\n')),
         page('README.md', 'plans', '选择构建计划',
           root.part('### 选择构建计划', '### 进程控制与 PID 文件') + '\n\n' + planBody),
         example('maia', '主配置 maia.toml', 'maia',
-          '在仓库根目录运行。主文件引用 [HTTP 监听配置](/docs/config/http/)，启用 TLS 时还要保留 [HTTPS 站点配置](/docs/config/https/)。'),
+          '示例在 `127.0.0.1:8080` 提供 HTTP 服务，路由来自 [listeners/http.toml](/docs/config/http/)。修改后在仓库根目录执行 `aeg-maia check -c examples/maia.toml`。',
+          ['core', 'http', 'routes', 'optional']),
         example('http', 'HTTP 监听示例', 'listeners/http',
-          '此文件由 [主配置](/docs/config/maia/) 导入。修改后对主文件执行 `check`。'),
+          '此文件为 [主配置的 8080 监听](/docs/config/maia/#modules.http.listeners.include)提供七条路由。监听地址和协议在主文件中设置。修改后执行 `aeg-maia check -c examples/maia.toml`。',
+          ['http-listener']),
         example('https', 'HTTPS 站点示例', 'listeners/https',
-          '先[准备证书](/docs/tls/)，再启用主文件的可选 TLS 配置。'),
+          '先[准备证书](/docs/tls/)，在[主配置](/docs/config/maia/#modules.http.tls.certificate)中启用 `OPTIONAL TLS`。8443 监听会导入此文件。修改后执行 `aeg-maia check -c examples/maia.toml`。',
+          ['https-site']),
         example('stream', 'Stream 示例', 'stream',
-          '使用 [Stream 构建计划](/docs/config/plans/) 装配程序，按[四层代理说明](/docs/stream/)启动。'),
+          '使用 [Stream 构建计划](/docs/config/plans/#buildsstreamtoml)装配程序，执行 `aeg-maia check -c examples/stream.toml`。TCP 和 UDP 在 `127.0.0.1:9000` 分别接入，按[四层代理说明](/docs/stream/)准备后端。'),
         example('acme', 'ACME 示例', 'acme',
-          '使用前按 [ACME 说明](/docs/tls/acme/) 配置域名、联系邮箱、状态目录和验证入口。'),
+          '使用 [ACME 构建计划](/docs/config/plans/#buildsacmetoml)装配程序。先按[签发说明](/docs/tls/acme/)替换示例域名、邮箱和状态目录，再执行 `aeg-maia check -c examples/acme.toml`。检查配置不会申请证书。'),
       ],
     },
     {
-      id: 'core', title: 'Core 运行时', intro: '从 Master 启动到 Worker 处理连接，了解进程、定时器、IPC 与共享内存。',
+      id: 'core', title: 'Core 运行时', intro: '从零创建并重载业务模块，查阅生命周期回调、Worker 服务、网络与共享内存接口。',
       pages: [
         root('', '架构与启动', '## Core 架构', '## 边界与结构'),
+        guide('docs/core-new-module.md')('new-module', '从零创建业务模块'),
+        guide('docs/core-module-api.md')('module-api', 'Module 与 Registry 接口'),
+        { ...guide('docs/core-worker-api.md')('worker-api', 'WorkerContext 与运行时服务'), methods: true },
+        { ...guide('docs/core-status-api.md')('status-api', '进程状态与配置类型'), methods: true },
+        { ...guide('docs/core-network-api.md')('network-api', 'Core 网络接口'), methods: true },
+        { ...guide('docs/core-quic-api.md')('quic-api', 'QUIC 应用与客户端接口'), methods: true },
         root('workers', '模块与事件循环', '## 边界与结构', '### 监听资源归属'),
         root('listeners', '监听、连接与解析', '### 监听资源归属', '## 配置与换代'),
         root('timer', '定时器接口', '## 定时器：进程私有双后端与公共接口', '## 核心 TLS 与 HTTP 内部 HTTPS 适配'),
         timer('timer-runtime', '定时器调度', undefined, '### 微基准必须区分'),
         root('ipc', 'IPC 与内存', '## IPC 与内存', '## 验证'),
+        { ...guide('docs/core-ipc-api.md')('ipc-api', '控制消息与 Linux 平台接口'), methods: true },
         guide('docs/shared-memory.md')('shared-memory', '跨代共享内存', '## 生命周期'),
+        { ...guide('docs/core-shared-api.md')('shared-api', '共享内存通用接口'), methods: true },
+        { ...guide('docs/core-shared-containers.md')('shared-containers', '共享内存容器'), methods: true },
+        { ...guide('docs/core-shared-slab.md')('shared-slab', 'Slab 与动态分配接口'), methods: true },
         root('protocols', 'Core 与业务协议', '## 核心 TLS 与 HTTP 内部 HTTPS 适配', '## 日志系统'),
       ],
     },
@@ -253,8 +277,9 @@ export function chapters(read) {
         http('access', '可信代理与访问日志', '### PROXY protocol', '## 内容处理'),
         guide('docs/proxy-protocol.md')('proxy-protocol', 'PROXY protocol'),
         phases('phases', '九阶段执行引擎', undefined, '## 通过代码注册提前响应'),
-        phases('pipeline', '阶段扩展与排空', '## 通过代码注册提前响应', '## 回归覆盖'),
-        http('handler', 'Handler 与流式传输', '## 内容处理', '### 动态压缩与预压缩文件'),
+        phases('pipeline', '阶段扩展与排空', '## 通过代码注册提前响应', '## 初次重构性能对比'),
+        { ...http('handler', 'Handler 与流式传输', '## 内容处理', '### 动态压缩与预压缩文件'), methods: true },
+        { ...guide('docs/http-rust-api.md')('rust-api', 'HTTP Rust 接口速查'), methods: true },
         http('compression', '压缩与预压缩', '### 动态压缩与预压缩文件', '### 路由响应缓存'),
         http('cache', '路由响应缓存', '### 路由响应缓存', '### 静态文件服务'),
         http('static', '静态文件服务', '### 静态文件服务', '## FastCGI 与 PHP-FPM'),
@@ -264,9 +289,9 @@ export function chapters(read) {
         http('upstream-tls', '上游 TLS 与转发', '### 上游 TLS', '### gRPC 反向代理'),
         http('grpc', 'gRPC 反向代理', '### gRPC 反向代理', '### 上游响应超时'),
         http('pool', '上游超时与连接池', '### 上游响应超时', '## 验证与排查'),
-        page('modules/http/README.md', 'websocket', 'WebSocket 服务与代理',
+        { ...page('modules/http/README.md', 'websocket', 'WebSocket 服务与代理',
           http.part('### WebSocket 服务端', '## 路由、限额与日志') + '\n\n'
-          + http.part('### WebSocket 反向代理', '### 命名上游组')),
+          + http.part('### WebSocket 反向代理', '### 命名上游组')), methods: true },
         http('verify', '验证与排查', '## 验证与排查'),
       ],
     },
@@ -329,7 +354,7 @@ export function chapters(read) {
         tls('sni', '会话策略与证书选择', '## Session 策略'),
         guide('docs/inbound-tls.md')('mtls', 'mTLS 与 SNI 通配符'),
         acme('acme', 'ACME 自动签发', undefined, '## 代码装配与生效流程'),
-        acme('renewal', '证书生效、续期与恢复', '## 代码装配与生效流程'),
+        { ...acme('renewal', '证书生效、续期与恢复', '## 代码装配与生效流程'), methods: true },
       ],
     },
     {

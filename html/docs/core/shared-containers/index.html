@@ -1,0 +1,478 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>共享内存容器 · AEG Maia 使用手册</title>
+<link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
+<link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=d8ecd41329eb">
+
+<script defer src="../../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../../docs/_static/search.js?v=17e919bf09dc"></script>
+
+</head>
+<body id="top">
+<div id="maia-handbook" data-root="../../../">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <symbol id="mm-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l5-6 4 3 5-8"/></symbol>
+ <symbol id="mm-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="mm-moon" viewBox="0 0 24 24"><path d="M20.9 14.2A9.1 9.1 0 0 1 9.8 3a9.2 9.2 0 1 0 11.1 11.2Z"/></symbol>
+ <symbol id="mm-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5m0-15.6-1.5 1.5M5.7 18.3l-1.5 1.5"/></symbol>
+ <symbol id="mm-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+ <symbol id="mm-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+ <symbol id="mm-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="mm-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="mm-code" viewBox="0 0 24 24"><path d="M7 6 1.5 12 7 18M17 6l5.5 6-5.5 6M14 4l-4 16"/></symbol>
+ <symbol id="mm-chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.6"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/><path d="M8 2v2m8-2v2M8 20v2m8-2v2M2 8h2m-2 8h2m16-8h2m-2 8h2"/></symbol>
+ <symbol id="mm-web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.5 12h19"/></symbol>
+ <symbol id="mm-network" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.4" rx="1.2"/><rect x="1.5" y="16.5" width="7" height="5.4" rx="1.2"/><rect x="15.5" y="16.5" width="7" height="5.4" rx="1.2"/><path d="M5 16.5v-3.3q0-1.3 1.3-1.3h11.4q1.3 0 1.3 1.3v3.3M12 7.5v4"/></symbol>
+ <symbol id="mm-shield" viewBox="0 0 24 24"><path d="M12 1.8Q8 4.6 3.8 5.3v6.3Q4 18.2 12 22.3q8-4.1 8.2-10.7V5.3Q16 4.6 12 1.8Z"/><path d="m8.5 11.8 2.4 2.4 4.8-5"/></symbol>
+ <symbol id="mm-box" viewBox="0 0 24 24"><path d="M11 2.2q1-.5 2 0l8 4.4v10.6l-9 5-9-5V6.6ZM3.4 6.8 12 11.7l8.6-4.9M12 11.7V22M7.6 4.3 16.3 9v4"/></symbol>
+ <symbol id="mm-term" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="2.8"/><path d="m6 8 3.5 3.5L6 15m6 0h5.5"/></symbol>
+ <symbol id="mm-pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+ <symbol id="mm-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="13" height="13" rx="2.5"/><path d="M15.5 5V4.7A2 2 0 0 0 13.4 2.6H5A2.4 2.4 0 0 0 2.6 5v8.4A2.1 2.1 0 0 0 4.7 15.5H5"/></symbol>
+ <symbol id="mm-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></symbol>
+ <symbol id="mm-up" viewBox="0 0 24 24"><path d="M12 21V3M5 10l7-7 7 7"/></symbol>
+</defs>
+</svg>
+
+<header class="m-header">
+  <div class="m-shell m-bar">
+    <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
+    <nav class="m-nav" aria-label="主导航">
+    <a href="../../../">文档首页</a>
+    <a href="../../../docs/start/index.html">快速开始</a><a href="../../../docs/config/index.html">配置参考</a><a href="../../../docs/reports/index.html">性能报告</a>
+    </nav>
+    <div class="m-tools">
+      <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
+      <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
+      <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
+      <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
+      <noscript><a href="../../../docs/index.html">文档目录</a></noscript>
+    </div>
+  </div>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/index.html" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-popsearch" hidden>
+    <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
+    <div class="m-results" aria-live="polite"></div>
+  </div>
+</header>
+<main><div class="m-shell m-reader">
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<h3>架构与模块</h3><a href="../../../docs/core/index.html" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a><div class="m-sub"><a href="../../../docs/core/index.html">架构与启动</a><a href="../../../docs/core/new-module/index.html">从零创建业务模块</a><a href="../../../docs/core/module-api/index.html">Module 与 Registry 接口</a><a href="../../../docs/core/worker-api/index.html">WorkerContext 与运行时服务</a><a href="../../../docs/core/status-api/index.html">进程状态与配置类型</a><a href="../../../docs/core/network-api/index.html">Core 网络接口</a><a href="../../../docs/core/quic-api/index.html">QUIC 应用与客户端接口</a><a href="../../../docs/core/workers/index.html">模块与事件循环</a><a href="../../../docs/core/listeners/index.html">监听、连接与解析</a><a href="../../../docs/core/timer/index.html">定时器接口</a><a href="../../../docs/core/timer-runtime/index.html">定时器调度</a><a href="../../../docs/core/ipc/index.html">IPC 与内存</a><a href="../../../docs/core/ipc-api/index.html">控制消息与 Linux 平台接口</a><a href="../../../docs/core/shared-memory/index.html">跨代共享内存</a><a href="../../../docs/core/shared-api/index.html">共享内存通用接口</a><a href="../../../docs/core/shared-containers/index.html" aria-current="page">共享内存容器</a><a href="../../../docs/core/shared-slab/index.html">Slab 与动态分配接口</a><a href="../../../docs/core/protocols/index.html">Core 与业务协议</a></div>
+<a href="../../../docs/http/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <div class="m-article">
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/index.html">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/core/index.html">Core 运行时</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>共享内存容器</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/core/index.html">架构与启动</a><a href="../../../docs/core/new-module/index.html">从零创建业务模块</a><a href="../../../docs/core/module-api/index.html">Module 与 Registry 接口</a><a href="../../../docs/core/worker-api/index.html">WorkerContext 与运行时服务</a><a href="../../../docs/core/status-api/index.html">进程状态与配置类型</a><a href="../../../docs/core/network-api/index.html">Core 网络接口</a><a href="../../../docs/core/quic-api/index.html">QUIC 应用与客户端接口</a><a href="../../../docs/core/workers/index.html">模块与事件循环</a><a href="../../../docs/core/listeners/index.html">监听、连接与解析</a><a href="../../../docs/core/timer/index.html">定时器接口</a><a href="../../../docs/core/timer-runtime/index.html">定时器调度</a><a href="../../../docs/core/ipc/index.html">IPC 与内存</a><a href="../../../docs/core/ipc-api/index.html">控制消息与 Linux 平台接口</a><a href="../../../docs/core/shared-memory/index.html">跨代共享内存</a><a href="../../../docs/core/shared-api/index.html">共享内存通用接口</a><a href="../../../docs/core/shared-containers/index.html" aria-current="page">共享内存容器</a><a href="../../../docs/core/shared-slab/index.html">Slab 与动态分配接口</a><a href="../../../docs/core/protocols/index.html">Core 与业务协议</a></details>
+    <article data-page="core" class="m-prose"><h1>共享内存容器</h1><details class="m-page-nav"><summary>本页目录</summary><nav aria-label="本页导航"><a href="#在模块中使用">在模块中使用</a><a href="#counter">Counter</a><a href="#bitmap">Bitmap</a><a href="#dict">Dict</a><a href="#rbtree">RBTree</a><a href="#queue">Queue</a><a href="#ringbuffer">RingBuffer</a><a href="#用测试验证消息顺序和队满行为">用测试验证消息顺序和队满行为</a><a href="#竞争和错误处理">竞争和错误处理</a></nav></details><p><code>aeg_maia::containers</code> 提供六种可跨 Worker 使用的容器。若只需累计次数、判断标志或共享键值，可以直接使用下表中的类型，由 Core 负责共享区域的布局和同步。</p>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>需要完成的操作</th>
+<th>容器</th>
+<th>底层布局</th>
+<th>选择依据</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>累加请求数</td>
+<td><a href="#counter"><code>Counter</code></a></td>
+<td>Atomic</td>
+<td>单个 <code>u64</code>，加减返回旧值</td>
+</tr>
+<tr>
+<td>标记已处理的编号</td>
+<td><a href="#bitmap"><code>Bitmap</code></a></td>
+<td>Atomic</td>
+<td>编号范围固定，每个编号占一位</td>
+</tr>
+<tr>
+<td>按完整字节键查值、去重</td>
+<td><a href="#dict"><code>Dict</code></a></td>
+<td>Slab</td>
+<td>可分片，支持一次操作完成查重与插入</td>
+</tr>
+<tr>
+<td>查找不小于某个编号的第一项</td>
+<td><a href="#rbtree"><code>RBTree</code></a></td>
+<td>Slab</td>
+<td><code>u64</code> 键和值，按键排序</td>
+</tr>
+<tr>
+<td>按先后顺序传递变长消息</td>
+<td><a href="#queue"><code>Queue</code></a></td>
+<td>Slab</td>
+<td>允许空消息，能容纳的条数取决于消息长度和分配开销</td>
+</tr>
+<tr>
+<td>按先后顺序传递定长记录</td>
+<td><a href="#ringbuffer"><code>RingBuffer</code></a></td>
+<td>Raw</td>
+<td>预分配固定数量的槽，满时保留旧记录</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="在模块中使用">在模块中使用</h2>
+<ol>
+<li>在 <a href="../../../docs/core/module-api/index.html#moduleshared_zones"><code>Module::shared_zones</code></a> 中调用容器的 <code>zone</code> 构造声明。例如，<code>jobs</code> 实例可返回包含 <code>Queue::zone(&quot;pending&quot;, 64 * 1024)</code> 的向量。局部名须非空、在实例内唯一且不含 <code>::</code>。多个实例分别拥有自己的区域。</li>
+<li>在 <a href="../../../docs/core/module-api/index.html#modulestart"><code>Module::start</code></a> 中通过 <code>ctx.shared.region(&quot;jobs::pending&quot;)</code> 取得 <a href="../../../docs/core/shared-api/index.html"><code>Region</code></a>，调用 <code>Queue::attach(region)</code>。挂接会检查布局，保留已有数据。将返回的容器保存在本 Worker 的私有状态中。克隆容器句柄仍访问同一片数据。</li>
+<li>在业务回调中通过句柄操作数据。例如，<code>pending.push(payload)</code> 复制消息，<code>pending.pop()</code> 取走最早的一条。传入的切片只需在调用期间有效。读出的 <code>Vec&lt;u8&gt;</code> 归当前进程所有，可在容器释放锁后继续使用。</li>
+</ol>
+<p>各表中的 <code>&amp;self</code> 表示通过已挂接的容器调用，例如 <code>counter.load()</code>。<code>Result&lt;T&gt;</code> 指 <code>aeg_maia::memory::Result&lt;T&gt;</code>，错误类型为 <code>memory::Error</code>。各类型的 <code>attach</code> 在布局不匹配时返回 <code>Invalid</code>。查询区域的 <code>ctx.shared.region(...)</code> 则返回 <code>std::io::Result&lt;Region&gt;</code>。在返回 <code>Result&lt;_, String&gt;</code> 的模块回调中，可分别使用 <code>.map_err(|e| e.to_string())?</code> 转换这两类错误。</p>
+<p>建议保留 <code>zone</code> 生成的布局参数。业务键编码、大小写规则等发生变化时，更新声明上的 <code>key_schema(id)</code>。换代时，Core 会检查计划是否兼容。详见<a href="../../../docs/core/shared-memory/index.html#迁移与回滚">迁移与回滚</a>。</p>
+<h2 id="counter"><code>Counter</code></h2>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/containers.rs">共享计数器</a>使用一个按顺序一致性读写的 <code>AtomicU64</code>。新建时值为 0。加减按 2⁶⁴ 回绕，例如在 0 上调用 <code>sub(1)</code> 返回 0，随后读到 <code>u64::MAX</code>。跨 Worker 做精确限额时，分开的 <code>load</code> 和 <code>add</code> 无法保证检查和扣减同时发生。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>接口</th>
+<th>返回类型</th>
+<th>行为</th>
+</tr>
+</thead>
+<tbody>
+<tr id="Counter::zone">
+<td><a href="#Counter::zone" title="Counter::zone"><code>Counter::zone(name: &amp;str)</code></a></td>
+<td><code>ZoneSpec</code></td>
+<td>声明单分片、8 字节的原子区。</td>
+</tr>
+<tr id="Counter::attach">
+<td><a href="#Counter::attach" title="Counter::attach"><code>Counter::attach(r: Region)</code></a></td>
+<td><code>Result&lt;Self&gt;</code></td>
+<td>挂接指定的计数器。</td>
+</tr>
+<tr id="Counter::load">
+<td><a href="#Counter::load" title="Counter::load"><code>Counter::load(&amp;self)</code></a></td>
+<td><code>u64</code></td>
+<td>读取当前值。</td>
+</tr>
+<tr id="Counter::add">
+<td><a href="#Counter::add" title="Counter::add"><code>Counter::add(&amp;self, by: u64)</code></a></td>
+<td><code>u64</code></td>
+<td>原子加上 <code>by</code>，返回加法前的值。</td>
+</tr>
+<tr id="Counter::sub">
+<td><a href="#Counter::sub" title="Counter::sub"><code>Counter::sub(&amp;self, by: u64)</code></a></td>
+<td><code>u64</code></td>
+<td>原子减去 <code>by</code>，返回减法前的值。</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="bitmap"><code>Bitmap</code></h2>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/containers.rs">位图</a>中合法的位编号是 <code>0..bits</code>。当 <code>bits = 65</code> 时，最后一个可用编号是 64。所有位操作都检查下标，越界返回 <code>Invalid</code>。单个位操作具有顺序一致性，多次读取之间可能有其他 Worker 写入。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>接口</th>
+<th>返回类型</th>
+<th>行为</th>
+</tr>
+</thead>
+<tbody>
+<tr id="Bitmap::zone">
+<td><a href="#Bitmap::zone" title="Bitmap::zone"><code>Bitmap::zone(name: &amp;str, bits: usize)</code></a></td>
+<td><code>Result&lt;ZoneSpec&gt;</code></td>
+<td>声明 <code>bits</code> 位，按 64 位向上取整后每组占 8 字节。<code>bits = 0</code> 返回 <code>Invalid</code>。</td>
+</tr>
+<tr id="Bitmap::attach">
+<td><a href="#Bitmap::attach" title="Bitmap::attach"><code>Bitmap::attach(r: Region)</code></a></td>
+<td><code>Result&lt;Self&gt;</code></td>
+<td>检查原子区布局及位数，挂接位图。</td>
+</tr>
+<tr id="Bitmap::test">
+<td><a href="#Bitmap::test" title="Bitmap::test"><code>Bitmap::test(&amp;self, i: usize)</code></a></td>
+<td><code>Result&lt;bool&gt;</code></td>
+<td>返回第 <code>i</code> 位是否为 1。</td>
+</tr>
+<tr id="Bitmap::set">
+<td><a href="#Bitmap::set" title="Bitmap::set"><code>Bitmap::set(&amp;self, i: usize)</code></a></td>
+<td><code>Result&lt;()&gt;</code></td>
+<td>将第 <code>i</code> 位置为 1。</td>
+</tr>
+<tr id="Bitmap::test_and_set">
+<td><a href="#Bitmap::test_and_set" title="Bitmap::test_and_set"><code>Bitmap::test_and_set(&amp;self, i: usize)</code></a></td>
+<td><code>Result&lt;bool&gt;</code></td>
+<td>将第 <code>i</code> 位置为 1，同时返回<strong>原来的位</strong>。<code>Ok(false)</code> 表示这次操作把 0 改成了 1。</td>
+</tr>
+<tr id="Bitmap::clear">
+<td><a href="#Bitmap::clear" title="Bitmap::clear"><code>Bitmap::clear(&amp;self, i: usize)</code></a></td>
+<td><code>Result&lt;()&gt;</code></td>
+<td>将第 <code>i</code> 位清零。</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="dict"><code>Dict</code></h2>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/containers/dict.rs">字典</a>接受任意字节串，包括空键和空值。相同键总是进入同一分片和桶，发生碰撞时仍比较完整键。单次读写只锁该键所在的分片。需要保证多个 Worker 中只有一个能插入同一新键时，使用 <code>insert_if_absent</code>。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>接口</th>
+<th>返回类型</th>
+<th>行为</th>
+</tr>
+</thead>
+<tbody>
+<tr id="Dict::zone">
+<td><a href="#Dict::zone" title="Dict::zone"><code>Dict::zone(name: &amp;str, bytes: usize, shards: usize, buckets: usize)</code></a></td>
+<td><code>Result&lt;ZoneSpec&gt;</code></td>
+<td><code>bytes</code> 和 <code>buckets</code> 分别是<strong>每片</strong>字节数和桶数。分片数与桶数都须大于 0。桶目录溢出或空间不足以建立 Slab 时返回 <code>Invalid</code>。</td>
+</tr>
+<tr id="Dict::attach">
+<td><a href="#Dict::attach" title="Dict::attach"><code>Dict::attach(r: Region)</code></a></td>
+<td><code>Result&lt;Self&gt;</code></td>
+<td>按区域记录的容量、分片数和桶数检查布局。</td>
+</tr>
+<tr id="Dict::get">
+<td><a href="#Dict::get" title="Dict::get"><code>Dict::get(&amp;self, key: &amp;[u8])</code></a></td>
+<td><code>Result&lt;Option&lt;Vec&lt;u8&gt;&gt;&gt;</code></td>
+<td>返回值的副本，键不存在时返回 <code>Ok(None)</code>。</td>
+</tr>
+<tr id="Dict::set">
+<td><a href="#Dict::set" title="Dict::set"><code>Dict::set(&amp;self, key: &amp;[u8], value: &amp;[u8])</code></a></td>
+<td><code>Result&lt;Option&lt;Vec&lt;u8&gt;&gt;&gt;</code></td>
+<td>首次插入返回 <code>Ok(None)</code>，覆盖返回旧值副本。等长时原位替换，变长时先分配新节点，遇到 <code>Full</code> 保留旧值。</td>
+</tr>
+<tr id="Dict::insert_if_absent">
+<td><a href="#Dict::insert_if_absent" title="Dict::insert_if_absent"><code>Dict::insert_if_absent(&amp;self, key: &amp;[u8], value: &amp;[u8])</code></a></td>
+<td><code>Result&lt;bool&gt;</code></td>
+<td>在同一临界区内查找并插入。新插入返回 <code>Ok(true)</code>，已有键返回 <code>Ok(false)</code> 且保持原值。</td>
+</tr>
+<tr id="Dict::remove">
+<td><a href="#Dict::remove" title="Dict::remove"><code>Dict::remove(&amp;self, key: &amp;[u8])</code></a></td>
+<td><code>Result&lt;Option&lt;Vec&lt;u8&gt;&gt;&gt;</code></td>
+<td>删除并返回原值副本，键不存在时返回 <code>Ok(None)</code>。</td>
+</tr>
+<tr id="Dict::validate">
+<td><a href="#Dict::validate" title="Dict::validate"><code>Dict::validate(&amp;self)</code></a></td>
+<td><code>Result&lt;()&gt;</code></td>
+<td>逐片检查分配器、键的位置、唯一性与可达节点数。各片检查时刻不同。</td>
+</tr>
+</tbody>
+</table></div>
+<p>每片的桶目录占 <code>16 × buckets</code> 字节，另需分配器及至少一页空间。每条记录的申请长度为 <code>24 + key.len() + value.len()</code> 字节，实际占用还包括分配开销。单片满时无法借用其他分片的空闲空间。示例见<a href="../../../docs/core/shared-memory/index.html#模块接入">自定义键语义的字典</a>。</p>
+<h2 id="rbtree"><code>RBTree</code></h2>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/containers/tree.rs">左倾红黑树</a>在一个分片内维护唯一的 <code>u64</code> 键和对应的 <code>u64</code> 值。有序查询可用 <code>lower_bound</code>。例如已有键 5 和 9 时，<code>lower_bound(6)</code> 选中 9，<code>get(6)</code> 返回 <code>Ok(None)</code>。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>接口</th>
+<th>返回类型</th>
+<th>行为</th>
+</tr>
+</thead>
+<tbody>
+<tr id="RBTree::zone">
+<td><a href="#RBTree::zone" title="RBTree::zone"><code>RBTree::zone(name: &amp;str, bytes: usize)</code></a></td>
+<td><code>ZoneSpec</code></td>
+<td>声明单分片 Slab，根占 16 字节。<code>bytes</code> 包括根及分配器开销，容量在原生布局检查时验证。</td>
+</tr>
+<tr id="RBTree::attach">
+<td><a href="#RBTree::attach" title="RBTree::attach"><code>RBTree::attach(r: Region)</code></a></td>
+<td><code>Result&lt;Self&gt;</code></td>
+<td>挂接红黑树，检查根大小与类型等布局信息。</td>
+</tr>
+<tr id="RBTree::insert">
+<td><a href="#RBTree::insert" title="RBTree::insert"><code>RBTree::insert(&amp;self, key: u64, value: u64)</code></a></td>
+<td><code>Result&lt;Option&lt;u64&gt;&gt;</code></td>
+<td>新插入返回 <code>Ok(None)</code>，覆盖返回旧值。新节点空间不足时返回 <code>Full</code>。</td>
+</tr>
+<tr id="RBTree::get">
+<td><a href="#RBTree::get" title="RBTree::get"><code>RBTree::get(&amp;self, key: u64)</code></a></td>
+<td><code>Result&lt;Option&lt;u64&gt;&gt;</code></td>
+<td>精确查找，键不存在时返回 <code>Ok(None)</code>。</td>
+</tr>
+<tr id="RBTree::remove">
+<td><a href="#RBTree::remove" title="RBTree::remove"><code>RBTree::remove(&amp;self, key: u64)</code></a></td>
+<td><code>Result&lt;Option&lt;u64&gt;&gt;</code></td>
+<td>删除并返回原值，键不存在时返回 <code>Ok(None)</code>。</td>
+</tr>
+<tr id="RBTree::lower_bound">
+<td><a href="#RBTree::lower_bound" title="RBTree::lower_bound"><code>RBTree::lower_bound(&amp;self, key: u64)</code></a></td>
+<td><code>Result&lt;Option&lt;(u64, u64)&gt;&gt;</code></td>
+<td>返回第一个键大于或等于 <code>key</code> 的键值对，找不到时返回 <code>Ok(None)</code>。</td>
+</tr>
+<tr id="RBTree::validate">
+<td><a href="#RBTree::validate" title="RBTree::validate"><code>RBTree::validate(&amp;self)</code></a></td>
+<td><code>Result&lt;()&gt;</code></td>
+<td>检查分配器、键序、颜色约束、黑高及所有节点的可达性。</td>
+</tr>
+</tbody>
+</table></div>
+<p>同一个键只保留最后写入的值。如果用时间戳作键，多个记录可能有相同时间戳，需先设计区分这些记录的键编码。</p>
+<h2 id="queue"><code>Queue</code></h2>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/containers/fifo.rs">变长队列</a>采用先进先出顺序。多个生产者和消费者共享同一把分片锁。单条消息额外申请 16 字节存放下一个节点的句柄，还需计入 <a href="../../../docs/core/shared-slab/index.html">Slab 分配开销</a>。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>接口</th>
+<th>返回类型</th>
+<th>行为</th>
+</tr>
+</thead>
+<tbody>
+<tr id="Queue::zone">
+<td><a href="#Queue::zone" title="Queue::zone"><code>Queue::zone(name: &amp;str, bytes: usize)</code></a></td>
+<td><code>ZoneSpec</code></td>
+<td>声明单分片 Slab，<code>bytes</code> 包括 32 字节的队首、队尾根及分配器开销。容量在原生布局检查时验证。</td>
+</tr>
+<tr id="Queue::attach">
+<td><a href="#Queue::attach" title="Queue::attach"><code>Queue::attach(region: Region)</code></a></td>
+<td><code>Result&lt;Self&gt;</code></td>
+<td>挂接变长队列，要求单分片且布局匹配。</td>
+</tr>
+<tr id="Queue::push">
+<td><a href="#Queue::push" title="Queue::push"><code>Queue::push(&amp;self, item: &amp;[u8])</code></a></td>
+<td><code>Result&lt;()&gt;</code></td>
+<td>复制到队尾，允许空消息。无法分配时返回 <code>Full</code>，已有消息保留。</td>
+</tr>
+<tr id="Queue::pop">
+<td><a href="#Queue::pop" title="Queue::pop"><code>Queue::pop(&amp;self)</code></a></td>
+<td><code>Result&lt;Option&lt;Vec&lt;u8&gt;&gt;&gt;</code></td>
+<td>复制并移除队首。空队列返回 <code>Ok(None)</code>，一条空消息返回 <code>Ok(Some(vec![]))</code>。</td>
+</tr>
+<tr id="Queue::validate">
+<td><a href="#Queue::validate" title="Queue::validate"><code>Queue::validate(&amp;self)</code></a></td>
+<td><code>Result&lt;()&gt;</code></td>
+<td>检查分配器、首尾句柄、链路和节点数量。</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="ringbuffer"><code>RingBuffer</code></h2>
+<p><a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/containers/fifo.rs">定长环形队列</a>将每条记录放在预先分配的槽中，同一分片内的生产者和消费者共用一把锁。容量由记录条数和每条记录的字节数决定。成功出队后，写入者可以循环复用空槽。</p>
+<div class="m-table m-methods"><table>
+<thead>
+<tr>
+<th>接口</th>
+<th>返回类型</th>
+<th>行为</th>
+</tr>
+</thead>
+<tbody>
+<tr id="RingBuffer::zone">
+<td><a href="#RingBuffer::zone" title="RingBuffer::zone"><code>RingBuffer::zone(name: &amp;str, capacity: usize, item_bytes: usize)</code></a></td>
+<td><code>Result&lt;ZoneSpec&gt;</code></td>
+<td>声明 <code>capacity</code> 个宽度为 <code>item_bytes</code> 的槽。两者须大于 0。Raw 区占 <code>16 + capacity × item_bytes</code> 字节，算术溢出或超过 <code>isize::MAX</code> 返回 <code>Invalid</code>。</td>
+</tr>
+<tr id="RingBuffer::attach">
+<td><a href="#RingBuffer::attach" title="RingBuffer::attach"><code>RingBuffer::attach(region: Region)</code></a></td>
+<td><code>Result&lt;Self&gt;</code></td>
+<td>从区域读出槽宽并推算容量，校验布局。</td>
+</tr>
+<tr id="RingBuffer::push">
+<td><a href="#RingBuffer::push" title="RingBuffer::push"><code>RingBuffer::push(&amp;self, item: &amp;[u8])</code></a></td>
+<td><code>Result&lt;()&gt;</code></td>
+<td>长度与槽宽不等时返回 <code>Invalid</code>。队满时返回 <code>Full</code>，保留全部旧记录。</td>
+</tr>
+<tr id="RingBuffer::pop">
+<td><a href="#RingBuffer::pop" title="RingBuffer::pop"><code>RingBuffer::pop(&amp;self)</code></a></td>
+<td><code>Result&lt;Option&lt;Vec&lt;u8&gt;&gt;&gt;</code></td>
+<td>复制并移除最早入队的记录，空队列返回 <code>Ok(None)</code>。</td>
+</tr>
+<tr id="RingBuffer::validate">
+<td><a href="#RingBuffer::validate" title="RingBuffer::validate"><code>RingBuffer::validate(&amp;self)</code></a></td>
+<td><code>Result&lt;()&gt;</code></td>
+<td>检查队首下标小于容量且记录数不超过容量。记录内容需由业务校验。</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="用测试验证消息顺序和队满行为">用测试验证消息顺序和队满行为</h2>
+<p>在模块库的测试文件中加入以下用例。测试直接创建一块独立的映射，以两个句柄模拟生产者和消费者。运行中的 Worker 使用 Core 已创建的映射，按<a href="#在模块中使用">模块接入步骤</a>获取句柄即可。</p>
+<pre data-lang="rust"><code><span class="hljs-meta">#[test]</span>
+<span class="hljs-keyword">fn</span> <span class="hljs-title function_">shared_fifo</span>() <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">Box</span>&lt;<span class="hljs-keyword">dyn</span> std::error::Error&gt;&gt; {
+    <span class="hljs-keyword">use</span> aeg_maia::containers::{Queue, RingBuffer};
+    <span class="hljs-keyword">use</span> aeg_maia::memory::{Error, SharedMemory};
+    <span class="hljs-keyword">use</span> std::sync::Arc;
+
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">zones</span> = [
+        Queue::<span class="hljs-title function_ invoke__">zone</span>(<span class="hljs-string">&quot;messages&quot;</span>, <span class="hljs-number">16</span> * <span class="hljs-number">1024</span>),
+        RingBuffer::<span class="hljs-title function_ invoke__">zone</span>(<span class="hljs-string">&quot;ids&quot;</span>, <span class="hljs-number">2</span>, <span class="hljs-number">8</span>)?,
+    ];
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">bytes</span> = SharedMemory::<span class="hljs-title function_ invoke__">minimum_zone_bytes</span>(&amp;zones)?;
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">memory</span> = Arc::<span class="hljs-title function_ invoke__">new</span>(SharedMemory::<span class="hljs-title function_ invoke__">create_with_zones</span>(bytes, &amp;zones)?);
+
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">sender</span> = Queue::<span class="hljs-title function_ invoke__">attach</span>(memory.<span class="hljs-title function_ invoke__">region</span>(<span class="hljs-string">&quot;messages&quot;</span>)?)?;
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">receiver</span> = Queue::<span class="hljs-title function_ invoke__">attach</span>(memory.<span class="hljs-title function_ invoke__">region</span>(<span class="hljs-string">&quot;messages&quot;</span>)?)?;
+    sender.<span class="hljs-title function_ invoke__">push</span>(<span class="hljs-string">b&quot;ready&quot;</span>)?;
+    sender.<span class="hljs-title function_ invoke__">push</span>(<span class="hljs-string">b&quot;&quot;</span>)?;
+    <span class="hljs-built_in">assert_eq!</span>(receiver.<span class="hljs-title function_ invoke__">pop</span>()?, <span class="hljs-title function_ invoke__">Some</span>(<span class="hljs-string">b&quot;ready&quot;</span>.<span class="hljs-title function_ invoke__">to_vec</span>()));
+    <span class="hljs-built_in">assert_eq!</span>(receiver.<span class="hljs-title function_ invoke__">pop</span>()?, <span class="hljs-title function_ invoke__">Some</span>(<span class="hljs-type">Vec</span>::<span class="hljs-title function_ invoke__">new</span>()));
+    <span class="hljs-built_in">assert_eq!</span>(receiver.<span class="hljs-title function_ invoke__">pop</span>()?, <span class="hljs-literal">None</span>);
+
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">ids</span> = RingBuffer::<span class="hljs-title function_ invoke__">attach</span>(memory.<span class="hljs-title function_ invoke__">region</span>(<span class="hljs-string">&quot;ids&quot;</span>)?)?;
+    ids.<span class="hljs-title function_ invoke__">push</span>(&amp;<span class="hljs-number">10_u64</span>.<span class="hljs-title function_ invoke__">to_le_bytes</span>())?;
+    ids.<span class="hljs-title function_ invoke__">push</span>(&amp;<span class="hljs-number">11_u64</span>.<span class="hljs-title function_ invoke__">to_le_bytes</span>())?;
+    <span class="hljs-built_in">assert_eq!</span>(ids.<span class="hljs-title function_ invoke__">push</span>(&amp;<span class="hljs-number">12_u64</span>.<span class="hljs-title function_ invoke__">to_le_bytes</span>()), <span class="hljs-title function_ invoke__">Err</span>(Error::Full));
+    <span class="hljs-built_in">assert_eq!</span>(ids.<span class="hljs-title function_ invoke__">pop</span>()?, <span class="hljs-title function_ invoke__">Some</span>(<span class="hljs-number">10_u64</span>.<span class="hljs-title function_ invoke__">to_le_bytes</span>().<span class="hljs-title function_ invoke__">to_vec</span>()));
+    ids.<span class="hljs-title function_ invoke__">push</span>(&amp;<span class="hljs-number">12_u64</span>.<span class="hljs-title function_ invoke__">to_le_bytes</span>())?;
+    <span class="hljs-built_in">assert_eq!</span>(ids.<span class="hljs-title function_ invoke__">pop</span>()?, <span class="hljs-title function_ invoke__">Some</span>(<span class="hljs-number">11_u64</span>.<span class="hljs-title function_ invoke__">to_le_bytes</span>().<span class="hljs-title function_ invoke__">to_vec</span>()));
+    <span class="hljs-built_in">assert_eq!</span>(ids.<span class="hljs-title function_ invoke__">pop</span>()?, <span class="hljs-title function_ invoke__">Some</span>(<span class="hljs-number">12_u64</span>.<span class="hljs-title function_ invoke__">to_le_bytes</span>().<span class="hljs-title function_ invoke__">to_vec</span>()));
+    ids.<span class="hljs-title function_ invoke__">validate</span>()?;
+    <span class="hljs-title function_ invoke__">Ok</span>(())
+}</code></pre>
+<p>在支持 64 位原子操作的 Linux 或 Windows 上，从模块库目录运行 <code>cargo test shared_fifo</code>。测试成功表示变长队列能区分空消息和空队列，定长队列在满时保留旧记录，腾出空间后仍按顺序出队。两个队列都在 <code>pop</code> 成功时移除记录。如果消费者随后退出，Core 不会自动重新投递。</p>
+<h2 id="竞争和错误处理">竞争和错误处理</h2>
+<p>一次容器调用完成一次独立操作。连续调用之间其他 Worker 可读写同一数据。需要一次性更新多个字段时，可使用<a href="../../../docs/core/shared-api/index.html">共享内存通用接口</a>设计自己的区域和一致性规则。</p>
+<div class="m-table"><table>
+<thead>
+<tr>
+<th>结果</th>
+<th>调用方处理</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Ok(None)</code></td>
+<td>根据接口区分未命中、队列为空或首次写入成功。</td>
+</tr>
+<tr>
+<td><code>Err(Error::Busy)</code></td>
+<td>本次没有取得分片锁。保留输入，交回事件循环，稍后有界重试。</td>
+</tr>
+<tr>
+<td><code>Err(Error::Full)</code></td>
+<td>检查分片容量、记录长度和分配情况。队满时等消费者释放空间，或按业务规则拒绝新任务。</td>
+</tr>
+<tr>
+<td><code>Err(Error::Invalid)</code></td>
+<td>核对容器类型、布局参数、位下标或定长消息宽度，修正后再调用。</td>
+</tr>
+<tr>
+<td><code>Err(Error::Corrupt)</code></td>
+<td>检测到结构损坏或写入中断，相关分片已隔离。停止对该分片的业务操作并记录故障。</td>
+</tr>
+<tr>
+<td><code>Err(Error::Quarantined)</code></td>
+<td>分片已隔离或底层锁无法正常使用，停止重试并按<a href="../../../docs/core/shared-memory/index.html#锁顺序与恢复">锁顺序与恢复</a>排查。</td>
+</tr>
+</tbody>
+</table></div>
+<p><code>validate</code> 用于检查内部结构，执行期间持有相应分片的锁。字典、树和变长队列的完整校验可能遍历大量记录，宜用于测试和诊断。</p>
+</article>
+    <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/docs/core-shared-containers.md">docs/core-shared-containers.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
+    <a href="../../../docs/core/shared-api/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>共享内存通用接口</a>
+    <a href="../../../docs/core/shared-slab/index.html">Slab 与动态分配接口<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+  </div>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#在模块中使用">在模块中使用</a><a href="#counter">Counter</a><a href="#bitmap">Bitmap</a><a href="#dict">Dict</a><a href="#rbtree">RBTree</a><a href="#queue">Queue</a><a href="#ringbuffer">RingBuffer</a><a href="#用测试验证消息顺序和队满行为">用测试验证消息顺序和队满行为</a><a href="#竞争和错误处理">竞争和错误处理</a></nav>
+</div></main>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/index.html">MITNC-1.0</a></span>
+<a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
+</div>
+</body>
+</html>

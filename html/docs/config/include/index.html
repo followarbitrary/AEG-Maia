@@ -7,9 +7,9 @@
 <title>配置层级与 include · AEG Maia 使用手册</title>
 <link rel="icon" href="../../../docs/_static/maia.ico" sizes="any">
 <link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
-<link rel="stylesheet" href="../../../docs/_static/site.css?v=7cdaec05b99b">
+<link rel="stylesheet" href="../../../docs/_static/site.css?v=d8ecd41329eb">
 
-<script defer src="../../../docs/_static/site.js?v=2a27a64611d5" data-search-index="../../../docs/_static/search.js?v=be48605d94bb"></script>
+<script defer src="../../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../../docs/_static/search.js?v=17e919bf09dc"></script>
 
 </head>
 <body id="top">
@@ -43,110 +43,46 @@
     <a class="m-logo" href="../../../"><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia</a>
     <nav class="m-nav" aria-label="主导航">
     <a href="../../../">文档首页</a>
-    <a href="../../../docs/start/">快速开始</a><a href="../../../docs/config/" aria-current="page">配置参考</a><a href="../../../docs/reports/">性能报告</a>
+    <a href="../../../docs/start/index.html">快速开始</a><a href="../../../docs/config/index.html" aria-current="page">配置参考</a><a href="../../../docs/reports/index.html">性能报告</a>
     </nav>
     <div class="m-tools">
       <button class="m-search" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg>搜索文档<kbd>/</kbd></button>
       <button class="m-tool m-small-search" aria-label="搜索文档" data-search><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg></button>
       <button class="m-tool m-theme" aria-label="切换深浅色"><svg class="m-ico" aria-hidden="true"><use href="#mm-moon"/></svg></button>
       <button class="m-tool m-menu" aria-label="文档目录" aria-expanded="false"><svg class="m-ico" aria-hidden="true"><use href="#mm-menu"/></svg></button>
-      <noscript><a href="../../../docs/">文档目录</a></noscript>
+      <noscript><a href="../../../docs/index.html">文档目录</a></noscript>
     </div>
   </div>
-  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
-<a href="../../../docs/config/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
-<a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
-<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
-<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
-<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
-<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
-<a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
-<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <nav class="m-popmenu" aria-label="移动端导航" hidden><a href="../../../docs/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-book"/></svg>文档目录</a><a href="../../../docs/start/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/index.html" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a>
+<a href="../../../docs/core/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<a href="../../../docs/ops/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
   <div class="m-popsearch" hidden>
     <div class="m-query"><svg class="m-ico" aria-hidden="true"><use href="#mm-search"/></svg><input type="search" aria-label="搜索章节" placeholder="搜索章节、配置项和命令" autocomplete="off"><button class="m-tool" aria-label="关闭搜索"><svg class="m-ico" aria-hidden="true"><use href="#mm-close"/></svg></button></div>
     <div class="m-results" aria-live="polite"></div>
   </div>
 </header>
 <main><div class="m-shell m-reader">
-  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
-<a href="../../../docs/config/" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a><div class="m-sub"><a href="../../../docs/config/">主配置与监听文件</a><a href="../../../docs/config/include/" aria-current="page">配置层级与 include</a><a href="../../../docs/config/plans/">选择构建计划</a><a href="../../../docs/config/maia/">主配置 maia.toml</a><a href="../../../docs/config/http/">HTTP 监听示例</a><a href="../../../docs/config/https/">HTTPS 站点示例</a><a href="../../../docs/config/stream/">Stream 示例</a><a href="../../../docs/config/acme/">ACME 示例</a></div>
-<h3>架构与模块</h3><a href="../../../docs/core/"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
-<a href="../../../docs/http/"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
-<a href="../../../docs/stream/"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
-<a href="../../../docs/tls/"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
-<a href="../../../docs/dev/"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
-<h3>运维与验证</h3><a href="../../../docs/ops/"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
-<a href="../../../docs/reports/"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
+  <nav class="m-side" aria-label="文档章节"><h3>入门</h3><a href="../../../docs/start/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-term"/></svg>快速开始</a>
+<a href="../../../docs/config/index.html" aria-current="page"><svg class="m-ico" aria-hidden="true"><use href="#mm-code"/></svg>配置参考</a><div class="m-sub"><a href="../../../docs/config/index.html">主配置与监听文件</a><a href="../../../docs/config/include/index.html" aria-current="page">配置层级与 include</a><a href="../../../docs/config/plans/index.html">选择构建计划</a><a href="../../../docs/config/maia/index.html">主配置 maia.toml</a><a href="../../../docs/config/http/index.html">HTTP 监听示例</a><a href="../../../docs/config/https/index.html">HTTPS 站点示例</a><a href="../../../docs/config/stream/index.html">Stream 示例</a><a href="../../../docs/config/acme/index.html">ACME 示例</a></div>
+<h3>架构与模块</h3><a href="../../../docs/core/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-chip"/></svg>Core 运行时</a>
+<a href="../../../docs/http/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-web"/></svg>HTTP 服务</a>
+<a href="../../../docs/stream/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-network"/></svg>Stream 四层代理</a>
+<a href="../../../docs/tls/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-shield"/></svg>TLS 与 ACME</a>
+<a href="../../../docs/dev/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-box"/></svg>模块开发</a>
+<h3>运维与验证</h3><a href="../../../docs/ops/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-pulse"/></svg>部署与运维</a>
+<a href="../../../docs/reports/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-stats"/></svg>性能报告</a></nav>
   <div class="m-article">
-    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/config/">配置参考</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>配置层级与 include</span></nav>
-    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/config/">主配置与监听文件</a><a href="../../../docs/config/include/" aria-current="page">配置层级与 include</a><a href="../../../docs/config/plans/">选择构建计划</a><a href="../../../docs/config/maia/">主配置 maia.toml</a><a href="../../../docs/config/http/">HTTP 监听示例</a><a href="../../../docs/config/https/">HTTPS 站点示例</a><a href="../../../docs/config/stream/">Stream 示例</a><a href="../../../docs/config/acme/">ACME 示例</a></details>
-    <article data-page="config" class="m-prose"><h1>配置层级与 include</h1><h2 id="配置与换代">配置与换代</h2>
-<p><a href="../../../docs/config/maia/">主配置</a>显式设置 <code>drain_timeout_ms = 5000</code>，默认配置则允许无限排空。下表列出 <code>[process]</code> 的代码默认值，时间单位为毫秒。</p>
-<div class="m-table"><table>
-<thead>
-<tr>
-<th>参数</th>
-<th style="text-align:right">默认值</th>
-<th>控制范围</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td><code>workers</code></td>
-<td style="text-align:right">2</td>
-<td>每代 worker 数</td>
-</tr>
-<tr>
-<td><code>worker_cpu_affinity</code></td>
-<td style="text-align:right"><code>[]</code></td>
-<td>继承 CPU 掩码，可设为 <code>&quot;auto&quot;</code>、Linux 的 <a href="../../../docs/ops/resources/#绑核"><code>&quot;auto_avoid_rx&quot;</code></a> 或按本代顺序指定 CPU 列表</td>
-</tr>
-<tr>
-<td><code>worker_identity</code></td>
-<td style="text-align:right">继承</td>
-<td>Linux 子进程的非 root UID 和 GID，变更需要新 master</td>
-</tr>
-<tr>
-<td><code>worker_limits</code></td>
-<td style="text-align:right">继承</td>
-<td>Linux 子进程的软硬限额，重载时应用到新代</td>
-</tr>
-<tr>
-<td><code>network_event_batch</code></td>
-<td style="text-align:right">512</td>
-<td>Linux 每轮 epoll 返回的事件上限</td>
-</tr>
-<tr>
-<td><code>startup_timeout_ms</code></td>
-<td style="text-align:right">5000</td>
-<td>模块启动及激活握手</td>
-</tr>
-<tr>
-<td><code>drain_timeout_ms</code></td>
-<td style="text-align:right">0</td>
-<td>旧 worker 优雅排空期限，0 表示不限时</td>
-</tr>
-<tr>
-<td><code>kill_timeout_ms</code></td>
-<td style="text-align:right">5000</td>
-<td>强制退出的兜底等待时间</td>
-</tr>
-<tr>
-<td><code>max_draining_generations</code></td>
-<td style="text-align:right">2</td>
-<td>同时排空的代数上限</td>
-</tr>
-<tr>
-<td><code>draining_overflow</code></td>
-<td style="text-align:right"><code>reject</code></td>
-<td>达到上限时拒绝重载</td>
-</tr>
-</tbody>
-</table></div>
-<p><a href="../../../docs/ops/resources/">Worker 进程配置与验证</a>给出绑核、降权和资源上限的配置示例。Linux 的特权进程由 master 担任，负责绑定监听、加载 TLS 材料、打开日志、换代和补拉。worker 在创建线程和进入模块 <code>start</code> 前应用进程配置。配置未启用时沿用原有行为。二进制热升级前应核对新配置中的 <code>worker_identity</code>，确保降权后的 worker 仍有权读取静态文件和连接 FastCGI 等上游的 Unix 套接字。</p>
-<h3 id="用-include-拆分配置">用 include 拆分配置</h3>
+    <nav class="m-crumb" aria-label="当前位置"><a href="../../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/index.html">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../../docs/config/index.html">配置参考</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>配置层级与 include</span></nav>
+    <details class="m-sections"><summary>本章目录</summary><a href="../../../docs/config/index.html">主配置与监听文件</a><a href="../../../docs/config/include/index.html" aria-current="page">配置层级与 include</a><a href="../../../docs/config/plans/index.html">选择构建计划</a><a href="../../../docs/config/maia/index.html">主配置 maia.toml</a><a href="../../../docs/config/http/index.html">HTTP 监听示例</a><a href="../../../docs/config/https/index.html">HTTPS 站点示例</a><a href="../../../docs/config/stream/index.html">Stream 示例</a><a href="../../../docs/config/acme/index.html">ACME 示例</a></details>
+    <article data-page="config" class="m-prose"><h1>配置层级与 include</h1><details class="m-page-nav"><summary>本页目录</summary><nav aria-label="本页导航"><a href="#用-include-拆分配置">用 include 拆分配置</a><a href="#展开顺序与合并规则">展开顺序与合并规则</a><a href="#路径与通配符">路径与通配符</a><a href="#加载限制">加载限制</a><a href="#检查与重载">检查与重载</a></nav></details><h2 id="用-include-拆分配置">用 include 拆分配置</h2>
 <p>在运行配置的任意表中写 <code>include</code>，Core 会把子文件的根表合入<strong>写下这行的表</strong>。可用于文件顶层、普通表、内联表和表数组中的单个元素。每个文件都要能独立解析为 TOML。子文件中只写当前位置需要的字段，省去外层表名。</p>
-<p>以<a href="../../../docs/config/maia/">主配置</a>中的 <code>/health</code> 为例，8080 监听导入 <a href="../../../docs/config/http/">listeners/http.toml</a>。下面只列出相关设置。</p>
+<p>以<a href="../../../docs/config/maia/index.html">主配置</a>中的 <code>/health</code> 为例，8080 监听导入 <a href="../../../docs/config/http/index.html">listeners/http.toml</a>。下面只列出相关设置。</p>
 <pre data-lang="toml"><code><span class="hljs-comment"># examples/maia.toml</span>
 <span class="hljs-section">[[modules.http.listeners]]</span>
 <span class="hljs-attr">address</span> = <span class="hljs-string">&quot;127.0.0.1:8080&quot;</span>
@@ -158,24 +94,31 @@
 <span class="hljs-attr">path</span> = <span class="hljs-string">&quot;/health&quot;</span>
 <span class="hljs-attr">body</span> = <span class="hljs-string">&quot;ok\n&quot;</span>
 <span class="hljs-attr">headers</span> = { <span class="hljs-string">&quot;Content-Type&quot;</span> = <span class="hljs-string">&quot;text/plain; charset=utf-8&quot;</span> }</code></pre>
-<p>展开后，<code>/health</code> 属于 <code>[[modules.http.listeners.routes]]</code>，只对 8080 生效。启用 <code>OPTIONAL TLS</code> 后，8443 监听导入 <a href="../../../docs/config/https/">listeners/https.toml</a>。其中的 <code>[[sites.routes]]</code> 属于这个监听下的 <a href="../../../docs/http/sites/#按监听配置独立路由"><code>localhost</code> 站点</a>。</p>
+<p>展开后，<code>/health</code> 属于 <code>[[modules.http.listeners.routes]]</code>，只对 8080 生效。启用 <code>OPTIONAL TLS</code> 后，8443 监听导入 <a href="../../../docs/config/https/index.html">listeners/https.toml</a>。其中的 <code>[[sites.routes]]</code> 属于这个监听下的 <a href="../../../docs/http/sites/index.html#按监听配置独立路由"><code>localhost</code> 站点</a>。</p>
+<h3 id="展开顺序与合并规则">展开顺序与合并规则</h3>
 <ul>
 <li><code>include</code> 是保留键。同一文件的同一张表只写一次。模块实例不能命名为 <code>include</code>。可用单个路径或非空路径数组，例如 <code>include = [&quot;base.toml&quot;, &quot;routes/*.toml&quot;]</code>。Core 按列表顺序逐项展开，先处理完当前文件的所有嵌套引用。</li>
 <li><strong>同名表递归合并，同名数组按书写顺序拼接</strong>，包括表数组。上例若在主配置的 <code>include = &quot;listeners/http.toml&quot;</code> 后再写 <code>[[modules.http.listeners.routes]]</code>，本地路由排在导入的路由之后。标量重复或类型冲突会报错，不允许用后一个文件覆盖前一个文件的值。</li>
+</ul>
+<h3 id="路径与通配符">路径与通配符</h3>
+<ul>
 <li>支持绝对路径。相对路径从<strong>写下该条 <code>include</code> 的文件所在目录</strong>解析。PID、证书和静态目录等资源路径仍按各自原有规则处理。</li>
 <li>通配符只用于文件名，<code>*</code> 匹配零个或多个字符，<code>?</code> 匹配单个字符。匹配区分大小写，不递归扫描子目录。每个模式的结果按文件名排序。没有匹配项或匹配到无法用 UTF-8 表示的文件名时，整次加载失败。</li>
-<li>一次加载最多引入 1024 个文件，最多嵌套 32 层，两项均不含入口。入口和子文件总计不超过 8 MiB。重复引用按次数计入文件数和字节数。展开后的 TOML 嵌套深度最多 64 层。<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/ipc.rs">控制协议</a>另限制模块配置值的深度为 32 层，完整 <code>Init</code> 帧不超过 256 KiB。</li>
 </ul>
+<h3 id="加载限制">加载限制</h3>
+<p>一次加载最多引入 1024 个文件，最多嵌套 32 层，两项均不含入口。入口和子文件总计不超过 8 MiB。重复引用按次数计入文件数和字节数。展开后的 TOML 嵌套深度最多 64 层。<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/src/ipc.rs">控制协议</a>另限制模块配置值的深度为 32 层，完整 <code>Init</code> 帧不超过 256 KiB。</p>
+<h3 id="检查与重载">检查与重载</h3>
 <p><code>check</code>、启动和两种重载都会读取整套配置。主文件和子文件都必须是普通文件，不能用作 PID 文件或日志输出。<code>check</code> 不打开这些输出文件。master 在启动时检查 PID 文件和日志的实际文件身份，准备新代时检查候选日志输出。worker 只接收展开后的快照。修改子文件后，先对<strong>入口文件</strong>执行 <code>check -c</code>，再发送 <code>-s reload-if-changed</code>。文件缺失、循环引用或校验失败会拒绝重载，原有进程继续服务。</p>
 <p>每次加载只解析一次入口所在目录。每个导入路径也会在读取文件或列出匹配项之前解析所在目录。若文件本身是软链接，其相对引用从链接所在目录解析。需要整套配置同时切换时，将文件放在同一版本目录，使用相对引用，原子切换入口目录软链接后执行 <code>reload</code>。逐个修改文件时，不保证所有文件来自同一版本。</p>
+<p><span id="配置与换代"></span>进程参数和默认值见<a href="../../../docs/config/maia/index.html#1-%E8%BF%9B%E7%A8%8B%E4%B8%8E-worker">主配置 maia.toml</a>。换代过程和失败处理见<a href="../../../docs/ops/reload/index.html">配置重载与回滚</a>。</p>
 </article>
     <div class="m-source">原文　<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/README.md">README.md</a></div><nav class="m-next" aria-label="上一篇和下一篇">
-    <a href="../../../docs/config/"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>主配置与监听文件</a>
-    <a href="../../../docs/config/plans/">选择构建计划<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
+    <a href="../../../docs/config/index.html"><svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg>主配置与监听文件</a>
+    <a href="../../../docs/config/plans/index.html">选择构建计划<svg class="m-ico" aria-hidden="true"><use href="#mm-arrow"/></svg></a></nav>
   </div>
-  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#配置与换代">配置与换代</a><a href="#用-include-拆分配置">用 include 拆分配置</a></nav>
+  <nav class="m-aside" aria-label="本页导航"><h3>本页内容</h3><a href="#用-include-拆分配置">用 include 拆分配置</a><a href="#展开顺序与合并规则">展开顺序与合并规则</a><a href="#路径与通配符">路径与通配符</a><a href="#加载限制">加载限制</a><a href="#检查与重载">检查与重载</a></nav>
 </div></main>
-<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/">MITNC-1.0</a></span>
+<footer class="m-shell m-foot"><span><img alt="" src="../../../docs/_static/maia.svg" width="36" height="36">AEG Maia · <a href="../../../docs/license/index.html">MITNC-1.0</a></span>
 <a href="#top">返回顶部 <svg class="m-ico" aria-hidden="true"><use href="#mm-up"/></svg></a></footer>
 </div>
 </body>

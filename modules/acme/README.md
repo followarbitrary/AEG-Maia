@@ -62,7 +62,41 @@ private_key = "provider://acme/api"
 
 [ACME 模块清单](module.toml) 使用同一个 Cargo 包中的 [`register_http`](src/http01.rs) 入口。它先通过 `HttpModule::with_early_handler` 注入验证处理器并注册 HTTP，再注册 ACME。[构建计划](../../builds/acme.toml) 只需引用这份清单，无需另列 HTTP 模块，也无需在运行配置中添加 `phase_modules`、验证路由或新监听。
 
-自定义 Rust 装配可直接调用 `maia_module_acme::register_http`。若已有自己的 HTTP 接入层，可设置 `default-features = false` 去掉对 Maia HTTP 的依赖，调用 `maia_module_acme::register` 单独注册证书提供方，并在自己的处理器中调用 `maia_module_acme::http_01`。
+### 自定义 HTTP-01 接入
+
+每个应用从前三个注册入口中选一个。只有 `register_http` 需要默认的 `http` 特性。若使用自己的 HTTP 接入层，可在依赖 `maia-module-acme` 时设置 `default-features = false`，由自己的处理器调用 `http_01`。
+
+| 接口 | 参数 | 行为 |
+| --- | --- | --- |
+| `maia_module_acme::register_http` | `&mut Registry` | 注册 Maia HTTP 和 ACME，安装挑战处理器，并检查每个域名能否通过明文 HTTP/1 监听的 Host 与站点选择。 |
+| `maia_module_acme::register` | `&mut Registry` | 只注册证书提供方。适用于入口已有独立校验的应用，ACME 不会额外检查明文监听。 |
+| `maia_module_acme::register_with_http01` | `&mut Registry, Http01Check` | 注册证书提供方和自定义配置检查。配置了 ACME 时，Core 在规划共享区时调用检查函数，出错会拒绝该配置。 |
+| `maia_module_acme::http_01` | `&Arc<SharedMemory>, &str, &str` | 传入 Worker 共享映射、去掉端口的 DNS 主机名和原始 token，返回 `Result<Option<String>, String>`。 |
+
+[`Http01Check`](src/lib.rs) 的类型是 `fn(&Config, &[String]) -> Result<(), String>`。第二个参数汇集所有证书规范化后的域名。回调应检查本地入口配置，返回 `Err` 时指出未覆盖的域名。该检查无法确认公网可达性。
+
+下面的例子适用于已自行注册 Maia HTTP 并安装挑战处理器的应用。它复用 [Maia HTTP 的入口检查](src/http01.rs)。使用其他 HTTP 实现时，把 `check_hosts` 中的逻辑换成对该实现监听和域名规则的检查。
+
+```rust
+use aeg_maia::{config::Config, module::Registry};
+use maia_module_acme::{Http01Check, register_with_http01};
+use maia_module_http::HttpConfig;
+
+fn check_hosts(config: &Config, domains: &[String]) -> Result<(), String> {
+    let http = HttpConfig::parse(config.modules.get("http"))?;
+    http.validate_cleartext_hosts("v1", domains)
+        .map_err(|err| format!("HTTP-01: {err}"))
+}
+
+pub fn register_provider(registry: &mut Registry) -> Result<(), String> {
+    let check: Http01Check = check_hosts;
+    register_with_http01(registry, check)
+}
+```
+
+运行时，在重写、代理和缓存之前识别明文 GET 请求 `/.well-known/acme-challenge/<token>`。将原始 URI 去掉该前缀后的内容直接交给 [`http_01(&ctx.shared, host, token)`](src/challenge.rs)，其中 `ctx` 是 `WorkerContext`。不要对 token 做 URL 解码。token 长度为 22 至 256 字节，仅允许 ASCII 字母、数字、`-` 和 `_`。按内置处理器的约定，`Ok(Some(proof))` 返回 200 和原样的验证正文，`Ok(None)` 返回 404，读取共享状态失败返回 503。验证响应均设置 `Cache-Control: no-store`。
+
+### 跨 Worker 签发与证书生效
 
 下面以签发和验证落在不同 Worker 的情况为例。首次签发和续期走同一条发布路径。
 

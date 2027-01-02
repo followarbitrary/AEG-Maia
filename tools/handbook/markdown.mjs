@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { posix as path } from 'node:path';
 import MarkdownIt from 'markdown-it';
-import Slugger from 'github-slugger';
+import Slugger, { slug } from 'github-slugger';
 import hljs from 'highlight.js/lib/common';
 import { renderMermaidSVG } from 'beautiful-mermaid';
 import { archived } from './content.mjs';
@@ -11,6 +11,63 @@ export const escape = md.utils.escapeHtml;
 export const digest = value => createHash('sha256').update(value).digest('hex').slice(0, 12);
 export const repository = 'https://github.com/followarbitrary/AEG-Maia/';
 const plain = token => (token.children ?? []).map(t => t.content).join('').trim();
+
+// A table row with an id also becomes a directly searchable reference entry.
+function linkRow(page, row, token, id, scope) {
+  if (page.anchors.has(id)) throw new Error(page.source + ': duplicate reference ' + id);
+  row.attrSet('id', id);
+  page.anchors.add(id);
+  const link = new token.constructor('link_open', 'a', 1);
+  link.attrSet('href', '#' + id);
+  link.attrSet('title', id);
+  if (scope) link.attrSet('data-scope', scope);
+  token.children = [link, ...token.children, new token.constructor('link_close', 'a', -1)];
+}
+
+// Use Type.field and Type::method to distinguish fields from their setters.
+function apiAnchors(tokens, page) {
+  let table, columns;
+  for (const [i, token] of tokens.entries()) {
+    if (token.type === 'table_open') {
+      table = token;
+      columns = 0;
+    }
+    if (token.type === 'th_open') columns++;
+    // Only the signature / type / contract tables use the stacked reference layout.
+    if (columns !== 3 || token.type !== 'tr_open' || tokens[i + 1]?.type !== 'td_open') continue;
+    const cell = tokens[i + 2];
+    if (cell.children?.length !== 1 || cell.children[0].type !== 'code_inline') continue;
+    const key = plain(cell);
+    const method = key.match(/^(\w+::\w+)(?:<\w+>)?\((?!.*\)\.).*\)$/)?.[1];
+    const id = method ?? key.match(/^(?:[A-Z]\w*\.\w+|\w+::\w+)$/)?.[0];
+    if (!id) continue;
+    table.attrSet('class', 'm-methods');
+    if (!method) token.attrSet('class', 'm-member');
+    linkRow(page, token, cell, id);
+  }
+}
+
+// Every table in a configuration reference belongs to the TOML path
+// in its h3. Keep identically named keys in different scopes addressable.
+function settingsAnchors(tokens, page) {
+  let scope, row;
+  // Preserve links to the former heading named after each example file.
+  page.anchors.add(slug(page.source));
+  for (const [i, token] of tokens.entries()) {
+    if (token.type === 'heading_open') {
+      scope = token.tag === 'h3' ? tokens[i + 1].children[0].content : null;
+    }
+    if (token.type === 'tr_open') row = token;
+    if (token.type !== 'inline' || tokens[i - 1]?.type !== 'td_open') continue;
+    if (!plain(token)) throw new Error(`Missing configuration detail under ${scope}`);
+    if (row.attrGet('id')) continue;
+    const key = plain(token);
+    if (!scope || !/^[a-z][\w.]*$/.test(scope) || !/^[a-z]\w*$/.test(key)) {
+      throw new Error(`Invalid configuration path: ${scope}.${key}`);
+    }
+    linkRow(page, row, token, scope + '.' + key, scope);
+  }
+}
 
 // Raw HTML stays disabled, even for local Markdown. Preserve the small set of
 // legacy anchor tags used by the guides, without enabling arbitrary attributes.
@@ -39,12 +96,15 @@ function parse(page) {
       });
     }
   }
+  if (page.settings) settingsAnchors(tokens, page);
+  if (page.methods) apiAnchors(tokens, page);
   return tokens;
 }
 
 const renderText = md.renderer.rules.text;
 md.renderer.rules.text = (...args) => renderText(...args).replace(/&lt;br\s*\/?&gt;/gi, '<br>');
-md.renderer.rules.table_open = () => '<div class="m-table"><table>\n';
+md.renderer.rules.table_open = (tokens, idx) => tokens[idx].attrGet('class') === 'm-methods'
+  ? '<div class="m-table m-methods"><table>\n' : '<div class="m-table"><table>\n';
 md.renderer.rules.table_close = () => '</table></div>\n';
 md.renderer.rules.fence = (tokens, idx, options, env) => {
   const { info, content } = tokens[idx];
@@ -66,7 +126,11 @@ md.renderer.rules.fence = (tokens, idx, options, env) => {
   const syntax = lang === 'toml' ? 'ini' : lang;
   const code = hljs.getLanguage(syntax) && syntax !== 'text'
     ? hljs.highlight(source, { language: syntax, ignoreIllegals: true }).value : escape(source);
-  return `<pre data-lang="${escape(lang)}"><code>${code}</code></pre>\n`;
+  const block = `<pre data-lang="${escape(lang)}"><code>${code}</code></pre>\n`;
+  if (env.page.settings && info === 'toml source') {
+    return `<details class="m-example" id="${slug(env.page.source)}"><summary>查看完整示例 <code>${escape(env.page.source)}</code></summary>${block}</details>\n`;
+  }
+  return block;
 };
 
 function locate(pages) {
@@ -107,7 +171,7 @@ export function compile(pages, files) {
   const index = [];
   for (const page of pages) {
     const env = { page, files };
-    let section, os;
+    let section, os, row;
     const blocks = [];
     const tokens = page.tokens;
     const newSection = (title, anchor) => {
@@ -118,6 +182,12 @@ export function compile(pages, files) {
     newSection(page.chapter.title, '');
     const explicit = new Set(page.headings.map(h => h.id));
     for (const [i, token] of tokens.entries()) {
+      if (token.type === 'tr_open' && token.attrGet('id')) {
+        const path = token.attrGet('id');
+        row = { title: page.title, heading: path, url: page.url + '#' + path, text: '' };
+        index.push(row);
+      }
+      if (token.type === 'tr_close') row = null;
       if (token.type === 'heading_open') {
         const heading = plain(tokens[i + 1]);
         if (token.tag === 'h2') {
@@ -136,10 +206,10 @@ export function compile(pages, files) {
           if (child.type === 'link_open') child.attrSet('href', resolve(child.attrGet('href'), page));
           if (child.type === 'image') throw new Error(`Register image in public assets: ${child.attrGet('src')}`);
         }
-        section.text += ' ' + plain(token);
+        (row ?? section).text += ' ' + plain(token);
         blocks.push(md.renderer.renderInline(token.children, md.options, env));
       } else {
-        if (token.type === 'fence' && token.info !== 'mermaid') section.text += ' ' + token.content;
+        if (token.type === 'fence' && !['mermaid','toml source'].includes(token.info)) section.text += ' ' + token.content;
         const rule = md.renderer.rules[token.type];
         blocks.push(rule ? rule(tokens, i, md.options, env, md.renderer) : md.renderer.renderToken(tokens, i, md.options));
       }

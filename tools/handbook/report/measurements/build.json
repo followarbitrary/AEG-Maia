@@ -1,5 +1,5 @@
 {
-  "commit": "4cab15639c7e6a7db146ab43ececf146ae574275",
+  "commit": "1150717548ff06abc2b9a8e07b1f649b528850c4",
   "version": "0.1.0",
   "date": "2027-01-02",
   "target": "aarch64-unknown-linux-musl",
@@ -11,5 +11,5 @@
   "plan": "builds/http-only.toml",
   "udp": "tools/udp_sessions.rs",
   "network": "loopback",
-  "manifest_sha256": "e0e2b16e9972789b08e2cbbee291268abec8401a71222d9a376c5d514c6fe173"
+  "manifest_sha256": "4044061a6742088816223c10eb5f13aed36a4abb36afcf11d62145946e7b244c"
 }

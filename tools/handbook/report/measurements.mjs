@@ -3,8 +3,8 @@ import { readFile } from 'node:fs/promises';
 
 // Pin the measurement identity outside the files it authenticates. Replacing a
 // batch requires an explicit review of the workload, the commit and this pin.
-export const measuredRevision = '4cab15639c7e6a7db146ab43ececf146ae574275';
-const metadataDigest = 'bdc7c10fb56e3ad43137205b0482351dd0fadd9515098b88efd54a488418842b';
+export const measuredRevision = '1150717548ff06abc2b9a8e07b1f649b528850c4';
+const metadataDigest = '743ea66517f8ba060845ea02089b8b45813b2104f056467f7773e86fed52aaf6';
 const files = ['http.jsonl', 'static.jsonl', 'udp.txt', 'assembled-Cargo.lock', 'SHA256SUMS'];
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
@@ -22,6 +22,7 @@ export function httpCase(rows, mode, size) {
   check(samples.length === 7, mode + ' sample count');
   let within = 0;
   let success = 0;
+  let retransmits = 0;
   for (const [i, row] of samples.entries()) {
     const name = `${mode} round ${i + 1}`;
     check(row.run === i + 1 && row.workers === 1 && row.ms === 2000 &&
@@ -29,6 +30,8 @@ export function httpCase(rows, mode, size) {
       row.rtt_ms === 0 && row.loss_pct === 0 && row.client_procs === 2 &&
       row.origin_procs === (file ? null : 2) && row.body_bytes === size &&
       row.static_bytes === (file ? size : undefined) && !row.pipeline && !row.upload_bytes &&
+      row.cpu_affinity === undefined &&
+      (multiplexed || (row.h1_parser === (file ? 'stdlib' : 'auto') && row.h1_head_bytes === 40)) &&
       row.pool === (mode === 'h1' ? 1024 : null) &&
       row.connections === (multiplexed ? 4 : concurrency) &&
       row.streams === (multiplexed ? 32 : 1) &&
@@ -37,16 +40,20 @@ export function httpCase(rows, mode, size) {
       row.ok === row.within + row.drain_ok && row.ok === row.started_within &&
       row.within > 0 && row.rps === row.within / 2 &&
       row.error === '' && row.errors === 0 && row.errors_within === 0 &&
+      row.error_counts && Object.keys(row.error_counts).length === 0 &&
       row.drain_errors === 0 && !row.failure, name + ' completions');
     const percentiles = [row.p50_us, row.p95_us, row.p99_us, row.p999_us, row.max_us];
     check(percentiles.every((n, j) => Number.isFinite(n) && n > 0 &&
       (!j || n >= percentiles[j - 1])), name + ' latency');
+    check(Number.isSafeInteger(row.TcpRetransSegs) && row.TcpRetransSegs >= 0,
+      name + ' TCP counters');
     within += row.within;
     success += row.ok;
+    retransmits += row.TcpRetransSegs;
   }
   // Client timestamps have nanosecond precision, expressed in microseconds.
   const ms = field => samples.map(row => Math.round(row[field] * 1000) / 1_000_000);
-  return { series: [samples.map(r => r.rps), ms('p99_us'), ms('p999_us')], within, success, errors: 0 };
+  return { series: [samples.map(r => r.rps), ms('p99_us'), ms('p999_us')], within, success, retransmits, errors: 0 };
 }
 
 export function udpCase(text) {
@@ -56,10 +63,12 @@ export function udpCase(text) {
   const first = lines[0];
   const last = lines.at(-1);
   check(first.flows === '10000' && first.reloads === '12' && first.window === '64' &&
-    first.queues === '8' && first.persistent_clients === 'true', 'UDP workload');
+    first.queues === '8' && first.persistent_clients === 'true' &&
+    first.diagnostics === 'true' && first.timeline === 'false' && first.nofile === '131072',
+    'UDP workload');
   check(last.stable_sources === '10000' && last.stable_backends === '10000' &&
     last.new_backend === 'ok' && last.errors === '0', 'UDP continuity');
-  const counters = ['drops', 'losses', 'duplicates', 'stop_timeouts', 'InErrors',
+  const counters = ['drops', 'losses', 'duplicates', 'pending_releases', 'stop_timeouts', 'InErrors',
     'RcvbufErrors', 'SndbufErrors', 'MemErrors', 'partition_repairs', 'registry_reconnects'];
   check(counters.every(key => lines.some(row => key in row) &&
     lines.every(row => !(key in row) || row[key] === '0')), 'UDP counters');
@@ -74,8 +83,10 @@ export function udpCase(text) {
       +checks[i].verified_generation === i + 1 && checks[i].registered === '10000' &&
       checks[i].partitions === '8/8', 'UDP generation ' + (i + 1));
   }
-  check(checks[13].verified_generation === '13' && checks[13].registered === '10001',
-    'UDP new session');
+  const fresh = lines.filter(row => row.phase === 'new_backend');
+  check(checks[13].verified_generation === '13' && checks[13].registered === '10001' &&
+    checks[13].partitions === '8/8' && fresh.length === 1 && fresh[0].round === '27' &&
+    fresh[0].replies === '1' && fresh[0].windows === '1', 'UDP new session');
   for (const [i, sweep] of reloads.entries()) {
     check(+sweep.round === 2 * i + 3 && +after[i].round === 2 * i + 4 &&
       [sweep, after[i]].every(row => row.replies === '10000' && row.windows === '157') &&
@@ -85,9 +96,12 @@ export function udpCase(text) {
     check(Number.isSafeInteger(+row[field]) && +row[field] > 0, 'UDP ' + field);
     return +row[field] / 1000;
   });
+  const handoff = ms(generations.slice(1), 'ready_and_retired_us');
+  const sweeps = ms(reloads, 'elapsed_us');
+  check(sweeps.every((duration, i) => duration > handoff[i]), 'UDP sweep coverage');
   return {
-    series: [ms(generations.slice(1), 'ready_and_retired_us'),
-      ms(reloads, 'window_p50_us'), ms(reloads, 'window_p99_us')],
+    series: [handoff, ms(reloads, 'window_p50_us'), ms(reloads, 'window_p99_us')],
+    sweeps,
     stable: +last.stable_sources, errors: +last.errors,
   };
 }
@@ -110,6 +124,9 @@ export async function readMeasurements(read = readFile) {
   const http = lines(raw[0]);
   const statics = lines(raw[1]);
   check(http.length === 28 && statics.length === 7, 'HTTP sample count');
+  const order = ['inline', 'h2', 'off', 'h1', 'h1', 'off', 'h2', 'inline'];
+  check(http.every((row, i) => row.mode === order[i % order.length] && row.run === 1 + Math.floor(i / 4)),
+    'HTTP alternating rounds');
   return {
     build: { commit, version, date },
     cases: {

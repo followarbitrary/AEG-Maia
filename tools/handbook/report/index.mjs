@@ -13,35 +13,40 @@ const scenarios = {
   files: ['静态文件', 'HTTP/1.1 静态文件', '16 个长连接 · 4 KiB 热文件',
     '通过明文 HTTP/1.1 反复请求同一份已预热的 /bench 文件。客户端使用标准库解析响应并校验全部 4,096 字节。此场景未请求手册首页。'],
   udp: ['UDP 重载', '普通 UDP 连续重载', '10,000 个持久会话 · 每批最多 64 个会话',
-    '使用 Core 的 udp_sessions 验证普通 UDP 会话交接。起始 4 个 worker，随后按 2、3 交替配置。重载时每轮遍历所有会话一次，分成 157 个窗口，最后一个窗口含 16 个会话。'],
+    '使用 Core 的 udp_sessions 测试代理验证普通 UDP 会话交接，未测量 Stream 转发性能。初始 4 个 worker，随后按 2、3 交替配置。驱动在监测重载状态的同时遍历所有会话。'],
 };
 
-const environment = 'Apple M3 Pro 上的 Linux ARM64 虚拟机，4 vCPU、4 GiB 内存。仅通过同机回环测试，未注入延迟或丢包。';
-const httpMethod = 'HTTP 使用 1 个 worker，关闭访问日志。客户端闭环发压，每路预热 400 ms，每轮计时 2 秒。';
-const reloadMethod = '从发出重载命令计时，直到新一代 worker 就绪、旧一代全部退出。不含冷启动。';
-const windowMethod = '每轮遍历 10,000 个会话，统计 157 个窗口的完成时间。每个窗口最多收发 64 个会话的报文。';
+const environment = 'Apple M3 Pro 上的 Linux ARM64 虚拟机，4 vCPU、4 GiB 内存。客户端和服务端共用虚拟机，未绑核。仅通过同机回环测试，未注入延迟或丢包。';
+const httpMethod = 'HTTP 使用 1 个 worker，关闭访问日志。客户端闭环发压，每路预热至少 400 ms，每轮计时 2 秒。建连和握手在计时前完成。';
+const reloadMethod = '从发出重载命令计至驱动确认新一代就绪、旧一代退出。驱动每隔 2 ms 查询状态，耗时包含轮询等待，排除冷启动。';
+const windowMethod = '每轮统计 157 个窗口的整批收发耗时，前 156 批各 64 个会话，最后一批 16 个。每轮遍历均延续到重载完成后。';
+const msPrecision = { minimumFractionDigits: 3, maximumFractionDigits: 3 };
 const httpMetrics = ['吞吐量', 'P99', 'P99.9'];
 const udpMetrics = ['重载耗时', '窗口 P50', '窗口 P99'];
 
-function median(values) {
+export function median(values) {
   const sorted = values.toSorted((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  if (sorted.length % 2) return sorted[mid];
+  // Only UDP has an even sample count. Average integer microseconds so
+  // half-microsecond ties survive rounding to three decimal places in ms.
+  return (Math.round(sorted[mid - 1] * 1000) + Math.round(sorted[mid] * 1000)) / 2000;
 }
 
 function metricTable(udp, title, index, values) {
   const label = (udp ? udpMetrics : httpMetrics)[index];
   const unit = udp || index > 0 ? 'ms' : '请求/秒';
-  const precision = unit === 'ms' ? { minimumFractionDigits: 3, maximumFractionDigits: 3 } : { maximumFractionDigits: 1 };
+  const precision = unit === 'ms' ? msPrecision : { maximumFractionDigits: 1 };
   const format = n => n.toLocaleString('zh-CN', precision);
+  const range = `${values.length} 轮范围为 ${format(Math.min(...values))}–${format(Math.max(...values))} ${unit}。`;
   const method = udp ? (index === 0 ? reloadMethod : windowMethod)
-    : index === 0 ? '同机回环，预热 400 毫秒。每轮吞吐量按 2 秒计时窗口内成功完成的请求数计算。'
-    : `从客户端发出请求到完成响应校验，包含收尾请求。先算每轮的 ${label}，再取 7 轮中位数。`;
+    : index === 0 ? '每路预热至少 400 ms。吞吐量按 2 秒计时窗口内成功完成的请求数计算。'
+    : `从客户端发起请求计至完成响应校验，包含收尾请求。先算每轮的 ${label}，再取 7 轮中位数。`;
   const rows = values.map((v, i) =>
     `<tr><td>第 ${i + 1} 轮</td><td data-value="${v}">${format(v)}</td></tr>`);
   return `<details name="report-metric" class="r-data" data-unit="${unit}">
     <summary>${label}</summary>
-    <div class="r-method">${method}</div>
+    <div class="r-method">${range}${method}</div>
     <table>
       <caption>${title} · ${measuredRevision.slice(0, 7)}</caption>
       <thead><tr><th>${udp ? '重载' : '测试'}轮次</th><th>${label}（${unit}）</th></tr></thead>
@@ -55,18 +60,21 @@ function scenarioTable(key, data) {
   const [, title, meta, method] = scenarios[key];
   const udp = key === 'udp';
   const summary = udp
-    ? `连续重载后，${data.stable.toLocaleString('zh-CN')} 个会话的源端口和后端均保持不变，新会话已接入新后端，错误 ${data.errors} 次。`
-    : `7 轮计时内完成 ${data.within.toLocaleString('zh-CN')} 次请求，含收尾共校验 ${data.success.toLocaleString('zh-CN')} 次，错误 ${data.errors} 次。`;
+    ? `连续重载后，${data.stable.toLocaleString('zh-CN')} 个会话的源 IP、源端口和后端均保持不变，新会话已接入新后端，错误 ${data.errors} 次。`
+    : `7 轮计时内完成 ${data.within.toLocaleString('zh-CN')} 次请求，含收尾共校验 ${data.success.toLocaleString('zh-CN')} 次，错误 ${data.errors} 次。` +
+      (data.retransmits ? `采样期间，容器网络命名空间的 TCP 重传段计数增加 ${data.retransmits}。` : '');
   const source = udp ? 'udp.txt' : key === 'files' ? 'static.jsonl' : 'http.jsonl';
   const tools = udp ? 'tools/udp_sessions.rs' : 'builds/http-only.toml · tools/http-load/run.py';
-  const protocol = udp ? reloadMethod + '窗口延迟按整批回包计时。' : httpMethod;
+  const protocol = udp
+    ? `${reloadMethod}重载耗时不能用来推算服务中断时长。完整遍历耗时中位数为 ${median(data.sweeps).toLocaleString('zh-CN', msPrecision)} ms。${windowMethod}`
+    : httpMethod;
   return `<details name="report-scene" class="r-scene" data-scene="${key}">
     <summary>${title}</summary>
     <div class="r-meta">Linux ARM64 · ${udp ? '' : '单 worker · '}${meta}</div>
     <div class="r-summary">${summary}</div>
     ${data.series.map((values, i) => metricTable(udp, title, i, values)).join('\n')}
     <details class="r-origin"><summary>测试条件与数据来源</summary>
-      <div>${environment}${protocol}${method}结果仅适用于本次短时测试。
+      <div>${environment}${method}${protocol}结果仅适用于本次短时测试。
         <code>AEG Maia · ${measuredRevision}</code>
         <code>${tools}</code>
         <code>tools/handbook/report/measurements/${source}</code>

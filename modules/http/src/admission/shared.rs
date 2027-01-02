@@ -971,10 +971,8 @@ mod layout_tests {
         };
         let budget = 1 << 20;
         let layout = region(&c, budget).unwrap();
-        assert_eq!(
-            layout.bytes,
-            if cfg!(windows) { 56 } else { 48 } + 72 * 8192
-        );
+        // The IP hash seed lives in the zone header on every platform.
+        assert_eq!(layout.bytes, 48 + 72 * 8192);
         c.version = "v2".into();
         c.max_connections = 8192 - c.max_concurrent_streams as usize;
         assert_eq!(region(&c, budget).unwrap(), layout);

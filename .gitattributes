@@ -3,3 +3,4 @@
 /assets/maia.svg text eol=lf
 /assets/maia.ico binary
 /tools/handbook/** text eol=lf
+/tools/stream-load/** text eol=lf

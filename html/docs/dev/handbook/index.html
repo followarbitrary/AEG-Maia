@@ -9,7 +9,7 @@
 <link rel="icon" href="../../../docs/_static/maia.svg" type="image/svg+xml">
 <link rel="stylesheet" href="../../../docs/_static/site.css?v=d8ecd41329eb">
 
-<script defer src="../../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../../docs/_static/search.js?v=47acb7c71c43"></script>
+<script defer src="../../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../../docs/_static/search.js?v=aba7c03893f5"></script>
 
 </head>
 <body id="top">
@@ -96,8 +96,8 @@ npm --prefix tools/handbook run check</code></pre>
 <p><a href="../../../docs/core/quic-api/index.html">QUIC 应用</a>、<a href="../../../docs/core/ipc-api/index.html">控制消息</a>、<a href="../../../docs/core/status-api/index.html">进程状态</a>和 <a href="../../../docs/http/rust-api/index.html">HTTP 接口</a>等页面启用 <code>methods: true</code> 后，接口表使用三列。首列仅放一个行内代码标识符，如 <code>Application::poll</code>、<code>Packet::encode(&amp;self)</code> 或 <code>RuntimeStatus.workers</code>。每页的限定名称必须唯一。搜索短名称或限定名称均可定位到表格行。正文有右侧目录的页面会自动生成可在窄屏展开的本页目录。</p>
 <p>页面下方的“原文”指向仓库 <code>master</code> 上的源文件。手册测试会检查本地路径，发布前仍应核对新文件是否已纳入提交。可在仓库根目录执行 <code>git status --short --untracked-files=all</code>，检查 Markdown、配置说明、生成器和 <code>html/</code>。待对应源文件进入 <code>master</code> 后再对外发布静态目录，避免读者访问尚未发布的原文。部署包只需包含静态产物，仓库原文不依赖 HTTP 服务转发。</p>
 <h2 id="更新实测数据">更新实测数据</h2>
-<p>第九章只发布与当前程序构建一致的一次实测。受测构建的完整提交号、版本、环境和原始记录保存在 <code>tools/handbook/report/measurements/</code>。页面只使用通过校验的数值。代码或依赖变更后请重新生成页面。未完成复测时，报告页显示“当前版本尚无实测数据”。文档、导航和样式的修改不会改变程序构建身份。</p>
-<p>维护者在受测提交的干净源码中计算程序输入摘要，连同完整提交号写入 <code>tools/handbook/program.json</code>。摘要覆盖 Rust 源文件、构建清单、依赖锁文件、构建计划和负载工具，排除独立测试目录及文件末尾受条件编译保护的单元测试模块。构建器先核对摘要，再验证提交号和本批记录。请在复测后一起更新原始记录、摘要和 <code>report/measurements.mjs</code> 的版本约束。原始记录不进入 <code>html/</code>。</p>
+<p>第九章只发布与当前程序输入一致的实测数据。HTTP 与 Core UDP 重载、Stream 转发各自保留受测提交号、装配依赖锁、环境和原始记录，详见<a href="https://github.com/followarbitrary/AEG-Maia/blob/master/tools/handbook/report/README.md">性能报告</a>。程序输入变更后请重新生成页面。未完成复测时，报告页显示“当前版本尚无实测数据”。文档、导航和样式的修改不会改变程序构建身份。</p>
+<p>维护者在受测提交的干净源码中计算程序输入摘要，连同基础批次的完整提交号写入 <code>tools/handbook/program.json</code>。摘要覆盖 Rust 源文件、构建清单、依赖锁文件、构建计划、HTTP 与 Core UDP 负载工具，排除独立测试目录及文件末尾受条件编译保护的单元测试模块。Stream 补测使用相同的程序输入摘要，另由 <code>stream.sha256</code> 校验新增的负载工具源码和测量记录。构建器先核对程序输入，再验证两个批次的摘要和记录。请在复测后一起更新原始记录、摘要和 <code>report/measurements.mjs</code> 的版本约束。原始记录不进入 <code>html/</code>。</p>
 <pre data-lang="sh"><code>git rev-parse HEAD
 node --input-type=module -e <span class="hljs-string">&quot;import { inputsDigest } from &#x27;./tools/handbook/revision.mjs&#x27;; console.log(inputsDigest())&quot;</span></code></pre>
 <h2 id="部署示例">部署示例</h2>

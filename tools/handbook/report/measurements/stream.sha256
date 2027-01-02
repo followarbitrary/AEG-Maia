@@ -1,0 +1,6 @@
+b7419d6298b600ae0f3935139ae673ff8b30ded1e83dc3d19ed258aa5b441cc0  stream.jsonl
+415fdc2ab888b4eefb089d81443a05fcb7363c871c49947d8a9dc951daa0b6b1  stream-Cargo.lock
+e21c81259bb06f2f2478b8568a5c85f31676720a25bcb5fb7fe9d2145af201cc  stream-SHA256SUMS
+60fa0aec161f6f91d51c1bb3170cb7eb5908511b0c18ce4793ca1b361338b226  ../../../stream-load/go.mod
+76c6a545672e52a6ccb76cdd954b5df8bededa14a0f6b4fcb26356b340380cd9  ../../../stream-load/main.go
+4df5ab9c11a0a700ce6e3cd7a1f59c3020ed34bf3b51420c902bade6897a63b8  ../../../stream-load/run.py

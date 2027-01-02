@@ -30,6 +30,7 @@
 
 | 想查什么 | 报告与定位 | 数据 |
 |---|---|---|
+| Stream TCP 与 UDP 转发 | [单 worker 回环转发与直连对照](../tools/handbook/report/README.md#stream-转发实测) | [逐轮记录](../tools/handbook/report/measurements/stream.jsonl) · [负载工具](../tools/stream-load/) |
 | 普通 UDP 十万会话连续重载 | [Linux 容量、尾延迟与调度采样](udp/linux-performance.md) | [分档记录和逐代数据](udp/linux-evidence.txt) |
 | 共享内存、分片和 HTTP 锁等待 | [Linux ARM64 微基准和真实请求](benchmarks/shared-memory/README.md) | [六轮进程对照](benchmarks/shared-memory/runs.csv) · [十二轮上游调度](benchmarks/shared-memory/upstream.csv) |
 | bj-02 上的小文件、503 和截止波动 | [静态文件](http-static.md) · [选择速率](http-static.md#http-static-bj-parameters) · [准入与 EOF](http-static.md#http-static-bj-optimized) · [sendfile](http-static.md#http-static-bj-sendfile) | [静态文件各批次](benchmarks/static/) |

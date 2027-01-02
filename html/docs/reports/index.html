@@ -8,9 +8,9 @@
 <link rel="icon" href="../../docs/_static/maia.ico" sizes="any">
 <link rel="icon" href="../../docs/_static/maia.svg" type="image/svg+xml">
 <link rel="stylesheet" href="../../docs/_static/site.css?v=d8ecd41329eb">
-<link rel="stylesheet" href="../../docs/_static/report.css?v=c7e3d1970a2a">
-<script defer src="../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../docs/_static/search.js?v=47acb7c71c43"></script>
-<script defer src="../../docs/_static/report.js?v=4f15614e996f"></script>
+<link rel="stylesheet" href="../../docs/_static/report.css?v=bc9ddb2722a7">
+<script defer src="../../docs/_static/site.js?v=ad02beba13ca" data-search-index="../../docs/_static/search.js?v=aba7c03893f5"></script>
+<script defer src="../../docs/_static/report.js?v=5a7fd5cf5955"></script>
 </head>
 <body id="top">
 <div id="maia-handbook" data-root="../../">
@@ -81,7 +81,10 @@
     <nav class="m-crumb" aria-label="当前位置"><a href="../../">文档首页</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><a href="../../docs/index.html">文档目录</a><svg class="m-ico" aria-hidden="true"><use href="#mm-chevron"/></svg><span>性能报告</span></nav>
 
     <article data-page="reports"><div class="r-title"><h1>性能报告</h1>
-    <div class="r-release"><b>v0.1.0 · 1150717</b><span>2027-01-02 实测</span></div>
+    <div class="r-release">
+      <span>HTTP 与 UDP 重载 <b>v0.1.0 · 1150717</b> 2027-01-02 实测</span>
+      <span>Stream 转发 <b>a044a4e</b> 2027-01-02 实测</span>
+    </div>
   </div>
   <div class="r-interactive" hidden>
     <div class="r-topics" role="group" aria-label="测试场景"><button type="button" data-test="http">HTTP/1.1</button>
@@ -89,7 +92,11 @@
 <button type="button" data-test="h3">HTTP/3</button>
 <button type="button" data-test="proxy">反向代理</button>
 <button type="button" data-test="files">静态文件</button>
-<button type="button" data-test="udp">UDP 重载</button></div>
+<button type="button" data-test="udp">UDP 重载</button>
+<button type="button" data-test="tcp64">TCP 64 B</button>
+<button type="button" data-test="tcp16k">TCP 16 KiB</button>
+<button type="button" data-test="udp64">UDP 64 B</button>
+<button type="button" data-test="udp1200">UDP 1200 B</button></div>
     <div class="r-head">
       <div class="r-heading"><h2></h2><div class="r-meta"></div></div>
       <div class="r-choices" role="group" aria-label="性能指标"></div>
@@ -125,6 +132,7 @@
   <div class="r-tables"><details name="report-scene" class="r-scene" data-scene="http">
     <summary>HTTP/1.1 明文响应</summary>
     <div class="r-meta">Linux ARM64 · 单 worker · 128 个长连接 · 2 B 内联响应</div>
+
     <div class="r-summary">7 轮计时内完成 4,351,446 次请求，含收尾共校验 4,352,342 次，错误 0 次。</div>
     <details name="report-metric" class="r-data" data-unit="请求/秒">
     <summary>吞吐量</summary>
@@ -167,6 +175,7 @@
 <details name="report-scene" class="r-scene" data-scene="h2">
     <summary>HTTP/2 加密响应</summary>
     <div class="r-meta">Linux ARM64 · 单 worker · 4 个 TLS 连接 × 32 路流 · 2 B 内联响应</div>
+
     <div class="r-summary">7 轮计时内完成 4,055,447 次请求，含收尾共校验 4,056,342 次，错误 0 次。采样期间，容器网络命名空间的 TCP 重传段计数增加 3。</div>
     <details name="report-metric" class="r-data" data-unit="请求/秒">
     <summary>吞吐量</summary>
@@ -209,6 +218,7 @@
 <details name="report-scene" class="r-scene" data-scene="h3">
     <summary>HTTP/3 加密响应</summary>
     <div class="r-meta">Linux ARM64 · 单 worker · 4 个 QUIC 连接 × 32 路流 · 2 B 内联响应</div>
+
     <div class="r-summary">7 轮计时内完成 3,786,309 次请求，含收尾共校验 3,787,205 次，错误 0 次。</div>
     <details name="report-metric" class="r-data" data-unit="请求/秒">
     <summary>吞吐量</summary>
@@ -251,6 +261,7 @@
 <details name="report-scene" class="r-scene" data-scene="proxy">
     <summary>HTTP/1.1 反向代理</summary>
     <div class="r-meta">Linux ARM64 · 单 worker · 128 个长连接 · 2 B 上游响应</div>
+
     <div class="r-summary">7 轮计时内完成 1,541,703 次请求，含收尾共校验 1,542,599 次，错误 0 次。</div>
     <details name="report-metric" class="r-data" data-unit="请求/秒">
     <summary>吞吐量</summary>
@@ -293,6 +304,7 @@
 <details name="report-scene" class="r-scene" data-scene="files">
     <summary>HTTP/1.1 静态文件</summary>
     <div class="r-meta">Linux ARM64 · 单 worker · 16 个长连接 · 4 KiB 热文件</div>
+
     <div class="r-summary">7 轮计时内完成 866,939 次请求，含收尾共校验 867,051 次，错误 0 次。</div>
     <details name="report-metric" class="r-data" data-unit="请求/秒">
     <summary>吞吐量</summary>
@@ -335,6 +347,7 @@
 <details name="report-scene" class="r-scene" data-scene="udp">
     <summary>普通 UDP 连续重载</summary>
     <div class="r-meta">Linux ARM64 · 10,000 个持久会话 · 每批最多 64 个会话</div>
+
     <div class="r-summary">连续重载后，10,000 个会话的源 IP、源端口和后端均保持不变，新会话已接入新后端，错误 0 次。</div>
     <details name="report-metric" class="r-data" data-unit="ms">
     <summary>重载耗时</summary>
@@ -367,10 +380,198 @@
     </table>
   </details>
     <details class="r-origin"><summary>测试条件与数据来源</summary>
-      <div>Apple M3 Pro 上的 Linux ARM64 虚拟机，4 vCPU、4 GiB 内存。客户端和服务端共用虚拟机，未绑核。仅通过同机回环测试，未注入延迟或丢包。使用 Core 的 udp_sessions 测试代理验证普通 UDP 会话交接，未测量 Stream 转发性能。初始 4 个 worker，随后按 2、3 交替配置。驱动在监测重载状态的同时遍历所有会话。从发出重载命令计至驱动确认新一代就绪、旧一代退出。驱动每隔 2 ms 查询状态，耗时包含轮询等待，排除冷启动。重载耗时不能用来推算服务中断时长。完整遍历耗时中位数为 51.852 ms。每轮统计 157 个窗口的整批收发耗时，前 156 批各 64 个会话，最后一批 16 个。每轮遍历均延续到重载完成后。结果仅适用于本次短时测试。
+      <div>Apple M3 Pro 上的 Linux ARM64 虚拟机，4 vCPU、4 GiB 内存。客户端和服务端共用虚拟机，未绑核。仅通过同机回环测试，未注入延迟或丢包。本场景使用 Core 的 udp_sessions 测试代理验证普通 UDP 会话交接。初始 4 个 worker，随后按 2、3 交替配置。驱动在监测重载状态的同时遍历所有会话。从发出重载命令计至驱动确认新一代就绪、旧一代退出。驱动每隔 2 ms 查询状态，耗时包含轮询等待，排除冷启动。重载耗时不能用来推算服务中断时长。完整遍历耗时中位数为 51.852 ms。每轮统计 157 个窗口的整批收发耗时，前 156 批各 64 个会话，最后一批 16 个。每轮遍历均延续到重载完成后。结果仅适用于本次短时测试。
         <code>AEG Maia · 1150717548ff06abc2b9a8e07b1f649b528850c4</code>
         <code>tools/udp_sessions.rs</code>
         <code>tools/handbook/report/measurements/udp.txt</code>
+      </div>
+    </details>
+  </details>
+<details name="report-scene" class="r-scene" data-scene="tcp64">
+    <summary>Stream 转发 · TCP 64 B</summary>
+    <div class="r-meta">Linux ARM64 · 单 worker · 128 条持久连接 · 1 个回显上游</div>
+    <dl class="r-comparison" aria-label="7 轮中位数">
+    <div><dt>转发中位数</dt><dd>193,942 <small>往返/秒</small></dd></div>
+    <div><dt>单向有效载荷</dt><dd>11.84 <small>MiB/s</small></dd></div>
+    <div><dt>直连中位数</dt><dd>714,752 <small>往返/秒</small></dd></div>
+  </dl>
+    <div class="r-summary">7 轮计时内完成 2,695,148 次往返，含收尾共校验 2,696,044 次，错误 0 次。</div>
+    <details name="report-metric" class="r-data" data-unit="往返/秒">
+    <summary>吞吐量</summary>
+    <div class="r-method">7 轮范围为 185,916–197,240.5 往返/秒。按 2 秒内完成校验的往返数计算吞吐量。单向有效载荷按每秒往返数乘以单条消息大小换算。直连上游的结果仅供参考。</div>
+    <table>
+      <caption>Stream 转发 · TCP 64 B · a044a4e</caption>
+      <thead><tr><th>测试轮次</th><th>转发<span>（往返/秒）</span></th><th>单向载荷<span>（MiB/s）</span></th><th>直连<span>（往返/秒）</span></th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="193942">193,942</td><td>11.84</td><td>715,040.5</td></tr><tr><td>第 2 轮</td><td data-value="185916">185,916</td><td>11.35</td><td>719,757</td></tr><tr><td>第 3 轮</td><td data-value="190971">190,971</td><td>11.66</td><td>519,937.5</td></tr><tr><td>第 4 轮</td><td data-value="194823.5">194,823.5</td><td>11.89</td><td>721,049</td></tr><tr><td>第 5 轮</td><td data-value="188353">188,353</td><td>11.50</td><td>698,220.5</td></tr><tr><td>第 6 轮</td><td data-value="197240.5">197,240.5</td><td>12.04</td><td>645,001.5</td></tr><tr><td>第 7 轮</td><td data-value="196328">196,328</td><td>11.98</td><td>714,752</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>193,942</td><td>11.84</td><td>714,752</td></tr></tfoot>
+    </table>
+  </details>
+<details name="report-metric" class="r-data" data-unit="ms">
+    <summary>P99</summary>
+    <div class="r-method">7 轮范围为 0.788–1.109 ms。从客户端开始发送计至完成回显校验，包含收尾往返。先算每轮的 P99，再取 7 轮中位数。</div>
+    <table>
+      <caption>Stream 转发 · TCP 64 B · a044a4e</caption>
+      <thead><tr><th>测试轮次</th><th>P99（ms）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="1.081163">1.081</td></tr><tr><td>第 2 轮</td><td data-value="0.949539">0.950</td></tr><tr><td>第 3 轮</td><td data-value="1.011914">1.012</td></tr><tr><td>第 4 轮</td><td data-value="0.995747">0.996</td></tr><tr><td>第 5 轮</td><td data-value="1.109038">1.109</td></tr><tr><td>第 6 轮</td><td data-value="1.049371">1.049</td></tr><tr><td>第 7 轮</td><td data-value="0.787706">0.788</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>1.012</td></tr></tfoot>
+    </table>
+  </details>
+<details name="report-metric" class="r-data" data-unit="ms">
+    <summary>P99.9</summary>
+    <div class="r-method">7 轮范围为 1.272–2.718 ms。从客户端开始发送计至完成回显校验，包含收尾往返。先算每轮的 P99.9，再取 7 轮中位数。</div>
+    <table>
+      <caption>Stream 转发 · TCP 64 B · a044a4e</caption>
+      <thead><tr><th>测试轮次</th><th>P99.9（ms）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="1.394496">1.394</td></tr><tr><td>第 2 轮</td><td data-value="2.071493">2.071</td></tr><tr><td>第 3 轮</td><td data-value="1.272371">1.272</td></tr><tr><td>第 4 轮</td><td data-value="1.28433">1.284</td></tr><tr><td>第 5 轮</td><td data-value="2.718075">2.718</td></tr><tr><td>第 6 轮</td><td data-value="1.276705">1.277</td></tr><tr><td>第 7 轮</td><td data-value="1.81312">1.813</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>1.394</td></tr></tfoot>
+    </table>
+  </details>
+    <details class="r-origin"><summary>测试条件与数据来源</summary>
+      <div>Apple M3 Pro 上的 Linux ARM64 虚拟机，4 vCPU、4 GiB 内存。客户端和服务端共用虚拟机，未绑核。仅通过同机回环测试，未注入延迟或丢包。每条 TCP 连接按固定长度收发。Stream 使用 1 个 worker，明文转发至同机 Go 回显服务。每路逐字节校验回包后再发送下一条。转发与直连分别测 7 轮，每轮计时 2 秒，按轮交替先后顺序。建连和每路至少 400 ms 的预热均在计时前完成。延迟统计包含收尾。直连对照与转发共用测试环境，二者之差不能直接解释为代理自身开销。结果仅适用于本次短时测试。
+        <code>AEG Maia · a044a4e8088b78fef7d4fccfdb0b7ba44a3757dd</code>
+        <code>builds/stream.toml · tools/stream-load/run.py</code>
+        <code>tools/handbook/report/measurements/stream.jsonl</code>
+      </div>
+    </details>
+  </details>
+<details name="report-scene" class="r-scene" data-scene="tcp16k">
+    <summary>Stream 转发 · TCP 16 KiB</summary>
+    <div class="r-meta">Linux ARM64 · 单 worker · 128 条持久连接 · 1 个回显上游</div>
+    <dl class="r-comparison" aria-label="7 轮中位数">
+    <div><dt>转发中位数</dt><dd>109,017.5 <small>往返/秒</small></dd></div>
+    <div><dt>单向有效载荷</dt><dd>1,703.40 <small>MiB/s</small></dd></div>
+    <div><dt>直连中位数</dt><dd>373,721 <small>往返/秒</small></dd></div>
+  </dl>
+    <div class="r-summary">7 轮计时内完成 1,518,125 次往返，含收尾共校验 1,519,019 次，错误 0 次。</div>
+    <details name="report-metric" class="r-data" data-unit="往返/秒">
+    <summary>吞吐量</summary>
+    <div class="r-method">7 轮范围为 105,534–111,100.5 往返/秒。按 2 秒内完成校验的往返数计算吞吐量。单向有效载荷按每秒往返数乘以单条消息大小换算。直连上游的结果仅供参考。</div>
+    <table>
+      <caption>Stream 转发 · TCP 16 KiB · a044a4e</caption>
+      <thead><tr><th>测试轮次</th><th>转发<span>（往返/秒）</span></th><th>单向载荷<span>（MiB/s）</span></th><th>直连<span>（往返/秒）</span></th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="107873.5">107,873.5</td><td>1,685.52</td><td>374,567.5</td></tr><tr><td>第 2 轮</td><td data-value="109625">109,625</td><td>1,712.89</td><td>371,449.5</td></tr><tr><td>第 3 轮</td><td data-value="109192">109,192</td><td>1,706.13</td><td>361,816.5</td></tr><tr><td>第 4 轮</td><td data-value="105534">105,534</td><td>1,648.97</td><td>369,366</td></tr><tr><td>第 5 轮</td><td data-value="109017.5">109,017.5</td><td>1,703.40</td><td>373,721</td></tr><tr><td>第 6 轮</td><td data-value="111100.5">111,100.5</td><td>1,735.95</td><td>376,008.5</td></tr><tr><td>第 7 轮</td><td data-value="106720">106,720</td><td>1,667.50</td><td>374,005.5</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>109,017.5</td><td>1,703.40</td><td>373,721</td></tr></tfoot>
+    </table>
+  </details>
+<details name="report-metric" class="r-data" data-unit="ms">
+    <summary>P99</summary>
+    <div class="r-method">7 轮范围为 1.352–2.859 ms。从客户端开始发送计至完成回显校验，包含收尾往返。先算每轮的 P99，再取 7 轮中位数。</div>
+    <table>
+      <caption>Stream 转发 · TCP 16 KiB · a044a4e</caption>
+      <thead><tr><th>测试轮次</th><th>P99（ms）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="1.423413">1.423</td></tr><tr><td>第 2 轮</td><td data-value="1.400913">1.401</td></tr><tr><td>第 3 轮</td><td data-value="1.38287">1.383</td></tr><tr><td>第 4 轮</td><td data-value="2.858908">2.859</td></tr><tr><td>第 5 轮</td><td data-value="1.471704">1.472</td></tr><tr><td>第 6 轮</td><td data-value="1.351829">1.352</td></tr><tr><td>第 7 轮</td><td data-value="2.069119">2.069</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>1.423</td></tr></tfoot>
+    </table>
+  </details>
+<details name="report-metric" class="r-data" data-unit="ms">
+    <summary>P99.9</summary>
+    <div class="r-method">7 轮范围为 1.531–4.652 ms。从客户端开始发送计至完成回显校验，包含收尾往返。先算每轮的 P99.9，再取 7 轮中位数。</div>
+    <table>
+      <caption>Stream 转发 · TCP 16 KiB · a044a4e</caption>
+      <thead><tr><th>测试轮次</th><th>P99.9（ms）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="1.954619">1.955</td></tr><tr><td>第 2 轮</td><td data-value="1.807078">1.807</td></tr><tr><td>第 3 轮</td><td data-value="2.729908">2.730</td></tr><tr><td>第 4 轮</td><td data-value="4.384363">4.384</td></tr><tr><td>第 5 轮</td><td data-value="1.819995">1.820</td></tr><tr><td>第 6 轮</td><td data-value="1.531454">1.531</td></tr><tr><td>第 7 轮</td><td data-value="4.652236">4.652</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>1.955</td></tr></tfoot>
+    </table>
+  </details>
+    <details class="r-origin"><summary>测试条件与数据来源</summary>
+      <div>Apple M3 Pro 上的 Linux ARM64 虚拟机，4 vCPU、4 GiB 内存。客户端和服务端共用虚拟机，未绑核。仅通过同机回环测试，未注入延迟或丢包。每条 TCP 连接按固定长度收发。Stream 使用 1 个 worker，明文转发至同机 Go 回显服务。每路逐字节校验回包后再发送下一条。转发与直连分别测 7 轮，每轮计时 2 秒，按轮交替先后顺序。建连和每路至少 400 ms 的预热均在计时前完成。延迟统计包含收尾。直连对照与转发共用测试环境，二者之差不能直接解释为代理自身开销。结果仅适用于本次短时测试。
+        <code>AEG Maia · a044a4e8088b78fef7d4fccfdb0b7ba44a3757dd</code>
+        <code>builds/stream.toml · tools/stream-load/run.py</code>
+        <code>tools/handbook/report/measurements/stream.jsonl</code>
+      </div>
+    </details>
+  </details>
+<details name="report-scene" class="r-scene" data-scene="udp64">
+    <summary>Stream 转发 · UDP 64 B</summary>
+    <div class="r-meta">Linux ARM64 · 单 worker · 128 个持久会话 · 1 个回显上游</div>
+    <dl class="r-comparison" aria-label="7 轮中位数">
+    <div><dt>转发中位数</dt><dd>229,846.5 <small>往返/秒</small></dd></div>
+    <div><dt>单向有效载荷</dt><dd>14.03 <small>MiB/s</small></dd></div>
+    <div><dt>直连中位数</dt><dd>703,367.5 <small>往返/秒</small></dd></div>
+  </dl>
+    <div class="r-summary">7 轮计时内完成 3,212,444 次往返，含收尾共校验 3,213,340 次，错误 0 次。</div>
+    <details name="report-metric" class="r-data" data-unit="往返/秒">
+    <summary>吞吐量</summary>
+    <div class="r-method">7 轮范围为 225,375.5–232,630.5 往返/秒。按 2 秒内完成校验的往返数计算吞吐量。单向有效载荷按每秒往返数乘以单条消息大小换算。直连上游的结果仅供参考。</div>
+    <table>
+      <caption>Stream 转发 · UDP 64 B · a044a4e</caption>
+      <thead><tr><th>测试轮次</th><th>转发<span>（往返/秒）</span></th><th>单向载荷<span>（MiB/s）</span></th><th>直连<span>（往返/秒）</span></th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="228040.5">228,040.5</td><td>13.92</td><td>680,620.5</td></tr><tr><td>第 2 轮</td><td data-value="230818.5">230,818.5</td><td>14.09</td><td>707,906.5</td></tr><tr><td>第 3 轮</td><td data-value="228735.5">228,735.5</td><td>13.96</td><td>714,198.5</td></tr><tr><td>第 4 轮</td><td data-value="225375.5">225,375.5</td><td>13.76</td><td>691,656</td></tr><tr><td>第 5 轮</td><td data-value="229846.5">229,846.5</td><td>14.03</td><td>703,096.5</td></tr><tr><td>第 6 轮</td><td data-value="232630.5">232,630.5</td><td>14.20</td><td>707,779.5</td></tr><tr><td>第 7 轮</td><td data-value="230775">230,775</td><td>14.09</td><td>703,367.5</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>229,846.5</td><td>14.03</td><td>703,367.5</td></tr></tfoot>
+    </table>
+  </details>
+<details name="report-metric" class="r-data" data-unit="ms">
+    <summary>P99</summary>
+    <div class="r-method">7 轮范围为 1.083–1.196 ms。从客户端开始发送计至完成回显校验，包含收尾往返。先算每轮的 P99，再取 7 轮中位数。</div>
+    <table>
+      <caption>Stream 转发 · UDP 64 B · a044a4e</caption>
+      <thead><tr><th>测试轮次</th><th>P99（ms）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="1.133039">1.133</td></tr><tr><td>第 2 轮</td><td data-value="1.114205">1.114</td></tr><tr><td>第 3 轮</td><td data-value="1.088372">1.088</td></tr><tr><td>第 4 轮</td><td data-value="1.195705">1.196</td></tr><tr><td>第 5 轮</td><td data-value="1.128414">1.128</td></tr><tr><td>第 6 轮</td><td data-value="1.083247">1.083</td></tr><tr><td>第 7 轮</td><td data-value="1.112955">1.113</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>1.114</td></tr></tfoot>
+    </table>
+  </details>
+<details name="report-metric" class="r-data" data-unit="ms">
+    <summary>P99.9</summary>
+    <div class="r-method">7 轮范围为 1.243–2.140 ms。从客户端开始发送计至完成回显校验，包含收尾往返。先算每轮的 P99.9，再取 7 轮中位数。</div>
+    <table>
+      <caption>Stream 转发 · UDP 64 B · a044a4e</caption>
+      <thead><tr><th>测试轮次</th><th>P99.9（ms）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="1.307497">1.307</td></tr><tr><td>第 2 轮</td><td data-value="1.26233">1.262</td></tr><tr><td>第 3 轮</td><td data-value="1.243079">1.243</td></tr><tr><td>第 4 轮</td><td data-value="2.139577">2.140</td></tr><tr><td>第 5 轮</td><td data-value="1.310913">1.311</td></tr><tr><td>第 6 轮</td><td data-value="1.255246">1.255</td></tr><tr><td>第 7 轮</td><td data-value="1.259871">1.260</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>1.262</td></tr></tfoot>
+    </table>
+  </details>
+    <details class="r-origin"><summary>测试条件与数据来源</summary>
+      <div>Apple M3 Pro 上的 Linux ARM64 虚拟机，4 vCPU、4 GiB 内存。客户端和服务端共用虚拟机，未绑核。仅通过同机回环测试，未注入延迟或丢包。每个 UDP 会话发送一个数据报并收到一个回包，合计 1 次往返。Stream 使用 1 个 worker，明文转发至同机 Go 回显服务。每路逐字节校验回包后再发送下一条。转发与直连分别测 7 轮，每轮计时 2 秒，按轮交替先后顺序。建连和每路至少 400 ms 的预热均在计时前完成。延迟统计包含收尾。直连对照与转发共用测试环境，二者之差不能直接解释为代理自身开销。结果仅适用于本次短时测试。
+        <code>AEG Maia · a044a4e8088b78fef7d4fccfdb0b7ba44a3757dd</code>
+        <code>builds/stream.toml · tools/stream-load/run.py</code>
+        <code>tools/handbook/report/measurements/stream.jsonl</code>
+      </div>
+    </details>
+  </details>
+<details name="report-scene" class="r-scene" data-scene="udp1200">
+    <summary>Stream 转发 · UDP 1200 B</summary>
+    <div class="r-meta">Linux ARM64 · 单 worker · 128 个持久会话 · 1 个回显上游</div>
+    <dl class="r-comparison" aria-label="7 轮中位数">
+    <div><dt>转发中位数</dt><dd>197,691.5 <small>往返/秒</small></dd></div>
+    <div><dt>单向有效载荷</dt><dd>226.24 <small>MiB/s</small></dd></div>
+    <div><dt>直连中位数</dt><dd>527,097 <small>往返/秒</small></dd></div>
+  </dl>
+    <div class="r-summary">7 轮计时内完成 2,766,148 次往返，含收尾共校验 2,767,044 次，错误 0 次。</div>
+    <details name="report-metric" class="r-data" data-unit="往返/秒">
+    <summary>吞吐量</summary>
+    <div class="r-method">7 轮范围为 195,178–200,309 往返/秒。按 2 秒内完成校验的往返数计算吞吐量。单向有效载荷按每秒往返数乘以单条消息大小换算。直连上游的结果仅供参考。</div>
+    <table>
+      <caption>Stream 转发 · UDP 1200 B · a044a4e</caption>
+      <thead><tr><th>测试轮次</th><th>转发<span>（往返/秒）</span></th><th>单向载荷<span>（MiB/s）</span></th><th>直连<span>（往返/秒）</span></th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="198758">198,758</td><td>227.46</td><td>527,097</td></tr><tr><td>第 2 轮</td><td data-value="195178">195,178</td><td>223.36</td><td>525,943.5</td></tr><tr><td>第 3 轮</td><td data-value="196065.5">196,065.5</td><td>224.38</td><td>524,727.5</td></tr><tr><td>第 4 轮</td><td data-value="200309">200,309</td><td>229.24</td><td>517,476.5</td></tr><tr><td>第 5 轮</td><td data-value="199513.5">199,513.5</td><td>228.33</td><td>528,326</td></tr><tr><td>第 6 轮</td><td data-value="197691.5">197,691.5</td><td>226.24</td><td>533,598</td></tr><tr><td>第 7 轮</td><td data-value="195558.5">195,558.5</td><td>223.80</td><td>533,162.5</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>197,691.5</td><td>226.24</td><td>527,097</td></tr></tfoot>
+    </table>
+  </details>
+<details name="report-metric" class="r-data" data-unit="ms">
+    <summary>P99</summary>
+    <div class="r-method">7 轮范围为 1.301–1.354 ms。从客户端开始发送计至完成回显校验，包含收尾往返。先算每轮的 P99，再取 7 轮中位数。</div>
+    <table>
+      <caption>Stream 转发 · UDP 1200 B · a044a4e</caption>
+      <thead><tr><th>测试轮次</th><th>P99（ms）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="1.323538">1.324</td></tr><tr><td>第 2 轮</td><td data-value="1.354038">1.354</td></tr><tr><td>第 3 轮</td><td data-value="1.324746">1.325</td></tr><tr><td>第 4 轮</td><td data-value="1.30058">1.301</td></tr><tr><td>第 5 轮</td><td data-value="1.307162">1.307</td></tr><tr><td>第 6 轮</td><td data-value="1.342205">1.342</td></tr><tr><td>第 7 轮</td><td data-value="1.33533">1.335</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>1.325</td></tr></tfoot>
+    </table>
+  </details>
+<details name="report-metric" class="r-data" data-unit="ms">
+    <summary>P99.9</summary>
+    <div class="r-method">7 轮范围为 1.436–2.487 ms。从客户端开始发送计至完成回显校验，包含收尾往返。先算每轮的 P99.9，再取 7 轮中位数。</div>
+    <table>
+      <caption>Stream 转发 · UDP 1200 B · a044a4e</caption>
+      <thead><tr><th>测试轮次</th><th>P99.9（ms）</th></tr></thead>
+      <tbody><tr><td>第 1 轮</td><td data-value="1.742162">1.742</td></tr><tr><td>第 2 轮</td><td data-value="1.719953">1.720</td></tr><tr><td>第 3 轮</td><td data-value="1.481663">1.482</td></tr><tr><td>第 4 轮</td><td data-value="1.436329">1.436</td></tr><tr><td>第 5 轮</td><td data-value="1.475038">1.475</td></tr><tr><td>第 6 轮</td><td data-value="2.487243">2.487</td></tr><tr><td>第 7 轮</td><td data-value="1.633578">1.634</td></tr></tbody>
+      <tfoot><tr><th>7 轮中位数</th><td>1.634</td></tr></tfoot>
+    </table>
+  </details>
+    <details class="r-origin"><summary>测试条件与数据来源</summary>
+      <div>Apple M3 Pro 上的 Linux ARM64 虚拟机，4 vCPU、4 GiB 内存。客户端和服务端共用虚拟机，未绑核。仅通过同机回环测试，未注入延迟或丢包。每个 UDP 会话发送一个数据报并收到一个回包，合计 1 次往返。Stream 使用 1 个 worker，明文转发至同机 Go 回显服务。每路逐字节校验回包后再发送下一条。转发与直连分别测 7 轮，每轮计时 2 秒，按轮交替先后顺序。建连和每路至少 400 ms 的预热均在计时前完成。延迟统计包含收尾。直连对照与转发共用测试环境，二者之差不能直接解释为代理自身开销。结果仅适用于本次短时测试。
+        <code>AEG Maia · a044a4e8088b78fef7d4fccfdb0b7ba44a3757dd</code>
+        <code>builds/stream.toml · tools/stream-load/run.py</code>
+        <code>tools/handbook/report/measurements/stream.jsonl</code>
       </div>
     </details>
   </details></div></article>

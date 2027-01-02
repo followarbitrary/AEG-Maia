@@ -6,6 +6,9 @@ import { readFile } from 'node:fs/promises';
 export const measuredRevision = '1150717548ff06abc2b9a8e07b1f649b528850c4';
 const metadataDigest = '743ea66517f8ba060845ea02089b8b45813b2104f056467f7773e86fed52aaf6';
 const files = ['http.jsonl', 'static.jsonl', 'udp.txt', 'assembled-Cargo.lock', 'SHA256SUMS'];
+const streamMetadataDigest = '22de5da6186211a39358c40669293840079643c8291c9e976e085296a98c492b';
+const streamFiles = ['stream.jsonl', 'stream-Cargo.lock', 'stream-SHA256SUMS',
+  '../../../stream-load/go.mod', '../../../stream-load/main.go', '../../../stream-load/run.py'];
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
 function check(ok, label) {
@@ -106,20 +109,80 @@ export function udpCase(text) {
   };
 }
 
-export async function readMeasurements(read = readFile) {
-  const load = name => read(new URL('./measurements/' + name, import.meta.url));
-  const metadata = await load('build.json');
-  check(sha256(metadata) === metadataDigest, 'build.json');
-  const { commit, version, date, manifest_sha256 } = JSON.parse(metadata.toString('utf8'));
-  check(commit === measuredRevision && /^\d+\.\d+\.\d+$/.test(version) &&
-    /^\d{4}-\d{2}-\d{2}$/.test(date), 'build identity');
-  const manifest = await load('raw.sha256');
-  check(sha256(manifest) === manifest_sha256, 'raw.sha256');
+export function streamCases(rows) {
+  const workloads = [['tcp64', 'tcp', 64], ['tcp16k', 'tcp', 16384],
+    ['udp64', 'udp', 64], ['udp1200', 'udp', 1200]];
+  const cases = {};
+  const positive = n => Number.isSafeInteger(n) && n > 0;
+  const stride = workloads.length * 2;
+  check(rows.length === 7 * stride, 'Stream sample count');
+  for (const [i, row] of rows.entries()) {
+    const run = Math.floor(i / stride) + 1;
+    const slot = run % 2 ? i % stride : stride - 1 - i % stride;
+    const [key, network, size] = workloads[Math.floor(slot / 2)];
+    const proxy = slot % 2 === 1;
+    const name = key + ' round ' + run;
+    check(row.run === run && row.network === network && row.size === size &&
+      row.path === (proxy ? 'stream' : 'direct') && row.workers === Number(proxy) &&
+      row.lanes === 128 && row.ms === 2000 && row.warmup_ms === 400 &&
+      row.client_procs === 2 && row.origin_procs === 2, name + ' workload');
+    check(row.errors === 0 && positive(row.within) && positive(row.ok) &&
+      Number.isSafeInteger(row.drain_ok) && row.drain_ok >= 0 && row.drain_ok <= row.lanes &&
+      row.ok === row.within + row.drain_ok, name + ' completions');
+    const times = [row.p50_ns, row.p99_ns, row.p999_ns, row.max_ns];
+    check(times.every((n, j) => positive(n) && (!j || n >= times[j - 1])), name + ' latency');
+    const packets = network === 'udp' ? row.ok * (proxy ? 4 : 2) : 0;
+    check(row.UdpInDatagrams === packets && row.UdpOutDatagrams === packets &&
+      row.UdpInErrors === 0 && row.UdpRcvbufErrors === 0 && row.UdpSndbufErrors === 0 &&
+      row.UdpNoPorts === 0 && Number.isSafeInteger(row.TcpRetransSegs) && row.TcpRetransSegs >= 0,
+      name + ' network counters');
+    const data = cases[key] ??= {
+      network, size, series: [[], [], []], direct: [], within: 0, success: 0, errors: 0, retransmits: 0,
+    };
+    if (!proxy) {
+      data.direct.push(row.within / 2);
+      continue;
+    }
+    check(positive(row.worker_cpu_ns) && positive(row.worker_rss_kib), name + ' worker');
+    data.series[0].push(row.within / 2);
+    data.series[1].push(row.p99_ns / 1e6);
+    data.series[2].push(row.p999_ns / 1e6);
+    data.within += row.within;
+    data.success += row.ok;
+    data.retransmits += row.TcpRetransSegs;
+  }
+  return cases;
+}
+
+async function batch(load, metaName, digest, manifestName, names) {
+  const metadata = await load(metaName);
+  check(sha256(metadata) === digest, metaName);
+  const build = JSON.parse(metadata.toString('utf8'));
+  const manifest = await load(manifestName);
+  check(sha256(manifest) === build.manifest_sha256, manifestName);
   // Construct the expected manifest using fixed filenames. Never join paths
   // from the manifest itself, or reopen a file between hashing and parsing.
-  const raw = await Promise.all(files.map(load));
-  const expected = files.map((name, i) => sha256(raw[i]) + '  ' + name + '\n').join('');
+  const raw = await Promise.all(names.map(load));
+  const expected = names.map((name, i) => sha256(raw[i]) + '  ' + name + '\n').join('');
   check(expected === manifest.toString('utf8'), 'raw file digests');
+  return { build, raw };
+}
+
+export async function readMeasurements(read = readFile) {
+  const load = name => read(new URL('./measurements/' + name, import.meta.url));
+  const { build, raw } = await batch(load, 'build.json', metadataDigest, 'raw.sha256', files);
+  const { commit, version, date } = build;
+  check(commit === measuredRevision && /^\d+\.\d+\.\d+$/.test(version) &&
+    /^\d{4}-\d{2}-\d{2}$/.test(date), 'build identity');
+  const stream = await batch(load, 'stream-build.json', streamMetadataDigest, 'stream.sha256', streamFiles);
+  // The supplement uses the same program inputs, but an independently pinned
+  // driver, assembly plan and lockfile. Keep the two source revisions visible.
+  const program = JSON.parse(await load('../../program.json'));
+  check(program.commit === commit && program.inputs === stream.build.inputs &&
+    /^[a-f0-9]{40}$/.test(stream.build.commit) && /^\d{4}-\d{2}-\d{2}$/.test(stream.build.date) &&
+    stream.build.plan === 'builds/stream.toml' &&
+    ['version', 'target', 'kernel', 'host', 'vcpus', 'memory_gib', 'profile', 'network']
+      .every(k => build[k] === stream.build[k]), 'Stream build compatibility');
   const lines = buffer => buffer.toString('utf8').trimEnd().split('\n').map(s => JSON.parse(s));
   const http = lines(raw[0]);
   const statics = lines(raw[1]);
@@ -128,7 +191,7 @@ export async function readMeasurements(read = readFile) {
   check(http.every((row, i) => row.mode === order[i % order.length] && row.run === 1 + Math.floor(i / 4)),
     'HTTP alternating rounds');
   return {
-    build: { commit, version, date },
+    build: { commit, version, date, streamCommit: stream.build.commit, streamDate: stream.build.date },
     cases: {
       http: httpCase(http, 'inline', 2),
       h2: httpCase(http, 'h2', 2),
@@ -136,6 +199,7 @@ export async function readMeasurements(read = readFile) {
       proxy: httpCase(http, 'h1', 2),
       files: httpCase(statics, 'inline', 4096),
       udp: udpCase(raw[2].toString('utf8')),
+      ...streamCases(lines(stream.raw[0])),
     }
   };
 }

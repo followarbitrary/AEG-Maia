@@ -12,14 +12,20 @@
 }
 #maia-handbook .r-title{display:flex;gap:6px 16px;align-items:center;flex-wrap:wrap;margin-bottom:13px}
 #maia-handbook .r-title h1{margin:0}
-#maia-handbook .r-release{display:flex;gap:12px;align-items:center;color:var(--soft);font-size:13px;flex-wrap:wrap}
+#maia-handbook .r-release{display:flex;gap:5px 16px;align-items:center;color:var(--soft);font-size:12px;flex-wrap:wrap}
+#maia-handbook .r-release span{display:flex;gap:3px 7px;align-items:center;flex-wrap:wrap}
 #maia-handbook .r-release b{padding:4px 9px;font:500 12px/1.5 var(--mono);border-radius:6px;background:var(--tint);color:var(--rich)}
-#maia-handbook .r-topics{display:flex;gap:clamp(16px,3cqw,34px);border-bottom:1px solid var(--edge);margin:5px 0 25px}
-#maia-handbook .r-topics button{color:var(--text);padding:8px 0 10px;font-size:14px;font-weight:500;margin-bottom:-1px;border-bottom:2px solid transparent}
+#maia-handbook .r-topics{display:flex;gap:8px;justify-content:space-between;border-bottom:1px solid var(--edge);margin:5px 0 25px}
+#maia-handbook .r-topics button{color:var(--text);padding:8px 0 10px;font-size:14px;font-weight:500;margin-bottom:-1px;border-bottom:2px solid transparent;white-space:nowrap}
 #maia-handbook .r-topics button[aria-pressed=true],#maia-handbook .r-topics button:hover{border-color:var(--rich);color:var(--rich);font-weight:600}
 #maia-handbook .r-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:0 0 18px}
 #maia-handbook .r-head h2{font-size:21px;margin:0 0 4px;letter-spacing:-.02em}
 #maia-handbook .r-meta,#maia-handbook .r-method{font-size:13px;line-height:1.7;color:var(--soft)}
+#maia-handbook .r-comparison{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:12px 0 18px;font-size:12px;color:var(--soft);line-height:1.5}
+#maia-handbook .r-comparison div+div{border-left:1px solid var(--edge);padding-left:3cqw}
+#maia-handbook .r-comparison dd{margin:2px 0 0;color:var(--ink);font-size:18px;font-weight:600;letter-spacing:-.02em}
+#maia-handbook .r-comparison div:first-child dd{color:var(--rich)}
+#maia-handbook .r-comparison small{color:var(--soft);font-size:11px;font-weight:400;letter-spacing:0;white-space:nowrap}
 #maia-handbook .r-method{margin:14px 0 20px;text-wrap:pretty}
 #maia-handbook .r-choices{display:inline-flex;gap:2px;border-radius:9px;background:var(--wash);padding:3px;border:1px solid var(--edge)}
 #maia-handbook .r-choices button{font-size:13px;line-height:1.3;min-height:30px;padding:5px 13px;font-weight:500;color:var(--text);border-radius:6px;white-space:nowrap}
@@ -73,27 +79,33 @@
 @container maia (min-width:741px) and (max-width:1170px){#maia-handbook .m-reader.r-open{grid-template-columns:175px minmax(0,1fr);gap:3%}}
 @container bench (max-width:790px){
  #maia-handbook .r-left{padding:18px 16px}
- #maia-handbook .r-topics{gap:21px}
+ #maia-handbook .r-topics{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));margin-bottom:19px;border:0;gap:4px}
+ #maia-handbook .r-topics button{background:var(--wash);border:1px solid transparent;border-radius:7px;padding:8px 0;font-size:13px;margin:0}
+ #maia-handbook .r-topics button[aria-pressed=true]{background:var(--tint);border-color:color-mix(in srgb,var(--rich) 32%,transparent)}
  #maia-handbook .r-choices button{padding:4px 10px}
  #maia-handbook .r-current strong{font-size:21px}
  #maia-handbook .r-key{gap:5px 11px}
 }
 @container bench (max-width:670px){
+ #maia-handbook .r-data thead th span{display:block;white-space:nowrap}
  #maia-handbook .r-display{grid-template-columns:1fr}
  #maia-handbook .r-side{padding:12px 15px 17px;gap:10px;border:0;border-top:1px solid var(--fine)}
  #maia-handbook .r-current{grid-template-columns:repeat(auto-fit,minmax(26%,1fr));gap:10px}
  #maia-handbook .r-current section{border:0;padding:0}
  #maia-handbook .r-current strong{font-size:clamp(16px,4cqw,20px)}
- #maia-handbook .r-topics{gap:0;justify-content:space-between}
- #maia-handbook .r-topics button{font-size:13px}
  #maia-handbook .r-head{gap:10px}
  #maia-handbook .r-head h2{font-size:19px}
  #maia-handbook .r-view{height:225px}
 }
 @container bench (max-width:500px){
- #maia-handbook .r-topics{display:grid;grid-template-columns:repeat(3,1fr);margin-bottom:19px;border:0;gap:4px}
- #maia-handbook .r-topics button{background:var(--wash);border:1px solid transparent;border-radius:7px;padding:9px 0;font-size:13px;margin:0}
- #maia-handbook .r-topics button[aria-pressed=true]{background:var(--tint);border-color:color-mix(in srgb,var(--rich) 32%,transparent)}
+ #maia-handbook .r-release span{gap:2px 4px;font-size:11px}
+ #maia-handbook .r-release b{font-size:11px;padding:3px 5px}
+ #maia-handbook .r-topics{grid-template-columns:repeat(6,minmax(0,1fr))}
+ #maia-handbook .r-topics button{grid-column:span 2}
+ #maia-handbook .r-topics button:nth-child(n+7){grid-column:span 3}
+ #maia-handbook .r-comparison{margin:10px 0 12px}
+ #maia-handbook .r-comparison dd{font-size:clamp(14px,4.4cqw,18px)}
+ #maia-handbook .r-comparison small{display:block}
  #maia-handbook .r-choices{width:100%;justify-content:space-around}
  #maia-handbook .r-choices button{flex:1;padding:6px 2px}
  #maia-handbook .r-figure .r-left{padding:15px 12px}
@@ -113,6 +125,8 @@
  #maia-handbook .r-choices button{font-size:12px}
 }
 @container bench (max-width:338px){
+ #maia-handbook .r-comparison{font-size:11px}
+ #maia-handbook .r-comparison div+div{padding-left:2cqw}
  #maia-handbook .r-meta{font-size:12px}
  #maia-handbook .r-name{font-size:11px}
  #maia-handbook .r-current{gap:5px}

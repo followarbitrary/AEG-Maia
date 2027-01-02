@@ -26,7 +26,7 @@ for (const chapter of catalog) {
 }
 const index = compile(pages, files);
 const reports = {
-  id:'reports', title:'性能报告', intro:report.js ? '按场景查阅本次实测的吞吐量、延迟与重载耗时。' : '当前版本尚无实测数据。',
+  id:'reports', title:'性能报告', intro:report.js ? '查看 HTTP 请求、Stream TCP 与 UDP 转发的吞吐量和延迟，以及普通 UDP 的重载耗时。' : '当前版本尚无实测数据。',
   pages: [{title:'性能报告', url:'/docs/reports/', body:report.html}],
 };
 reports.pages[0].chapter = reports;
@@ -88,4 +88,4 @@ for (const [p,data] of changed) {
   renameSync(tmp, path);
 }
 for (const path of stale) unlinkSync(join(target, path));
-console.log(`${check ? 'Verified' : 'Built'} ${pages.length} pages, ${index.length} search entries, ${files.size} files. Measured build: ${report.js ? revision : 'none'}.`);
+console.log(`${check ? 'Verified' : 'Built'} ${pages.length} pages, ${index.length} search entries, ${files.size} files. Measured builds: ${report.builds?.join(', ') ?? 'none'}.`);

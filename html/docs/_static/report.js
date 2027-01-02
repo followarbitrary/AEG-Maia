@@ -32,6 +32,7 @@
     scenes.set(scene.dataset.scene, {
       title: one('summary', scene).textContent,
       meta: one('.r-meta', scene).textContent,
+      comparison: one('.r-comparison', scene),
       summary: one('.r-summary', scene).textContent,
       source: one('.r-origin div', scene),
       metrics,
@@ -178,6 +179,8 @@
     for (const tab of all('[data-test]')) tab.setAttribute('aria-pressed', tab.dataset.test === key);
     one('.r-head h2').textContent = scene.title;
     one('.r-meta').textContent = scene.meta;
+    one('.r-comparison')?.remove();
+    if (scene.comparison) one('.r-head').after(scene.comparison);
     one('.r-x').textContent = key === 'udp' ? '重载轮次' : '测试轮次';
     one('.r-key').replaceChildren(element('span', key === 'udp' ? '连续重载 12 次' : '7 轮 × 2 秒'));
     one('.r-figure figcaption span').textContent = scene.summary;
